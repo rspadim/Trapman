@@ -165,6 +165,7 @@ query values are checked in memory and dropped, unless the [full capture](#full-
 | `src/proxyproto.js` | The PROXY protocol reader, only when `HP_PROXY_PROTOCOL=1` |
 | `src/contentstore.js`, `src/mailstore.js`, `src/zipbait.js` | The shared documents, mailbox and sealed archives every surface serves |
 | `tools/gen-world/`, `tools/gen-fleet/`, `tools/honeypot-proxy/`, `tools/smoke/` | The tools that write the world's text, design fleets and check the listeners with real clients; none ships in the image |
+| `tools/replay/` | Dev-only replay and reading of the visitor log: tcpdump-style lines, a summary, an animated SVG of growth over time as bars, and `--compare` for two runs; it never ships in the image |
 | `src/world.js`, `src/estate.js`, `src/themes.js`, `src/profiles.js` | The invented company and its network |
 | `src/services.js`, `src/puzzles.js`, `src/dossiers.js`, `src/flaws.js` | Pages, puzzles, split affairs and weaknesses |
 | `src/letters.js`, `src/letters.tr.js`, `src/languages.js`, `src/variety.js`, `src/mailbag.js`, `src/repos.js`, `src/bulletin.js`, `src/tokens.js` | Texts, mail, source code, news and token formats, mostly for the company of real size |
@@ -278,7 +279,8 @@ Hosts also stop looking as if they came from one mould:
 - **Traces.** Only services written in JavaScript show a package list or a stack trace. Counters go on counting.
 - **Texts.** Mails, notes and commit titles are put together from many more sentences.
 - **Language.** With `TRAP_LANGUAGE=tr`, about one part in eight is in Turkey. People there have Turkish names and write
-  Turkish to each other, and English to colleagues from elsewhere.
+  Turkish to each other, and English to colleagues from elsewhere. The other languages (`pt`, `es`, `zh`, `fr`, `ru`) now
+  exist as scaffolds of the same shape in [src/languages.js](src/languages.js); Turkish is the complete one.
 - **Time.** Mails, commits, builds, payouts and log lines keep coming after `TRAP_EPOCH`. What was there before stays as
   it was.
 
@@ -348,7 +350,7 @@ it. A listener that could not bind says so there, with the port it wanted and th
 | `TRAP_DATA_DIR` | `data` | Where secret, log and captures are kept |
 | `TRAP_COMPANY` | `Tarnwick Freight` | Name on the website |
 | `TRAP_PROFILE` | `freight` | What the company does: `freight`, `payments` (crypto payments), `games` (a game studio that sells keys through partner shops), `hospital` (clinics that take referrals from partner practices) or `shop` (an online shop with pick-up points). Another one is another maze |
-| `TRAP_LANGUAGE` | | Languages next to English, for `TRAP_COMPACT=1`: `tr` puts some parts of the group in Turkey. It changes people and mail, so set it before the first start |
+| `TRAP_LANGUAGE` | | Languages next to English, for `TRAP_COMPACT=1`: `tr` puts some parts in Turkey; `pt`, `es`, `zh`, `fr` and `ru` carry translated cores (two letters per affair) to grow from. It changes people and mail, so set it before the first start |
 | `TRAP_PORTAL` | | Name of the maze's website, such as `app`, when a separate landing page is at the root of the domain |
 | `TRAP_TOKEN_PREFIX` | `twk` | Start of every token; the first two letters also name the cookie and the buckets. Changing it ends the hunts in progress |
 | `TRAP_CONTENTSTORE` | | `1` serves one shared document catalogue over HTTP `/docs/<slug>.txt`, FTP, SMB and Gopher — the same text per session (CRLF on the FTP/Gopher wires) |
@@ -673,9 +675,11 @@ The house rules are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 **Seeing more**
 
-- **Replay a run.** Press play and watch the map grow, then save it as an animated SVG like the one at the top.
-- **Two runs side by side.** Did the last change keep them longer, or did it scare them off?
-- **Many traps, one dashboard.** Read the logs of several servers and spot the same operator at more than one.
+- **Replay a run.** Done, in [tools/replay/README.md](tools/replay/README.md): a tcpdump-style view over `events.jsonl`,
+  a summary, and an animated SVG of growth over time as bars, not the network-map animation at the top. `--compare` puts
+  two runs side by side. Raw packets still belong to the host's tcpdump; this reads the log already decoded.
+- **Many traps, one dashboard.** Done as a merged multi-file view: give the replay tool several logs and it reads them
+  as one. Identity across traps is by IP address, since session marks and tokens are per-secret marks.
 - **Share what you learn.** Export techniques and traces as a file, for example STIX or CSV, for other defenders.
 
 **Cat and mouse**
