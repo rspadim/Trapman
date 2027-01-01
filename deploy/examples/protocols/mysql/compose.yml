@@ -1,0 +1,46 @@
+# MySQL: real server and honeypot listener side by side.
+#   docker compose -f deploy/examples/protocols/mysql/compose.yml up -d --build
+#
+# No proxy in the middle here, deliberately: MySQL has no vhost routing,
+# so a front door can only choose the backend by listen port (stream).
+# In production you would publish ONE of these ports publicly (the
+# decoy), keep the real one on appnet only, and put an nginx stream
+# block or ProxySQL in front when both must share an address. See
+# README.md in this folder.
+
+services:
+  db:
+    image: mysql:8.0.46
+    command: --default-authentication-plugin=mysql_native_password
+    environment:
+      # Placeholder credentials for the local demo — change them.
+      MYSQL_ROOT_PASSWORD: example-root-pw
+      MYSQL_DATABASE: appdb
+      MYSQL_USER: appuser
+      MYSQL_PASSWORD: example-app-pw
+    volumes:
+      - db-data:/var/lib/mysql
+    networks: [appnet]
+    ports:
+      - "127.0.0.1:3307:3306"   # demo only; in prod this stays un-published
+
+  honeypot:
+    build:
+      context: ../../../..
+    environment:
+      HP_PROTOCOLS: mysql
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN, CHOWN, SETUID, SETGID]
+    security_opt: ["no-new-privileges:true"]
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: "0"
+    networks: [decoynet]
+    ports:
+      - "127.0.0.1:23306:3306"  # the decoy surface
+
+networks:
+  appnet:
+  decoynet:
+
+volumes:
+  db-data:

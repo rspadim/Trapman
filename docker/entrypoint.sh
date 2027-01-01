@@ -24,6 +24,13 @@ case "$DATA" in
     ;;
 esac
 mkdir -p "$DATA"
-chown -R node:node "$DATA"
+# Chown only when needed. After the first boot the app (running as node)
+# chmods its data dir 0700, and on some volume filesystems (Docker
+# Desktop's) even root then gets EPERM on chown/chmod of that
+# node-owned 0700 directory — re-chowning on every restart would brick
+# the container. A dir already owned by the app user needs nothing.
+if [ "$(stat -c %u "$DATA" 2>/dev/null)" != "1000" ]; then
+  chown -R node:node "$DATA"
+fi
 
 exec su-exec node "$@"
