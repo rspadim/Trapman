@@ -19,6 +19,20 @@ The operator dashboard's token sign-in page, rendered as a browser
 would show it. The dashboard itself stays loopback-only in every
 deployment shape in this repo.
 
+![Maze services page](maze-services.png)
+
+One click deeper: the services page, and below it the /handover/
+index every generated website carries — README, banking.csv, keys/,
+notes/, wallets/ — the script-work layer of the maze.
+
+![Handover index](maze-handover.png)
+
+![Dashboard overview, signed in](dashboard-overview.png)
+
+The dashboard signed in (disposable instance, fresh token): totals,
+the live session table with diagnosis/depth/requests, and the
+operator counters the maze maintains from the event log.
+
 ## A real Zabbix, driven like a user
 
 Disposable Zabbix 7.0.33 (server + web + PostgreSQL, pinned images),
