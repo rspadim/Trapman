@@ -9,6 +9,7 @@ import { Capture, makeCensor } from './capture.js';
 import { Adapt } from './adapt.js';
 import { Firewall } from './firewall.js';
 import { createTrap, clientKey } from './trap.js';
+import { installProxyProtocol } from './proxyproto.js';
 
 // trap.js keeps plainIp private; same definition (strip mapped-v4 prefix).
 const plainIp = (ip) => String(ip || '').replace(/^::ffff:/, '');
@@ -58,14 +59,20 @@ export async function startApp(cfg, secret, { persist = true } = {}) {
   const world = makeWorld(makeSeed(secret), cfg);
   world.contentStoreEnabled = cfg.contentStore === true;
   const adapt = new Adapt({ world, on: cfg.adapt, times: cfg.adaptTimes });
-  const telemetry = new Telemetry({ dir: persist ? cfg.dataDir : null, maxLogBytes: cfg.maxLogBytes, origins, restore: (ev) => adapt.restore(ev) });
+  // Created before Telemetry so the boot replay can rebuild the counters:
+  // onReplay is offered every logged record, exactly like adapt's restore.
+  const netStats = makeNetStats();
+  const telemetry = new Telemetry({
+    dir: persist ? cfg.dataDir : null, maxLogBytes: cfg.maxLogBytes, origins,
+    restore: (ev) => adapt.restore(ev),
+    onReplay: (ev) => { try { if (ev?.proto) netStats.observe(ev, { replay: true }); } catch { /* stats never break boot */ } },
+  });
   await telemetry.load();
   adapt.write = (line) => telemetry.append(`${JSON.stringify(line)}\n`);
   const capture = new Capture({ dir: persist && cfg.capture ? join(cfg.dataDir, 'capture') : null, maxBytes: cfg.maxCaptureBytes });
   await capture.load({ version: VERSION, node: process.version, domain: cfg.domain, epoch: cfg.epoch });
   const trap = createTrap({ cfg, world, handle: makeServices(world, adapt), telemetry, capture, adapt, firewall: new Firewall({ world, on: cfg.firewall }) });
   const access = new Access(persist ? cfg.dataDir : null);
-  const netStats = makeNetStats();
   const dash = createDashboard({ access, telemetry, capture, adapt, firewall: cfg.firewall, domain: cfg.domain, company: cfg.company, netStats });
   const port = await listen(trap, cfg.port, cfg.host);
   const dashPort = await listen(dash, cfg.dashPort, cfg.dashHost);
@@ -96,6 +103,7 @@ export async function startApp(cfg, secret, { persist = true } = {}) {
   })();
   const ctxFor = (name) => ({
     cfg, config: cfg, name, world, seed: makeSeed(secret), censor, telemetry, capture, tlsMaterial: mailTls,
+    proxyProtocol: cfg.net?.proxyProtocol === true,
     delayMs: cfg.delayMs, idleMs: cfg.net?.idleMs,
     events: { emit: emitFor(name), record: emitFor(name) }, emit: emitFor(name),
     sidFor: (ip) => world.hex(8, 'sid', clientKey(plainIp(ip))),
@@ -104,20 +112,51 @@ export async function startApp(cfg, secret, { persist = true } = {}) {
     listen: (server, p, host) => listen(server, p ?? 0, host ?? cfg.host),
   });
   const listeners = {}, netPorts = {};
-  for (const d of NET_MODULES) {
-    if (!cfg.net?.enabled?.includes(d.name)) continue;
+  // PROXY protocol: patch only while the net listeners are created (the
+  // HTTP trap and dashboard above were created before, so they are not
+  // affected). Servers patched here keep their peek wrapper after uninstall.
+  let uninstallProxy = null;
+  if (cfg.net?.proxyProtocol) {
     try {
-      const h = await d.start(ctxFor(d.name));
-      listeners[d.name] = h;
-      netPorts[d.name] = h?.port || cfg.net.ports[d.name] || 0;
-      if (h?.ports?.http) netPorts['proxy-http'] = h.ports.http;
-    } catch (e) { console.error(`net listener ${d.name} failed: ${e.message}`); }
+      // The patch target is fetched dynamically: core files statically
+      // import only isIP/BlockList from node:net (see trap.test.js), and the
+      // patched createServer is not needed at all when the feature is off.
+      // Only peers in cfg.net.proxyTrust may claim a source IP (loopback +
+      // private ranges by default); see config.js HP_PROXY_TRUST.
+      const { default: netModule } = await import('node:net');
+      uninstallProxy = installProxyProtocol(netModule, { trustedPeers: cfg.net.proxyTrust });
+    } catch (e) {
+      console.error(`PROXY protocol install FAILED (${e.message}): HP_PROXY_PROTOCOL=1 but no header will be honoured; listeners run with real peer IPs. Check the node:net patch before relying on frontend IPs.`);
+    }
   }
-  netStats.setListeners(NET_MODULES.filter((d) => cfg.net?.enabled?.includes(d.name)).map((d) => ({ name: d.name, port: netPorts[d.name] || 0, up: Boolean(listeners[d.name]), error: listeners[d.name] ? null : 'failed to start' })));
+  const listenerErrors = {};
+  try {
+    for (const d of NET_MODULES) {
+      if (!cfg.net?.enabled?.includes(d.name)) continue;
+      try {
+        const h = await d.start(ctxFor(d.name));
+        listeners[d.name] = h;
+        netPorts[d.name] = h?.port || cfg.net.ports[d.name] || 0;
+        if (h?.ports?.http) netPorts['proxy-http'] = h.ports.http;
+      } catch (e) {
+        console.error(`net listener ${d.name} failed: ${e.message}`);
+        // Keep the configured port and the reason for the dashboard: a
+        // failed bind (EADDRINUSE) is exactly what an operator looks for.
+        netPorts[d.name] = cfg.net.ports[d.name] || 0;
+        listenerErrors[d.name] = e.message;
+      }
+    }
+  } finally {
+    uninstallProxy?.();
+  }
+  netStats.setListeners(NET_MODULES.filter((d) => cfg.net?.enabled?.includes(d.name)).map((d) => ({ name: d.name, port: netPorts[d.name] || 0, up: Boolean(listeners[d.name]), error: listeners[d.name] ? null : (listenerErrors[d.name] || 'failed to start') })));
   const close = async () => {
-    for (const s of [trap, dash]) { s.close(); s.closeAllConnections(); }
-    // Let requests that are still reading or waiting finish their log line first.
+    // Stop accepting first, let in-flight requests finish their log line,
+    // and only then force-close whatever is left (closeAllConnections as
+    // the deadline fallback, not before the drain it would defeat).
+    trap.close(); dash.close();
     await trap.drain().catch(() => {});
+    for (const s of [trap, dash]) { try { s.closeAllConnections(); } catch { /* already closed */ } }
     // Net listeners drain with a deadline, then close: long-lived sessions
     // must not hang shutdown, and nothing may emit after the log waits below.
     await Promise.allSettled(Object.values(listeners).map(async (h) => {
@@ -130,5 +169,5 @@ export async function startApp(cfg, secret, { persist = true } = {}) {
     while (telemetry.writing) await telemetry.writing;
     await capture.writing;
   };
-  return { access, telemetry, world, port, dashPort, close, flush: trap.flush, listeners, netPorts };
+  return { access, telemetry, world, port, dashPort, close, flush: trap.flush, listeners, netPorts, netStats };
 }

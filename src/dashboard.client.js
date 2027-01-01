@@ -88,7 +88,7 @@ function renderNet(net) {
   fill('netstats', list, ([name, p]) => [
     el('td', { textContent: name }), num(p.connections), num(`${p.authOk}/${p.authAttempts}`),
     el('td', { textContent: top(p, 'topUsers') }), el('td', { textContent: top(p, 'topCredMarks') })]);
-  if ($('netsince')) $('netsince').textContent = net?.since ? `Counted since boot (${day(net.since)}). These counters reset on restart, unlike the event log.` : 'Protocol counters are not available.';
+  if ($('netsince')) $('netsince').textContent = net?.since ? `Counted since ${day(net.since)} (rebuilt from the event log on restart).` : 'Protocol counters are not available.';
 }
 
 const THEME = { cards: 'Card data', crypto: 'Crypto wallets', payroll: 'Payroll', signing: 'Signing keys', customers: 'Customer exports', network: 'Network inventory', identity: 'Directory', mail: 'Mail archive', payments: 'Payments', remote: 'Remote access', database: 'Databases' };

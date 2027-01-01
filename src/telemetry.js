@@ -421,8 +421,8 @@ const PAUSE = 60000, MAX_PAUSES = 8, MAX_RUNS = 50;
 // only ever added to; the numbers are rebuilt from it at start. A request
 // belongs to the run whose start is the latest one before it.
 export class Telemetry {
-  constructor({ dir, maxLogBytes, origins, restore = null }) {
-    this.origins = origins; this.restore = restore;
+  constructor({ dir, maxLogBytes, origins, restore = null, onReplay = null, replay: replayHook = null }) {
+    this.origins = origins; this.restore = restore; this.onReplay = onReplay || replayHook;
     this.dir = dir; this.maxLogBytes = maxLogBytes;
     this.file = dir && join(dir, 'events.jsonl');
     this.logBytes = 0; this.logFull = false; this.logError = null;
@@ -448,6 +448,7 @@ export class Telemetry {
   async load() {
     if (!this.dir) return;
     await mkdir(this.dir, { recursive: true });
+    await chmod(this.dir, 0o700).catch(() => {});
     if (!existsSync(this.file)) return;
     // It holds addresses of visitors: a log from an older version becomes private too.
     await chmod(this.file, 0o600).catch(() => {});
@@ -458,9 +459,13 @@ export class Telemetry {
   }
   async replay(end, also = null) {
     // Requests go on arriving while the file is read: they are added after it.
+    // onReplay sees every replayed record (like restore), so a boot-time
+    // aggregate can rebuild itself from the log. It is not offered the
+    // internal readLog in startRun({from}), which re-reads only to split runs.
+    const offer = (ev) => { also?.(ev); this.onReplay?.(ev); };
     this.missed = [];
     try {
-      this.useReplay(await this.readLog(end, also));
+      this.useReplay(await this.readLog(end, offer));
     } finally { this.missed = null; }
   }
   async readLog(end, also, mark = null) {

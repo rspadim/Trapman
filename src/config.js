@@ -65,7 +65,9 @@ export function loadConfig(env = process.env) {
     imap: number(env, 'HP_IMAP_PORT', 143, 0, 65535, true),
     smb: number(env, 'HP_SMB_PORT', 445, 0, 65535, true),
     mysql: number(env, 'HP_MYSQL_PORT', 3306, 0, 65535, true),
-    postgresql: number(env, env.HP_POSTGRESQL_PORT !== undefined ? 'HP_POSTGRESQL_PORT' : 'HP_PGSQL_PORT', 5432, 0, 65535, true),
+    // '' must not shadow the alias: an empty HP_POSTGRESQL_PORT falls back
+    // to HP_PGSQL_PORT (number() would otherwise default '' to 5432).
+    postgresql: number(env, env.HP_POSTGRESQL_PORT ? 'HP_POSTGRESQL_PORT' : 'HP_PGSQL_PORT', 5432, 0, 65535, true),
     redis: number(env, 'HP_REDIS_PORT', 6379, 0, 65535, true),
     tds: number(env, 'HP_TDS_PORT', 1433, 0, 65535, true),
     ftp: number(env, 'HP_FTP_PORT', 21, 0, 65535, true),
@@ -84,7 +86,7 @@ export function loadConfig(env = process.env) {
     wireguard: number(env, 'HP_WIREGUARD_PORT', 51820, 0, 65535, true),
   };
   netPorts['proxy-decoy'] = netPorts.socks; // enabled-name alias for the SOCKS listener
-  const protoList = (env.HP_PROTOCOLS || '').toLowerCase().split(',').map((s) => s.trim()).filter(Boolean);
+  const protoList = [...new Set((env.HP_PROTOCOLS || '').toLowerCase().split(',').map((s) => s.trim()).filter(Boolean))];
   const netEnabled = protoList.includes('all') ? [...KNOWN_NET] : protoList;
   for (const p of netEnabled) if (!KNOWN_NET.includes(p)) throw new Error(`HP_PROTOCOLS: unknown protocol ${p} (known: ${KNOWN_NET.join(', ')})`);
   const dashPortCheck = number(env, 'DASH_PORT', 9091, 0, 65535, true);
@@ -96,8 +98,29 @@ export function loadConfig(env = process.env) {
     if (seenPorts.has(pt)) throw new Error(`HP_${p.toUpperCase()}_PORT and HP_${seenPorts.get(pt).toUpperCase()}_PORT collide on ${pt}`);
     seenPorts.set(pt, p);
   }
+  // proxy-decoy also binds HP_HTTP_PROXY_PORT (a second listener behind the
+  // same name): that port must not collide with the maze, dashboard or any
+  // enabled net port (including its own SOCKS port) either.
+  if (netEnabled.includes('proxy-decoy') && netPorts.httpProxy !== 0) {
+    const hp = netPorts.httpProxy;
+    if (hp === port || hp === dashPortCheck) throw new Error('HP_HTTP_PROXY_PORT collides with the maze/dashboard port');
+    if (seenPorts.has(hp)) throw new Error(`HP_HTTP_PROXY_PORT and HP_${seenPorts.get(hp).toUpperCase()}_PORT collide on ${hp}`);
+  }
+  // Same strictness as the TRAP switches (not added to that list: HP_* is a
+  // separate namespace), but only unset/''/'0'/'1' are accepted here.
+  if (!/^(1|0)?$/.test(env.HP_PROXY_PROTOCOL ?? '')) throw new Error('HP_PROXY_PROTOCOL must be 1, or empty or 0 for off');
+  // Who may claim a source IP in a PROXY header. Unset trusts loopback and
+  // the private ranges a front-door container lives on (the Docker bridge
+  // frontend); set HP_PROXY_TRUST to the exact frontend CIDRs, or '' to
+  // trust nobody. Never enable HP_PROXY_PROTOCOL on ports also published
+  // directly: a direct client inside a trusted range could spoof its IP.
+  const proxyTrustDefault = '127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,::1/128,fd00::/8,fe80::/10';
+  const proxyTrustInner = env.HP_PROXY_TRUST === undefined ? allowed(proxyTrustDefault)
+    : env.HP_PROXY_TRUST === '' ? { has: () => false } : allowed(env.HP_PROXY_TRUST);
+  const proxyTrust = { has: (ip) => proxyTrustInner.has(String(ip || '').replace(/^::ffff:/i, '')) };
   const net = {
     enabled: netEnabled, ports: netPorts,
+    proxyProtocol: env.HP_PROXY_PROTOCOL === '1', proxyTrust,
     drainMs: number(env, 'HP_NET_DRAIN_MS', 5000, 0, 60000, true),
     idleMs: number(env, 'HP_NET_IDLE_MS', 60000, 1000, 3600000, true),
   };

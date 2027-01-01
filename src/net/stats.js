@@ -1,5 +1,10 @@
 // Bounded per-protocol counters for the dashboard (architecture §3).
-// Fed from the app.js emit wrapper, never from protocols directly. Event
+// Fed from the app.js emit wrapper, never from protocols directly, and
+// rebuilt at boot by replaying the event log through observeReplay (see
+// Telemetry onReplay in app.js), so the counts survive a restart within
+// the same caps as a live run. snapshot().since is the boot time, moved
+// back to the earliest observed protocol event when one predates it (a
+// replayed log event). Event
 // field names vary between net modules, so reads are tolerant: several
 // spellings are accepted for user, credential mark, action and auth result.
 // Secrets are never read here: only the one-way marks (credMark/passMark)
@@ -52,6 +57,8 @@ export function makeNetStats({ since, maxTop = MAX_TOP, maxSids = MAX_SIDS, maxP
   const capSids = Number.isSafeInteger(maxSids) && maxSids > 0 ? maxSids : MAX_SIDS;
   const capProtos = Number.isSafeInteger(maxProtos) && maxProtos > 0 ? maxProtos : MAX_PROTOS;
   const boot = Number.isFinite(Number(since)) && Number(since) > 0 ? Number(since) : Date.now();
+  let replaySince = null; // earliest ts seen via a replayed (log) event
+  let earliest = null; // earliest valid event ts seen at all
   const pros = new Map(); // proto -> counters; kept ordered by last use
   let listeners = [];
 
@@ -63,13 +70,17 @@ export function makeNetStats({ since, maxTop = MAX_TOP, maxSids = MAX_SIDS, maxP
     return p;
   };
 
-  function observe(ev) {
+  function observe(ev, opts) {
     if (!ev || typeof ev !== 'object' || typeof ev.proto !== 'string') return;
     const name = ev.proto.trim().toLowerCase().slice(0, 32);
     if (!name) return;
     const p = protoFor(name);
     const t = Number(ev.ts);
-    const ts = Number.isFinite(t) && t > 0 ? t : Date.now();
+    const validTs = Number.isFinite(t) && t > 0 ? t : null;
+    const ts = validTs ?? Date.now();
+    const replay = opts === true || (opts && typeof opts === 'object' && opts.replay === true);
+    if (validTs !== null) earliest = earliest === null ? validTs : Math.min(earliest, validTs);
+    if (replay && validTs !== null) replaySince = replaySince === null ? validTs : Math.min(replaySince, validTs);
     p.first = p.first === null ? ts : Math.min(p.first, ts);
     p.last = p.last === null ? ts : Math.max(p.last, ts);
     addBounded(p.sids, str(ev.sid, 64), capSids);
@@ -138,9 +149,11 @@ export function makeNetStats({ since, maxTop = MAX_TOP, maxSids = MAX_SIDS, maxP
     .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
     .map(([name, count]) => ({ name, count }));
 
+  function observeReplay(ev) { observe(ev, { replay: true }); }
+
   function snapshot() {
     return {
-      since: boot,
+      since: Math.min(boot, earliest ?? boot, replaySince ?? boot),
       protocols: Object.fromEntries([...pros.entries()].map(([name, p]) => [name, {
         connections: p.connections, authAttempts: p.authAttempts, authOk: p.authOk,
         uniqSids: p.sids.size, first: p.first, last: p.last,
@@ -150,5 +163,5 @@ export function makeNetStats({ since, maxTop = MAX_TOP, maxSids = MAX_SIDS, maxP
     };
   }
 
-  return { observe, setListeners, snapshot };
+  return { observe, observeReplay, setListeners, snapshot };
 }
