@@ -34,7 +34,7 @@ import net from 'node:net';
 import { createHmac, createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { makeSeed } from '../seed.js';
 import { wireguardKeys } from './wireguard.js';
-import { zipBaitFor, excelBaitFor } from '../zipbait.js';
+import { zipBaitFor, excelBaitFor, buildNestedZipBait } from '../zipbait.js';
 import { makeContentStore } from '../contentstore.js';
 
 // ---------------------------------------------------------------- constants
@@ -447,7 +447,8 @@ const DISK_NAMES = ['Files', 'Shared', 'Backup', 'Transfer', 'Docs', 'Data', 'Ar
 const SUBDIR_NAMES = ['Archive', 'Backups', 'Finance', 'HR', 'IT', 'Projects', 'Scans', 'Users', 'Legal', 'Ops'];
 const TEXT_NAMES = ['README.txt', 'notes.txt', 'memo.txt', 'handbook.txt', 'plan.txt', 'report.txt', 'handoff.txt', 'internal-notes.txt'];
 const BAIT_NAMES = ['credentials.txt', 'keys.txt'];
-const BLOB_NAMES = ['backup.zip', 'vault.kdbx', 'archive-2024.zip', 'snapshot.kdbx', 'export.zip'];
+const BLOB_NAMES = ['backup.zip', 'vault.kdbx', 'archive-2024.zip', 'snapshot.kdbx', 'export.zip', 'full-backup.zip'];
+const blobKind = (n) => (n === 'full-backup.zip' ? 'bomb' : n.endsWith('.zip') ? 'zip' : 'blob');
 const PIPES = ['srvsvc', 'wkssvc', 'samr', 'lsarpc', 'netlogon'];
 function shareNames(W) {
   const count = 3 + W.int(2, 'smb', 'share-count');
@@ -530,14 +531,14 @@ function buildShare(W, name, type) {
       add(mkEntry(W, name, '', 'budget-2024.xlsx', 'excel'));
     }
     const blobName = W.pick(BLOB_NAMES, 'smb', 'blob', name);
-    add(mkEntry(W, name, '', blobName, blobName.endsWith('.zip') ? 'zip' : 'blob'));
+    add(mkEntry(W, name, '', blobName, blobKind(blobName)));
     for (const d of dirs) {
       for (const t of pickDistinct(W, TEXT_NAMES, 2, 'smb', 'subtext', name, d)) {
         add(mkEntry(W, name, d, t, 'text'));
       }
       if (W.chance(0.6, 'smb', 'subblob', name, d)) {
         const subBlob = W.pick(BLOB_NAMES, 'smb', 'subblob-name', name, d);
-        add(mkEntry(W, name, d, subBlob, subBlob.endsWith('.zip') ? 'zip' : 'blob'));
+        add(mkEntry(W, name, d, subBlob, blobKind(subBlob)));
       }
     }
   }
@@ -657,8 +658,14 @@ function excelFor(W, entry, sid) {
   }
   return excelBaitFor({ world: W, entryPath: entry.path, filename: entry.name, rows });
 }
+function bombFor(W, entry, sid) {
+  let inner = zipInnerText(W, entry, sid);
+  while (Buffer.byteLength(inner, 'utf8') < 262144) inner += inner;
+  return buildNestedZipBait({ world: W, entryPath: entry.path, filename: entry.name, innerName: 'backup.log', content: inner, corruptTail: true });
+}
 function contentLength(W, entry, sid) {
   if (entry.kind === 'text') return Buffer.byteLength(contentText(W, entry, sid), 'utf8');
+  if (entry.kind === 'bomb') return bombFor(W, entry, sid).length;
   if (entry.kind === 'excel') return excelFor(W, entry, sid).length;
   if (entry.kind === 'zip') return zipFor(W, entry, sid).length;
   if (entry.kind === 'blob') return entry.blobSize;
@@ -682,6 +689,7 @@ function contentSlice(W, entry, sid, offset, length) {
     const full = Buffer.from(contentText(W, entry, sid), 'utf8');
     return full.subarray(offset, offset + length);
   }
+  if (entry.kind === 'bomb') return bombFor(W, entry, sid).subarray(offset, offset + length);
   if (entry.kind === 'excel') return excelFor(W, entry, sid).subarray(offset, offset + length);
   if (entry.kind === 'zip') return zipFor(W, entry, sid).subarray(offset, offset + length);
   if (entry.kind === 'blob') return blobSlice(W, entry, offset, length);

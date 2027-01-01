@@ -5,7 +5,7 @@ import { inflateRawSync } from 'node:zlib';
 import { loadConfig } from '../src/config.js';
 import { makeSeed } from '../src/seed.js';
 import { makeWorld } from '../src/world.js';
-import { buildZipBait, excelBaitFor, hintedPassword, isHintedZip, sealedPassword } from '../src/zipbait.js';
+import { buildZipBait, buildNestedZipBait, excelBaitFor, hintedPassword, isHintedZip, sealedPassword } from '../src/zipbait.js';
 
 const world = makeWorld(makeSeed('zipbait-test-secret-0123456789abcdef'), loadConfig({ TRAP_DELAY_MS: '0' }));
 
@@ -108,4 +108,48 @@ test('password excel bait decrypts to a valid xlsx carrying the token row', () =
   assert.ok(names.includes('[Content_Types].xml'));
   assert.ok(names.includes('xl/workbook.xml'));
   assert.match(sheet, /svc token: twk-xyz/);
+});
+
+function plainEntries(buf) {
+  const out = [];
+  let off = 0;
+  while (off + 30 <= buf.length && buf.readUInt32LE(off) === 0x04034b50) {
+    const compSize = buf.readUInt32LE(off + 18);
+    const nameLen = buf.readUInt16LE(off + 26);
+    const extraLen = buf.readUInt16LE(off + 28);
+    const name = buf.toString('utf8', off + 30, off + 30 + nameLen);
+    const data = buf.subarray(off + 30 + nameLen + extraLen, off + 30 + nameLen + extraLen + compSize);
+    out.push({ name, content: inflateRawSync(data) });
+    off += 30 + nameLen + extraLen + compSize;
+  }
+  return out;
+}
+
+function deepestEntries(buf) {
+  let cur = buf;
+  for (;;) {
+    const entries = plainEntries(cur);
+    if (entries.length && entries.every((e) => e.name.endsWith('.zip'))) { cur = entries[0].content; continue; }
+    return entries;
+  }
+}
+
+test('nested bomb multiplies size; corruptTail garbles only the innermost payload', () => {
+  const inner = 'backup segment ok\n'.repeat(200);
+  const args = {
+    world, entryPath: 'Docs/full-backup.zip', filename: 'full-backup.zip', innerName: 'backup.log', content: inner, depth: 3, branch: 2,
+  };
+  const clean = buildNestedZipBait(args);
+  assert.ok(clean.length < Buffer.byteLength(inner), 'download smaller than one inner copy');
+  const cleanEnd = deepestEntries(clean);
+  assert.equal(cleanEnd.length, 1);
+  assert.equal(cleanEnd[0].name, 'backup.log');
+  assert.equal(cleanEnd[0].content.toString('utf8'), inner);
+
+  const corrupt = buildNestedZipBait({ ...args, corruptTail: true });
+  const bad = deepestEntries(corrupt)[0].content;
+  assert.equal(bad.length, Buffer.byteLength(inner));
+  const cut = Math.floor(Buffer.byteLength(inner) * 0.85);
+  assert.deepEqual(bad.subarray(0, cut), Buffer.from(inner).subarray(0, cut), 'first 85% intact');
+  assert.notDeepEqual(bad.subarray(cut), Buffer.from(inner).subarray(cut), 'tail garbled');
 });

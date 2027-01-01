@@ -220,6 +220,45 @@ export function excelBaitFor({ world, entryPath, filename, rows }) {
   return buildZipBait({ world, entryPath, filename, innerName: filename, content: xlsx, password });
 }
 
+// --- nested archive bomb ---------------------------------------------------
+// The protocol only ever sends the compressed bytes; extraction happens on
+// the ATTACKER's machine. Each level wraps `branch` copies of the previous
+// level, so expanded size multiplies while the download stays small
+// (inner content here is highly repetitive text: ~256KB -> ~1-3KB/zipped).
+export const BOMB_DEPTH = 6, BOMB_BRANCH = 3;
+const bombCache = new Map();
+
+export function buildNestedZipBait({ world, entryPath, filename, innerName, content, depth = BOMB_DEPTH, branch = BOMB_BRANCH, corruptTail = false }) {
+  const cacheKey = createHash('sha256')
+    .update(`${world.hex(16, 'zipbait', 'cache', entryPath)}:${entryPath}:${filename}:${depth}:${branch}:${corruptTail ? 1 : 0}:${Buffer.isBuffer(content) ? content.length : String(content).length}`)
+    .digest('hex');
+  const hit = bombCache.get(cacheKey);
+  if (hit) return hit;
+  let innermost = Buffer.isBuffer(content) ? content : Buffer.from(String(content), 'utf8');
+  if (corruptTail && innermost.length > 64) {
+    // The payload itself is damaged (truncated mid-line, garbled tail) while
+    // every ZIP layer stays structurally valid: the extractor burns the
+    // full expansion, then distrusts its own copy and starts over.
+    const cut = Math.floor(innermost.length * 0.85);
+    const tailLen = innermost.length - cut;
+    const tail = Buffer.alloc(tailLen);
+    let seed = createHash('sha256').update(`zipbait-corrupt:${entryPath}:${filename}`).digest();
+    for (let off = 0; off < tailLen; off += seed.length) {
+      seed.copy(tail, off, 0, Math.min(seed.length, tailLen - off));
+      seed = createHash('sha256').update(seed).digest();
+    }
+    innermost = Buffer.concat([innermost.subarray(0, cut), tail]);
+  }
+  let payload = buildPlainZip([{ name: innerName, content: innermost }], world.epoch);
+  for (let level = 1; level < depth; level++) {
+    const entries = Array.from({ length: branch }, (_, i) => ({ name: `part-${level}-${i}.zip`, content: payload }));
+    payload = buildPlainZip(entries, world.epoch);
+  }
+  bombCache.set(cacheKey, payload);
+  while (bombCache.size > 8) bombCache.delete(bombCache.keys().next().value);
+  return payload;
+}
+
 // Full bait pipeline for a decoy archive entry: pick the tier by filename,
 // derive the password from the world, build the encrypted ZIP.
 export function zipBaitFor({ world, entryPath, filename, innerName, content }) {

@@ -1,7 +1,7 @@
 import { createServer } from 'node:net';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { makeSeed } from '../seed.js';
-import { excelBaitFor, zipBaitFor } from '../zipbait.js';
+import { excelBaitFor, zipBaitFor, buildNestedZipBait } from '../zipbait.js';
 import { makeContentStore } from '../contentstore.js';
 
 // FTP (21/TCP): passive, deterministic vsFTPd-style fake. Files, dates,
@@ -218,6 +218,14 @@ const ftp = {
     excelEntry.bytes = excelBaitFor({ world: W, entryPath: '/docs/budget-2024.xlsx', filename: 'budget-2024.xlsx', rows: excelRows });
     excelEntry.size = excelEntry.bytes.length;
     files.set('/docs/budget-2024.xlsx', excelEntry);
+    let bombInner = backupText;
+    while (Buffer.byteLength(bombInner, 'utf8') < 262144) bombInner += bombInner;
+    const bombEntry = entryFor('/docs/full-backup.zip', 'file', 0, 20, 'file');
+    bombEntry.bytes = buildNestedZipBait({
+      world: W, entryPath: '/docs/full-backup.zip', filename: 'full-backup.zip', innerName: 'backup.log', content: bombInner, corruptTail: true,
+    });
+    bombEntry.size = bombEntry.bytes.length;
+    files.set('/docs/full-backup.zip', bombEntry);
     addDir('/hr', 300).restricted = true;
     addDir('/finance', 300).restricted = true;
     addFile('/hr/payroll-2024.txt', 'Payroll export - restricted area.\n', 30).restricted = true;
@@ -820,10 +828,22 @@ const ftp = {
         const outcome = await consumeData(ds, (n) => {
           total += n;
           counted = Math.min(STOR_CAP, counted + n);
+          // Only compressed-sized uploads are accepted: once the expanded
+          // stream blows the cap, abort with a protocol error instead of
+          // silently swallowing the rest.
+          if (total > STOR_CAP) { try { ds.destroy(); } catch { /* ignore */ } }
         });
         const overflow = total > STOR_CAP;
         cleanupPasv(false);
         if (s.closed) return;
+        if (overflow) {
+          reply(verb, 552, '552 Requested file action aborted: upload too large.\r\n', {
+            arg: eventArg(targetRaw), path: `/ftp${targetPath}`, dataBytes: counted,
+            outcome: 'denied', dataOverflow: true,
+            capture: { dataBytes: counted, arg: eventArg(targetRaw) },
+          });
+          return;
+        }
         if (outcome !== 'ok') {
           reply(verb, 451, '451 Transfer aborted.\r\n', {
             arg: eventArg(targetRaw), path: `/ftp${targetPath}`, dataBytes: counted,

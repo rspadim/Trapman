@@ -458,12 +458,13 @@ test('STOR/STOU sink uploads, count capped bytes and never write to the real fil
   ev = lastEvent((e) => e.method === 'STOU');
   assert.equal(ev.dataBytes, 10);
 
-  // Over the 1 MB cap: still consumed and discarded, counted at the cap.
+  // Over the 1 MB cap: only compressed-sized uploads are accepted — the
+  // sink aborts with 552 instead of swallowing the expanded stream.
   data = await pasvData(c);
   t.after(() => data.destroy());
   assert.equal((await c.cmd('STOR big.bin')).code, 150);
   data.sock.end(Buffer.alloc(STOR_CAP + 1234, 0x78));
-  assert.equal((await c.reply()).code, 226);
+  assert.equal((await c.reply()).code, 552);
   ev = lastEvent((e) => e.method === 'STOR' && e.arg === 'big.bin');
   assert.equal(ev.dataBytes, STOR_CAP);
   assert.equal(ev.dataOverflow, true);
