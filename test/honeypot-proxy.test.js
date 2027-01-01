@@ -76,7 +76,7 @@ test('validator rejects stream/http listen collisions and unknown services, tole
 
   const extraService = clone();
   extraService.streams = [{ listen: 2223, to: 'sshd:22' }];
-  assert.deepEqual(validateRoutes(extraService, { allowlist: ['app', 'honeypot', 'sshd'] }), []);
+  assert.deepEqual(validateRoutes(extraService, { allowlist: ['app', 'honeypot', 'sshd'], streamAllow: ['sshd:22'] }), []);
 });
 
 test('renderProxy is deterministic and contains real, decoy, stream and default blocks', () => {
@@ -150,4 +150,37 @@ test('CLIs: --help exits 0, missing input exits 2, validator reports valid/inval
   const badPath = join(dir, 'bad.json');
   writeFileSync(badPath, JSON.stringify(bad));
   assert.equal(spawnSync(process.execPath, [VALIDATE, badPath], { encoding: 'utf8', cwd: ROOT }).status, 1);
+});
+
+test('security regressions: cert injection, stream-to-app, upstream port pin, upstream name collisions, wildcard real', () => {
+  const inject = clone();
+  const tlsRoute = inject.routes.find((r) => r.tls);
+  tlsRoute.cert = '/etc/nginx/certs/a.pem;\n location /dash/ { proxy_pass http://honeypot:9091; }\n #';
+  assert.ok(validateRoutes(inject).some((e) => e.includes('.cert:')), validateRoutes(inject).join('; '));
+
+  const streamApp = clone();
+  streamApp.streams = [{ listen: 22, to: 'app:2375' }];
+  assert.ok(validateRoutes(streamApp).some((e) => e.includes('streams[0].to:')), validateRoutes(streamApp).join('; '));
+  assert.deepEqual(validateRoutes(streamApp, { streamAllow: ['app:2375'] }), []);
+
+  const badPort = clone();
+  badPort.routes[0].upstream = 'app:2375';
+  assert.ok(validateRoutes(badPort).some((e) => e.includes('must use port 80')), validateRoutes(badPort).join('; '));
+
+  const collide = clone();
+  collide.routes = [
+    { serverName: 'a-b.example.com', kind: 'decoy', listen: 80, upstream: 'honeypot:8088' },
+    { serverName: 'a.b-example.com', kind: 'decoy', listen: 80, upstream: 'honeypot:8088' },
+  ];
+  assert.ok(validateRoutes(collide).some((e) => e.includes('upstream name')), validateRoutes(collide).join('; '));
+
+  const wild = clone();
+  wild.routes = [{ serverName: '*.example.com', kind: 'real', listen: 80, upstream: 'app:80' }];
+  assert.ok(validateRoutes(wild).some((e) => e.includes('wildcard')), validateRoutes(wild).join('; '));
+
+  const wrongTypes = clone();
+  wrongTypes.routes = [{ serverName: 42, kind: 'decoy', listen: 80, upstream: ['honeypot:8088'] }];
+  let errors;
+  assert.doesNotThrow(() => { errors = validateRoutes(wrongTypes); });
+  assert.ok(errors.length > 0);
 });

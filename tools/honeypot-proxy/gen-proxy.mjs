@@ -69,6 +69,7 @@ function renderNginx(spec) {
       'stream {',
       '    resolver 127.0.0.11 valid=30s ipv6=off;',
       '    resolver_timeout 5s;',
+      '    limit_conn_zone $binary_remote_addr zone=stream_conn:10m;',
     );
     for (const s of streams) {
       lines.push(
@@ -84,6 +85,7 @@ function renderNginx(spec) {
         `        listen ${s.listen};`,
         `        proxy_pass v_stream_${s.listen};`,
         '        proxy_timeout 300s;',
+        '        limit_conn stream_conn 100;',
         '    }',
       );
     }
@@ -177,6 +179,7 @@ function renderCompose(spec) {
   if (hasTls) lines.push('      - ./certs:/etc/nginx/certs:ro');
   lines.push('    ports:');
   for (const p of portsToPublish) lines.push(`      - "\${HP_BIND:-127.0.0.1}:${p}:${p}"`);
+  lines.push('    networks: [frontnet, honeynet]');
 
   lines.push(
     '',
@@ -185,6 +188,7 @@ function renderCompose(spec) {
     '  # unpublished: the frontend is the only way in.',
     '  app:',
     '    image: nginx:alpine',
+    '    networks: [frontnet]',
     '',
     '  honeypot:',
     '    build:',
@@ -222,7 +226,21 @@ function renderCompose(spec) {
   for (const p of decoyPorts) {
     lines.push(`      - "${bindPrefix(p)}:${p.hostPort}:${p.containerPort}${p.proto === 'udp' ? '/udp' : ''}"`);
   }
-  lines.push('', 'volumes:', '  hp-data:');
+  lines.push(
+    '    networks: [honeynet]',
+    '',
+    '# Segmented by construction: app only talks to the frontend (frontnet),',
+    '# the honeypot only to the frontend (honeynet); app can never reach',
+    '# honeypot:9091 except through the frontend itself.',
+    'networks:',
+    '  frontnet:',
+    '    driver: bridge',
+    '  honeynet:',
+    '    driver: bridge',
+    '',
+    'volumes:',
+    '  hp-data:',
+  );
   return `${lines.join('\n')}\n`;
 }
 
@@ -236,7 +254,7 @@ export function renderProxy(spec, opts) {
 }
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const USAGE_G = 'usage: node tools/honeypot-proxy/gen-proxy.mjs --input <routes.json> [--out-dir <dir>] [--allowlist a,b,c]';
+const USAGE_G = 'usage: node tools/honeypot-proxy/gen-proxy.mjs --input <routes.json> [--out-dir <dir>] [--allowlist a,b,c] [--stream-allow svc:port,...] [--upstream-ports svc:port,...]';
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const argv = process.argv.slice(2);
@@ -244,6 +262,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   let input = null;
   let outDir = resolve(HERE, 'out');
   let allowlist = null;
+  let streamAllow = null;
+  let upstreamPorts = null;
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--input') {
       input = argv[++i];
@@ -256,6 +276,15 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       const value = argv[++i];
       if (!value) { console.error(`gen-proxy: --allowlist needs a value\n${USAGE_G}`); process.exit(2); }
       allowlist = value.split(',').map((s) => s.trim()).filter(Boolean);
+      if (!allowlist.length) { console.error(`gen-proxy: --allowlist needs at least one service\n${USAGE_G}`); process.exit(2); }
+    } else if (argv[i] === '--stream-allow') {
+      const value = argv[++i];
+      if (!value) { console.error(`gen-proxy: --stream-allow needs a value\n${USAGE_G}`); process.exit(2); }
+      streamAllow = value.split(',').map((s) => s.trim()).filter(Boolean);
+    } else if (argv[i] === '--upstream-ports') {
+      const value = argv[++i];
+      if (!value) { console.error(`gen-proxy: --upstream-ports needs a value\n${USAGE_G}`); process.exit(2); }
+      upstreamPorts = value.split(',').map((s) => s.trim()).filter(Boolean);
     } else if (argv[i].startsWith('-')) {
       console.error(`gen-proxy: unknown flag ${argv[i]}\n${USAGE_G}`); process.exit(2);
     } else if (!input) {
@@ -267,14 +296,18 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   if (!input) { console.error(`gen-proxy: ${USAGE_G}`); process.exit(2); }
   try {
     const spec = JSON.parse(readFileSync(input, 'utf8'));
-    const opts = allowlist ? { allowlist } : undefined;
-    const errors = validateRoutes(spec, opts);
+    const opts = {};
+    if (allowlist) opts.allowlist = allowlist;
+    if (streamAllow) opts.streamAllow = streamAllow;
+    if (upstreamPorts) opts.upstreamPorts = upstreamPorts;
+    const finalOpts = Object.keys(opts).length ? opts : undefined;
+    const errors = validateRoutes(spec, finalOpts);
     if (errors.length) {
       console.error(`gen-proxy: INVALID (${errors.length} errors), nothing written:`);
       for (const e of errors) console.error(`  - ${e}`);
       process.exit(1);
     }
-    const { compose, nginx } = renderProxy(spec, opts);
+    const { compose, nginx } = renderProxy(spec, finalOpts);
     mkdirSync(outDir, { recursive: true });
     writeFileSync(resolve(outDir, 'compose.yml'), compose);
     writeFileSync(resolve(outDir, 'nginx.conf'), nginx);
