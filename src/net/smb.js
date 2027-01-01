@@ -82,12 +82,12 @@ const NTLM = {
   UNICODE: 0x00000001, OEM: 0x00000002, REQUEST_TARGET: 0x00000004,
   NTLM: 0x00000200, ANONYMOUS: 0x00000800, DOMAIN_SUPPLIED: 0x00001000,
   WORKSTATION_SUPPLIED: 0x00002000, ALWAYS_SIGN: 0x00008000,
-  TARGET_TYPE_DOMAIN: 0x00010000, VERSION: 0x02000000,
+  TARGET_TYPE_DOMAIN: 0x00010000, TARGET_INFO: 0x00080000, VERSION: 0x02000000,
   NTLM_128: 0x20000000, KEY_EXCH: 0x40000000, NTLM_56: 0x80000000,
 };
 // Spec SS3 Type 2 flag mask.
 const TYPE2_MASK = NTLM.UNICODE | NTLM.REQUEST_TARGET | NTLM.NTLM | NTLM.ALWAYS_SIGN |
-  NTLM.NTLM_128 | NTLM.KEY_EXCH | NTLM.VERSION | NTLM.TARGET_TYPE_DOMAIN;
+  NTLM.NTLM_128 | NTLM.KEY_EXCH | NTLM.VERSION | NTLM.TARGET_TYPE_DOMAIN | NTLM.TARGET_INFO;
 
 // ------------------------------------------------------------ small helpers
 const sleep = (ms) => new Promise((r) => { const t = setTimeout(r, ms); t.unref?.(); });
@@ -382,7 +382,7 @@ function parseType1(buf) {
   return { flags, domain, host, version };
 }
 function buildType2(persona, challenge, clientFlags) {
-  const flags = (clientFlags & TYPE2_MASK) | NTLM.NTLM | NTLM.REQUEST_TARGET;
+  const flags = (clientFlags & TYPE2_MASK) | NTLM.NTLM | NTLM.REQUEST_TARGET | NTLM.TARGET_INFO;
   const targetName = utf16le(persona.domainShort);
   const ts = Buffer.alloc(8);
   ts.writeBigUInt64LE(persona.epochFiletime, 0);
@@ -1026,14 +1026,13 @@ const smb = {
         if (offered.has(0x0002)) {
           const d = Buffer.alloc(8);
           d.writeUInt16LE(3, 0);
-          [2, 3, 0].forEach((c, i) => d.writeUInt16LE(c, 2 + i * 2));
+          [2, 1, 0].forEach((c, i) => d.writeUInt16LE(c, 2 + i * 2));
           ctxs.push([0x0002, d]);
         }
-        if (offered.has(0x0008)) {
-          const d = Buffer.alloc(4);
-          d.writeUInt16LE(1, 0); d.writeUInt16LE(0, 2);
-          ctxs.push([0x0008, d]);
-        }
+        // Encryption context deliberately not echoed: selecting a cipher we
+        // do not actually negotiate breaks smbclient at negotiate time
+        // (cipher 0 is invalid); omitting it keeps the session plaintext,
+        // which is what this listener implements.
       }
       const fixed = Buffer.alloc(64);
       fixed.writeUInt16LE(65, 0);
