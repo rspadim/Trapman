@@ -32,6 +32,7 @@ export function makeServices(world, adapt = null) {
   const { int, pick, chance, hex, profile, themes: THEMES } = world;
   const ITEMS = `/v1/${profile.item}s`, V = world.vary;
   const DOCS = world.contentStoreEnabled ? makeContentStore(world) : null;
+  const docAttempts = new Map();
 
   // Hands out the next host, with or without a credential for it.
   function clue(ctx, slot, withCred = true) {
@@ -592,7 +593,15 @@ export function makeServices(world, adapt = null) {
     // serve, rendered for this HTTP session. Off by default: no route at all.
     if (DOCS && ctx.method === 'GET' && ctx.host.role === 'portal') {
       const dm = /^\/docs\/([a-z0-9-]+)\.txt$/.exec(ctx.path);
-      if (dm && DOCS.hasDoc(dm[1])) return text(DOCS.render(dm[1], ctx.sid));
+      if (dm && DOCS.hasDoc(dm[1])) {
+        const slug = dm[1];
+        const attempt = (docAttempts.get(slug) || 0) + 1;
+        docAttempts.set(slug, attempt);
+        if (int(100, 'http-flaky', slug, attempt) < 30) {
+          return { status: 503, type: 'text/plain; charset=utf-8', body: 'Service temporarily unavailable\n', headers: { 'Retry-After': '2' } };
+        }
+        return text(DOCS.render(slug, ctx.sid));
+      }
     }
     // Switches, access points and printers have nothing to give, whatever is asked.
     if (V && Object.hasOwn(GEAR, ctx.host.role)) return { status: 403, ...V.gear(ctx.host.label, GEAR[ctx.host.role]) };

@@ -129,9 +129,12 @@ test('HTTP serves store docs only when TRAP_CONTENTSTORE=1 (byte-identical to th
   t.after(() => app.close());
   const sid = app.world.hex(8, 'sid', '127.0.0.1');
   const expected = makeContentStore(app.world, { cfg: cfgOn }).render('backup-instructions', sid);
-  const res = await fetch(`http://127.0.0.1:${app.port}/docs/backup-instructions.txt`);
-  assert.equal(res.status, 200);
-  assert.equal(await res.text(), expected);
+  let body = null;
+  for (let attempt = 0; attempt < 8 && body === null; attempt++) {
+    const res = await fetch(`http://127.0.0.1:${app.port}/docs/backup-instructions.txt`);
+    if (res.status === 200) body = await res.text();
+  }
+  assert.equal(body, expected);
 
   const cfgOff = loadConfig({
     TRAP_DOMAIN: 'example.test', TRAP_PORT: '0', DASH_PORT: '0', TRAP_DELAY_MS: '0',
@@ -140,4 +143,31 @@ test('HTTP serves store docs only when TRAP_CONTENTSTORE=1 (byte-identical to th
   t.after(() => appOff.close());
   const resOff = await fetch(`http://127.0.0.1:${appOff.port}/docs/backup-instructions.txt`);
   assert.notEqual(await resOff.text(), expected);
+});
+
+test('HTTP doc downloads fail intermittently (503) on deterministic attempts, then succeed whole', async (t) => {
+  const secret = 'flaky-http-seed-2'; // attempts 1-2 roll <30 (503), attempt 3 succeeds
+  const cfgOn = loadConfig({
+    TRAP_DOMAIN: 'example.test', TRAP_PORT: '0', DASH_PORT: '0', TRAP_DELAY_MS: '0', TRAP_CONTENTSTORE: '1',
+  });
+  const app = await startApp(cfgOn, secret, { persist: false });
+  t.after(() => app.close());
+  const sid = app.world.hex(8, 'sid', '127.0.0.1');
+  const expected = makeContentStore(app.world, { cfg: cfgOn }).render('backup-instructions', sid);
+  let saw503 = false;
+  let saw200 = false;
+  for (let attempt = 1; attempt <= 8; attempt++) {
+    const expect503 = app.world.int(100, 'http-flaky', 'backup-instructions', attempt) % 100 < 30;
+    const res = await fetch(`http://127.0.0.1:${app.port}/docs/backup-instructions.txt`);
+    if (expect503) {
+      assert.equal(res.status, 503, `attempt ${attempt}`);
+      saw503 = true;
+    } else {
+      assert.equal(res.status, 200, `attempt ${attempt}`);
+      assert.equal(await res.text(), expected);
+      saw200 = true;
+    }
+  }
+  assert.ok(saw200, 'eventually succeeds whole');
+  assert.ok(saw503, 'at least one intermittent failure in 8 attempts for this seed');
 });

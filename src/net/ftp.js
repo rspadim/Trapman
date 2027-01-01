@@ -179,6 +179,7 @@ const ftp = {
     ].join('\n');
 
     const dirs = new Map(), files = new Map(), children = new Map();
+    const retrAttempts = new Map();
     const entryFor = (path, type, size, daysBack, key) => ({
       name: path === '/' ? '/' : path.slice(path.lastIndexOf('/') + 1),
       path, type, size, mtimeMs: dateMsFor(daysBack, 'file', path, key),
@@ -211,6 +212,7 @@ const ftp = {
       world: W, entryPath: '/docs/backup-2024.zip', filename: 'backup-2024.zip', innerName: 'token.txt', content: backupText,
     });
     zipEntry.size = zipEntry.bytes.length;
+    zipEntry.flaky = true;
     files.set('/docs/backup-2024.zip', zipEntry);
     const excelRows = [['Name', 'Team', 'Login', 'ExportRef', 'Note'],
       ...people.slice(0, 8).map((p, i) => [p.name, p.team, p.login, `EXP-${1000 + i}`, i === 0 && baitTokens[0] ? `svc token: ${baitTokens[0]}` : ''])];
@@ -231,7 +233,7 @@ const ftp = {
     addFile('/hr/payroll-2024.txt', 'Payroll export - restricted area.\n', 30).restricted = true;
     addFile('/finance/budget-2024.xlsx', 'restricted', 30).restricted = true;
     addFile('/docs/contacts.txt', contactsText, 30);
-    addFile('/docs/notes.txt', notesText, 60);
+    addFile('/docs/notes.txt', notesText, 60).flaky = true;
     for (const d of dirs.keys()) children.set(d, []);
     const parentOf = (path) => (path === '/' ? '/' : (path.slice(0, path.lastIndexOf('/')) || '/'));
     const baseName = (path) => (path === '/' ? '/' : path.slice(path.lastIndexOf('/') + 1));
@@ -793,6 +795,27 @@ const ftp = {
           cleanupPasv(true);
           if (!s.closed) reply('RETR', 425, '425 Failed to establish connection.\r\n', { arg: eventArg(targetRaw), path: '/ftp', outcome: 'refused' });
           return;
+        }
+        if (entry.flaky) {
+          const attempt = (retrAttempts.get(entry.path) || 0) + 1;
+          retrAttempts.set(entry.path, attempt);
+          if (intVal(100, 'ftp', 'flaky', entry.path, attempt) < 35) {
+            const frac = 20 + intVal(60, 'ftp', 'flaky-frac', entry.path, attempt);
+            const partial = wire.subarray(0, Math.floor((wire.length * frac) / 100));
+            await new Promise((resolve) => {
+              const to = setTimeout(resolve, 1000);
+              try { ds.write(partial, () => { clearTimeout(to); resolve(); }); } catch { clearTimeout(to); resolve(); }
+            });
+            try { ds.destroy(); } catch { /* ignore */ }
+            cleanupPasv(false);
+            if (s.closed) return;
+            reply('RETR', 451, '451 Transfer aborted.\r\n', {
+              arg: eventArg(targetRaw), path: `/ftp${targetPath}`,
+              dataBytes: partial.length, outcome: 'flaky', attempt,
+              capture: { dataBytes: partial.length, arg: eventArg(targetRaw) },
+            });
+            return;
+          }
         }
         await writeDataAndEnd(ds, wire);
         cleanupPasv(false);

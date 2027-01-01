@@ -585,3 +585,26 @@ test('restricted dirs deny CWD/RETR/LIST/SIZE/MLST with 550', async (t) => {
   t.after(() => data2.destroy());
   assert.equal((await c.cmd('LIST /finance')).code, 550);
 });
+
+test('flaky downloads abort mid-transfer on deterministic attempts, then succeed whole', async (t) => {
+  const c = await connectClient();
+  t.after(() => c.destroy());
+  await loginAnon(c);
+  let full = null;
+  for (let attempt = 1; attempt <= 8; attempt++) {
+    const expectFail = world.int(100, 'ftp', 'flaky', '/docs/notes.txt', attempt) % 100 < 35;
+    const data = await pasvData(c);
+    t.after(() => data.destroy());
+    const r = await c.cmd('RETR /docs/notes.txt');
+    const body = await data.text();
+    if (expectFail) {
+      assert.equal((await c.reply()).code, 451, `attempt ${attempt} should abort`);
+      assert.ok(body.length > 0 && (!full || body.length < full.length), `attempt ${attempt} partial`);
+    } else {
+      assert.equal(r.code, 150, `attempt ${attempt}`);
+      assert.equal((await c.reply()).code, 226, `attempt ${attempt}`);
+      full = body;
+    }
+  }
+  assert.ok(full && full.length > 0, 'eventually succeeds whole');
+});
