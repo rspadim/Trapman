@@ -24,7 +24,7 @@ A real agent finding its way in, drawn from the visitor log with invented names.
 
 **Contents:** [Quick start](#quick-start) · [How it works](#how-it-works) · [Architecture](#architecture) · [Generating world content](#generating-world-content) ·
 [Dashboard](#dashboard) · [Settings](#settings-environment) · [On your LAN](#trying-it-on-your-lan) ·
-[Cloudflare deployment](#deploy-on-a-server-with-cloudflare) · [Halfway honeypot](#halfway-honeypot-fronting-a-real-service) · [Updating](#updating) · [Safety](#safety) ·
+[Cloudflare deployment](#deploy-on-a-server-with-cloudflare) · [Halfway honeypot](#halfway-honeypot-fronting-a-real-service) · [Credentials and routes](#credentials-and-routes) · [Updating](#updating) · [Safety](#safety) ·
 [Ideas](#ideas-for-later) · [Testing](#testing) · [In the news](#in-the-news) · [Thanks](#thanks)
 
 ## Quick start
@@ -305,6 +305,45 @@ is one extra line in it. A visitor keeps its depth, since that is its place in t
 ## Halfway honeypot: fronting a real service
 
 With one external IP and a real service that must keep working, put a reverse proxy in front: real vhosts pass through to your application, and the decoy ports/subdomain on the same IP answer with the honeypot. It is a pseudo-firewall for people who know exactly what they exposed — not a firewall. A worked example (nginx + compose override, topologies for one-IP and multi-IP hosts, and the honest limits) lives in [`deploy/examples/frontdoor/`](deploy/examples/frontdoor/README.md).
+
+## Credentials and routes
+
+The front door and the honeypot decide "who gets in" two different ways, depending on what the protocol can express:
+
+**Protocols with credentials** (SSH, FTP, SMTP/POP3/IMAP, SMB, MySQL/PostgreSQL/TDS, Redis, LDAP, MQTT, and SNMP communities): the wrong credential is the signal. A planted decoy credential opens the maze; anything else is rejected slowly, in the protocol's own error shape, and captured as a keyed mark. The proxy never sees this decision — it passes the bytes through and the honeypot behind the decoy route plays gatekeeper.
+
+**Protocols without credentials** (public HTTP, DNS, Whois, Finger, Gopher, TFTP, Ident): there is no wrong password to capture, so knowing the exact name is the credential. The correct vhost/path/port reaches the real service; everything else lands on the decoy or a plain 404. The answers themselves are the fiction (a coherent invented zone, registry records, finger plans), and the routing table is the only secret.
+
+WireGuard sits between the two: the planted private key *is* the credential. With it, the handshake completes against a tunnel that goes nowhere; without it, silence — exactly like a real server.
+
+Per protocol, concretely:
+
+| Protocol | Credential | Wrong credential / no credential |
+|---|---|---|
+| SSH | password, keyboard-interactive, publickey | Planted decoy password/key logs into a fake shell; anything else fails slowly (`MaxAuthTries` then disconnect), marks only |
+| Telnet | login/password prompts | Seeded decoy accepted (25% of logins seeded deny); wrong → `Login incorrect` ×3, close |
+| SMTP | `AUTH PLAIN/LOGIN` after STARTTLS | Decoy/token accepted; pre-TLS AUTH is captured then refused `538`; relay to outside denied like Postfix |
+| POP3 | `USER/PASS`, `APOP`, `AUTH` | Decoy/token accepted with uniform delay; 3 failures close |
+| IMAP | `LOGIN`, `AUTHENTICATE` | Same mailbox as POP3/HTTP; wrong → tagged `NO`, slow |
+| FTP | `USER/PASS`, anonymous | Anonymous and seeded decoys accepted (25% deny subset); wrong → `530`×3 then `421`; some downloads abort mid-transfer (`451`) |
+| NNTP | `AUTHINFO USER/PASS` | v1 accepts any non-empty password after `USER` (events classify decoy/token/other); empty/missing still refused |
+| SMB | NTLMSSP user/password | Seeded weak passwords verify cryptographically; guest reaches `IPC$` only; wrong → `LOGON_FAILURE`; `Restricted` always denied |
+| MySQL | `caching_sha2_password` / native scramble | Decoy passwords verify; `dummy_fallback_auth` clients are switched to native; wrong → `1045` directly |
+| PostgreSQL | cleartext or MD5 (one method per world) | Decoy/common/world-token accepted; wrong → `FATAL 28P01` |
+| SQL Server (TDS) | Login7 user/password | World `db` credentials accept, seeded deny-set rejects (`18456`); inside TLS when the client insists on encryption |
+| Redis | `AUTH` user/password | Planted default/ACL/world-token credentials open; wrong → `WRONGPASS`; pre-auth commands get `NOAUTH` |
+| LDAP | bind DN + simple password | Any bind accepted anonymously or named (enumeration is the bait); the password is captured as a mark only |
+| MQTT | CONNECT username/password | Accepted (password kept as mark only); the bait is the topic traffic that follows, not the login |
+| SNMP | community string | Only `public` is answered; anything else is dropped silently, like real `snmpd` |
+| Memcached | none | Route only: anyone who reaches it gets the fake seeded dataset; the connection itself is the event |
+| HTTP maze | bait tokens per session | Wrong/no token never locks you out: it tells you which document holds the right one |
+| DNS | none | Route only: fictional zone answers, `NXDOMAIN` elsewhere, `AXFR` refused and logged |
+| Whois | none | Route only: fictional registry records for domain/IP/person, `No match` otherwise |
+| Finger | none | Route only: world plans for known logins, `User … does not exist.` otherwise |
+| Gopher | none | Route only: menus of the same documents other protocols serve; `restricted` selector only errors |
+| TFTP | none | Route only: fictional files by name, `ERROR 1` for unknown names |
+| Ident | none (the query is a port pair) | Route only: deterministic login per pair; garbage gets `ERROR : INVALID-PORT` |
+| WireGuard | X25519 private key possession | Planted client keys (A/B) complete a real handshake into a black-hole tunnel with a fake peer; unknown keys get silence |
 
 ## Trying it on your LAN
 

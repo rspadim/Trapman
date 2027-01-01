@@ -132,6 +132,28 @@ so normal clients see no difference from connecting directly. Decoy routes throt
 explorers at the edge (low request rate, long timeouts, tiny connection
 cap) on top of the honeypot's own delays.
 
+## Credentials vs routes
+
+Who gets in is decided differently per protocol, and this proxy only ever
+makes the routing half of that decision:
+
+- **With credentials** (SSH, FTP, mail, SMB, databases, Redis, LDAP, MQTT,
+  SNMP communities): the honeypot behind the decoy route judges the
+  credential — planted decoys open the maze, everything else is rejected
+  slowly in the protocol's own shape. The proxy passes bytes through and
+  never authenticates anyone itself; real routes keep the real service's
+  own auth exactly as if the proxy were not there.
+- **Without credentials** (public HTTP, DNS, Whois, Finger, Gopher, TFTP,
+  Ident): knowing the exact vhost/path/port *is* the credential. Correct
+  route → real service; anything else → decoy or plain 404, per
+  `defaultAction`. The fiction is in the answers (invented zones, records,
+  plans), not in a login.
+- **WireGuard**: the planted private key is a cryptographic credential.
+  With it, the handshake completes into a tunnel that goes nowhere;
+  without it, silence — like a real server.
+
+Full rationale: the "Credentials and routes" section of the root README.
+
 ## Hard limits
 
 - **Nginx is not a firewall.** It decides who answers on a port; it
