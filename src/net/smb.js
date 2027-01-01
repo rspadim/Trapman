@@ -539,6 +539,16 @@ function buildShare(W, name, type) {
     }
     const bait = W.pick(BAIT_NAMES, 'smb', 'bait', name);
     add(mkEntry(W, name, '', bait, 'text'));
+    // Flag on: the shared catalogue (corpus included) is also filed here
+    // under its canonical <slug>.txt name, so these documents are reachable
+    // over SMB and not only via HTTP/FTP/Gopher legacy filenames.
+    if (W.contentStore && typeof W.contentStore.docs === 'function') {
+      for (const d of W.contentStore.docs()) {
+        const e = mkEntry(W, name, '', `${d.slug}.txt`, 'text');
+        e.docSlug = d.slug;
+        add(e);
+      }
+    }
     const restrictedDir = mkEntry(W, name, '', 'Restricted', 'dir');
     restrictedDir.restricted = true;
     add(restrictedDir);
@@ -637,7 +647,7 @@ function contentText(W, entry, sid) {
   // Opt-in shared content store (TRAP_CONTENTSTORE=1): plain text documents
   // render from the store, byte-identical across surfaces for the same sid.
   // WireGuard configs above, and zip/excel/blob/pipe entries, never do.
-  if (W.contentStore) return W.contentStore.render(W.contentStore.docForPath(entry.share, entry.path), sid);
+  if (W.contentStore) return W.contentStore.render(entry.docSlug || W.contentStore.docForPath(entry.share, entry.path), sid);
   const p = W.person(W.int(9000, 'smb', 'file-person', entry.path));
   const label = W.child('www', 'smb-file', entry.share, entry.path);
   const token = W.cred(label, sid);
