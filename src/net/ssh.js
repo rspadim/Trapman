@@ -1553,6 +1553,7 @@ const ssh = {
     const postAuthIdleMs = numKnob(cfg.sshPostAuthIdleMs, cfg.postAuthIdleMs, 120000) ?? 120000;
     const drainMs = numKnob(cfg.net?.drainMs, cfg.drainMs, ctx.drainMs, 5000) ?? 5000;
     const maxSessions = Math.floor(numKnob(cfg.sshMaxSessions, cfg.maxSessions, cfg.maxActive, 300) ?? 300);
+    const maxPerIp = Math.max(1, Math.floor(numKnob(cfg.sshMaxPerIp, cfg.maxPerIp, 16) ?? 16));
     const L = {
       ctx, cfg, world, secret, hostKey, decoy,
       maxAuthTries, versionTimeoutMs, preAuthIdleMs, postAuthIdleMs,
@@ -1565,6 +1566,13 @@ const ssh = {
     const server = net.createServer((socket) => {
       socket.setNoDelay?.(true);
       if (L.sessions.size >= maxSessions) {
+        try { socket.destroy(); } catch { /* ignore */ }
+        return;
+      }
+      const remoteIp = plainIp(socket.remoteAddress || '');
+      let perIp = 0;
+      for (const s of L.sessions) if (s.remote === remoteIp) perIp++;
+      if (perIp >= maxPerIp) {
         try { socket.destroy(); } catch { /* ignore */ }
         return;
       }

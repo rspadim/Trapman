@@ -890,5 +890,22 @@ test('real OpenSSH client: decoy password auth via SSH_ASKPASS (gated)', { skip:
   );
 });
 
+test('per-IP session cap rejects connections beyond 16 from one IP', async (t) => {
+  const h = await startHarness(t);
+  for (let i = 0; i < 16; i++) {
+    const s = net.connect(h.port, '127.0.0.1');
+    h.track({ close: () => s.destroy() });
+    await new Promise((r) => s.once('connect', r));
+  }
+  const extra = net.connect(h.port, '127.0.0.1');
+  const closed = await new Promise((r) => {
+    const to = setTimeout(() => r(false), 2000);
+    extra.once('close', () => { clearTimeout(to); r(true); });
+    extra.once('error', () => { clearTimeout(to); r(true); });
+  });
+  assert.equal(closed, true, '17th connection from the same IP should be rejected');
+  extra.destroy();
+});
+
 // NOTE(real-client smoke): see header comment for the manual `ssh -vvv`
 // commands; the rest of this suite uses only the raw client above.
