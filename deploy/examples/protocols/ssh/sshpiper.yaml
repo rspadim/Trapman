@@ -1,0 +1,29 @@
+# sshpiperd routing for the SSH example (plugin: yaml, sshpiper v1.6.4).
+# First matching pipe that can authenticate the downstream client wins.
+#
+# Pipe 1: the demo operator. Downstream publickey auth is verified here
+# against the mounted authorized_keys file (the demo public key); sshpiper
+# then authenticates to the real sshd with the mounted demo private key.
+# Pipe 2 (catch-all): everyone else. No local verifier — the client's
+# password is forwarded unchanged to the honeypot SSH listener, which
+# answers as the decoy.
+#
+# No known_hosts is configured for either upstream, so sshpiper does not
+# verify upstream host keys. Acceptable only on these isolated Docker
+# networks; in production set known_hosts / known_hosts_data per pipe.
+version: "1.0"
+pipes:
+  - from:
+      - username: "ops"
+        authorized_keys:
+          - /run/sshpiper/authorized_keys
+    to:
+      host: "real:2222"
+      username: "ops"
+      private_key: /run/sshpiper/id_ed25519
+  - from:
+      - username: "^(.*)$"
+        username_regex_match: true
+    to:
+      host: "honeypot:22"
+      username: "$1"

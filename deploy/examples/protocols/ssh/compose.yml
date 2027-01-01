@@ -1,0 +1,97 @@
+# SSH: real OpenSSH behind sshpiper (auth routing) + honeypot SSH listener.
+#   docker compose -f deploy/examples/protocols/ssh/compose.yml up -d --build
+#
+# sshpiper is the front door and the only service that straddles both
+# networks. It routes by downstream username + public key (see
+# sshpiper.yaml): user `ops` presenting the demo key lands on the real
+# sshd; everyone else is forwarded (password passthrough) to the
+# honeypot listener. First generate the demo keypair and export its
+# public key — see README.md in this folder. Never commit the private key.
+#
+# Neither backend needs a published port in production: real stays on
+# appnet only, the honeypot decoy sits on decoynet only, and sshpiper
+# publishes the single front port. The two extra loopback publishes
+# below (real 12223, honeypot 12224) exist only so the README checks can
+# talk to each backend directly and compare.
+
+name: ssh-routing-example
+
+services:
+  real:
+    # Pinned exact tag; index digest verified with docker buildx
+    # imagetools inspect before pull:
+    # sha256:4b10f678ea18df64cd88aa0fce76fe9782001eafaf72476a3ae882aae3f5a9e5
+    # (amd64 manifest sha256:dd322ba5c0dd3ef216063bb5cd05652161040401d6f33d57b9014cb26ae98b76)
+    image: linuxserver/openssh-server:10.6_p2-r0-ls251
+    environment:
+      USER_NAME: ops
+      PASSWORD_ACCESS: "false"
+      SUDO_ACCESS: "false"
+      # Contents of the demo public key. Set in the shell before `up`
+      # (README step 2); the :? guard fails fast instead of booting an
+      # sshd nobody can log into.
+      PUBLIC_KEY: "${SSH_DEMO_PUBLIC_KEY:?Set SSH_DEMO_PUBLIC_KEY to the demo public key (see README.md in this folder)}"
+    volumes:
+      - real-config:/config
+    networks:
+      appnet:
+        aliases: [real]
+    ports:
+      - "127.0.0.1:${SSH_REAL_PORT:-12223}:2222"   # demo only; in prod unpublished
+
+  honeypot:
+    build:
+      context: ../../../..
+    environment:
+      HP_PROTOCOLS: ssh
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN, CHOWN, SETUID, SETGID]
+    security_opt: ["no-new-privileges:true"]
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: "0"
+    networks:
+      decoynet:
+        aliases: [honeypot]
+    ports:
+      - "127.0.0.1:${SSH_DECOY_PORT:-12224}:22"   # demo contrast only; in prod unpublished
+
+  sshpiper:
+    # NOTE: there is no tg123/sshpiper image on Docker Hub (404). The
+    # canonical image is GHCR, and only the `full-` variant ships the
+    # yaml plugin this example uses (the plain v1.6.4 image carries
+    # just kubernetes + workingdir plugins).
+    # Pinned exact tag; index digest verified with docker buildx
+    # imagetools inspect before pull:
+    # sha256:20515e9a695d2ebfe730d443c05d085cd8291986b108d1a8e2eef7b5ed0f5773
+    # (amd64 manifest sha256:b02ef4be8bbfee316173d9c53c4ce7012c1689e6195f6b9b4eca331bdcee8052)
+    image: ghcr.io/tg123/sshpiperd:full-v1.6.4
+    # The image PATH does not include the plugin directory; sshpiperd
+    # execs the plugin by bare name, so it must be added here.
+    environment:
+      PATH: "/sshpiperd/plugins:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    # --no-check-perm: on Windows bind mounts every file reports loose
+    # permissions, which would trip the yaml plugin's 0400 check. On a
+    # Linux host, drop this flag and keep the config/private key 0400.
+    command:
+      - yaml
+      - --config
+      - /etc/sshpiperd/sshpiper.yaml
+      - --no-check-perm
+    volumes:
+      - ./sshpiper.yaml:/etc/sshpiperd/sshpiper.yaml:ro
+      # Demo keypair, generated locally (README step 1), never committed.
+      # The private key is mounted only so sshpiper can authenticate to
+      # the real sshd after verifying the client's public key; in
+      # production give sshpiper its own dedicated upstream key.
+      - "${SSH_DEMO_PRIVATE_KEY_FILE:-./demo_id_ed25519}:/run/sshpiper/id_ed25519:ro"
+      - "${SSH_DEMO_PUBLIC_KEY_FILE:-./demo_id_ed25519.pub}:/run/sshpiper/authorized_keys:ro"
+    networks: [appnet, decoynet]
+    ports:
+      - "127.0.0.1:${SSH_FRONT_PORT:-12222}:2222"
+
+networks:
+  appnet:
+  decoynet:
+
+volumes:
+  real-config:

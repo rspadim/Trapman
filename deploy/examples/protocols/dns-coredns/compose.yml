@@ -1,0 +1,137 @@
+# DNS: real authoritative server (BIND 9) + honeypot DNS listener, with
+# CoreDNS as the front door routing by zone/qname.
+#   docker compose -f deploy/examples/protocols/dns-coredns/compose.yml up -d --build
+#
+# One published resolver — CoreDNS on loopback 127.0.0.1:15355 (udp+tcp) —
+# is the only thing clients use. Its Corefile (./Corefile) routes:
+#   *.decoy.test    -> honeypot      (the decoy world)
+#   *.example.test  -> bind          (the real zone)
+#   everything else -> bind          (authoritative-only BIND: REFUSED)
+# The forward destinations are static IPs, not service names: CoreDNS
+# 1.12's forward plugin only accepts IP addresses (or a file of them)
+# and rejects `honeypot:53`/`bind:53` outright. Hence the pinned
+# subnets/addresses below — change them if 10.253.250.0/24–252.0/24
+# collides with a route on your host.
+# bind and honeypot are NOT published and sit on separate networks that
+# only the front straddles (appnet / decoynet); the checks client sits
+# only on edge, so it can reach the front but neither backend directly.
+# No upstream resolver anywhere: there is no 8.8.8.8-style forwarder in
+# this file, in the Corefile, or in bind/named.conf, and all demo traffic
+# stays on the Docker networks / loopback. See README.md in this folder.
+#
+# Images are digest-pinned. The Google mirror of Docker Hub is used
+# (mirror.gcr.io) because unauthenticated Docker Hub pulls are rate
+# limited to 100/6h per IP and fail with 429 on shared lab hosts; the
+# digests are identical to the canonical docker.io references:
+#   internetsystemsconsortium/bind9:9.20@sha256:1b79cac9...84aed
+#   coredns/coredns:1.12.1@sha256:e8c26256...d31c
+#   library/alpine:3.21@sha256:bc214871...42ab
+# (`internic/bind9` has no such image on Docker Hub — the hub API 404s
+# it; internetsystemsconsortium/bind9 is ISC's own official image.)
+
+name: dns-coredns-example
+
+services:
+  bind:
+    image: mirror.gcr.io/internetsystemsconsortium/bind9:9.20@sha256:1b79cac9c1f83c459a0171dd62130f2b195807afa192e9b4287cb67f07b84aed
+    volumes:
+      - ./bind/named.conf:/etc/bind/named.conf:ro
+      - ./bind/zones/example.test.zone:/etc/bind/zones/example.test.zone:ro
+    networks:
+      appnet:
+        ipv4_address: 10.253.250.10
+    # No published port, ever, in this example: reachable only from the
+    # front (and only for the zones the Corefile routes to it).
+
+  honeypot:
+    build:
+      context: ../../../..
+    environment:
+      HP_PROTOCOLS: dns
+      TRAP_DOMAIN: decoy.test
+      # Fixed example secret: pins the honeypot world (seeded IPs/hosts
+      # for decoy.test) deterministically for this demo, so the README
+      # expected outputs are reproducible. Anyone can rebuild the same
+      # decoy from it — that is the point of the example; a real
+      # deployment uses a private, high-entropy secret.
+      TRAP_SECRET: example-dns-fixed-secret-00000001
+      TRAP_DATA_DIR: /data
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    # Entry point only (iptables, /data ownership, su-exec); node runs without caps.
+    cap_add: [NET_ADMIN, CHOWN, SETUID, SETGID]
+    security_opt: ["no-new-privileges:true"]
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: "0"
+    # No embedded Docker DNS: it would leave through the daemon and punch the block.
+    dns: ["127.0.0.1"]
+    mem_limit: 512m
+    pids_limit: 256
+    tmpfs:
+      - /tmp
+      - /run
+    volumes:
+      - hp-data:/data
+    networks:
+      decoynet:
+        aliases: [honeypot]
+        ipv4_address: 10.253.251.10
+    # No published port: the decoy is reachable only via the front,
+    # for decoy.test names only.
+
+  front:
+    image: mirror.gcr.io/coredns/coredns:1.12.1@sha256:e8c262566636e6bc340ece6473b0eed193cad045384401529721ddbe6463d31c
+    command: ["-conf", "/etc/coredns/Corefile"]
+    volumes:
+      - ./Corefile:/etc/coredns/Corefile:ro
+    # THE resolver clients use. Loopback and high port by default, so it
+    # clashes with nothing on the host; publish on a real port/IP only on
+    # a dedicated VM/VLAN, exactly like the root compose.
+    ports:
+      - "127.0.0.1:15355:53/udp"
+      - "127.0.0.1:15355:53/tcp"
+    # No cap_drop/no-new-privileges here: the coredns binary carries a
+    # file capability (cap_net_bind_service) that a dropped bounding set
+    # turns into `exec /coredns: operation not permitted`. The sysctl
+    # below is what actually lets the image's nonroot user bind :53.
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: "0"
+    networks:
+      edge:
+        ipv4_address: 10.253.252.20
+      appnet:
+        ipv4_address: 10.253.250.20
+      decoynet:
+        ipv4_address: 10.253.251.20
+
+  # `dig` checks from inside Docker (BusyBox nslookup is in this image;
+  # use the host loopback publish with a real dig where you have one —
+  # see README). Profile-gated, not started by a plain `up`, and joined
+  # to edge only: it can talk to the front, never straight to a backend.
+  #   docker compose -f deploy/examples/protocols/dns-coredns/compose.yml \
+  #     --profile checks run --rm client nslookup -type=A www.example.test front
+  client:
+    image: mirror.gcr.io/library/alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
+    profiles: ["checks"]
+    command: ["sleep", "infinity"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    networks: [edge]
+
+networks:
+  edge:
+    ipam:
+      config:
+        - subnet: 10.253.252.0/24
+  appnet:
+    ipam:
+      config:
+        - subnet: 10.253.250.0/24
+  decoynet:
+    ipam:
+      config:
+        - subnet: 10.253.251.0/24
+
+volumes:
+  hp-data:

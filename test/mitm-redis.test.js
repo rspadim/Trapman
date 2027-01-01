@@ -235,6 +235,20 @@ test('(5) garbage bytes close the client; neither backend hit', async () => {
   });
 });
 
+test('(7) RESP3 HELLO then correct AUTH routes to real', async () => {
+  await withRouter(async ({ port, logs, real, decoy }) => {
+    const c = new Client(port);
+    const sent = Buffer.concat([encodeCommand('HELLO', '3'), encodeCommand('AUTH', 'appuser', 'example-app-pw'), encodeCommand('PING')]);
+    c.send(sent);
+    await c.waitFor('+PONG\r\n');
+    assert.equal(real.connections.length, 1);
+    assert.ok(real.connections[0].received.equals(sent), 'HELLO+AUTH+PING replayed verbatim to real');
+    assert.equal(decoy.connections.length, 0);
+    assert.ok(logs.some((l) => l === 'route user=appuser decision=real reason=match'), logs.join(' | '));
+    await c.destroy();
+  });
+});
+
 test('(6) inline AUTH correct routes to real', async () => {
   await withRouter(async ({ port, logs, real, decoy }) => {
     const c = new Client(port);

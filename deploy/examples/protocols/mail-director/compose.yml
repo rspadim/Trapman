@@ -1,0 +1,81 @@
+# IMAP auth routing: one Dovecot front (proxy) in front of a real GreenMail
+# mailbox and the honeypot IMAP listener. The backend is chosen PER USER by
+# the front's userdb (proxy_mbox_host override in dovecot/users):
+#   alice@example.test  -> GreenMail IMAP   (real mailbox, seeded below)
+#   milan.novak         -> honeypot IMAP    (derived decoy login, see README)
+#
+#   docker compose -f deploy/examples/protocols/mail-director/compose.yml up -d --build
+#
+# Only the Dovecot front publishes a port, on loopback. GreenMail and the
+# honeypot publish nothing: they are reachable only from Dovecot (and, for
+# GreenMail, the client service on appnet, for the direct-login check).
+
+name: hp-mail-director
+
+services:
+  greenmail:
+    # Real IMAP/POP3/SMTP server (pinned). Internal ports: SMTP 3025,
+    # IMAP 3143, POP3 3995, REST API 8080.
+    image: greenmail/standalone:2.1.19
+    networks: [appnet]
+
+  honeypot:
+    build:
+      context: ../../../..
+    image: honeypot-machine:local
+    environment:
+      HP_PROTOCOLS: imap,smtp,pop3
+      TRAP_COMPACT: "1"
+      # Fixed lab secret so the derived decoy password in README/dovecot/users
+      # is deterministic. Lab placeholder only — never reuse elsewhere.
+      TRAP_SECRET: "mail-director-lab-secret-32chars-minimum!!"
+      TRAP_DATA_DIR: /data
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN, CHOWN, SETUID, SETGID]
+    security_opt: ["no-new-privileges:true"]
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: "0"
+    volumes:
+      - hp-data:/data
+    networks:
+      decoynet:
+        aliases: [honeypot]
+
+  dovecot:
+    # The front door: Dovecot imap-login in proxy mode. Its committed config
+    # (dovecot/) is the whole of /etc/dovecot plus the passwd-file.
+    image: dovecot/dovecot:2.3.21.1
+    hostname: mail-front
+    volumes:
+      - ./dovecot/dovecot.conf:/etc/dovecot/dovecot.conf:ro
+      - ./dovecot/conf.d:/etc/dovecot/conf.d:ro
+      - ./dovecot/users:/etc/dovecot/users:ro
+    networks: [appnet, decoynet, frontnet]
+    ports:
+      - "127.0.0.1:11443:143"   # the one published address: the front
+
+  # Seed + checks run from here (curl IMAP/SMTP/REST), never from the host
+  # install. Profiled so plain `up` starts only the three servers above.
+  client:
+    image: curlimages/curl:8.11.1
+    profiles: ["client"]
+    networks: [appnet, frontnet]
+
+# Explicit subnets: fixed RFC1918 /24s so the example also comes up on
+# hosts whose default address pools are exhausted.
+networks:
+  appnet:     # GreenMail + front (+ client, for the direct-login check)
+    ipam:
+      config:
+        - subnet: 10.199.241.0/24
+  decoynet:   # honeypot + front only
+    ipam:
+      config:
+        - subnet: 10.199.242.0/24
+  frontnet:   # front + client only
+    ipam:
+      config:
+        - subnet: 10.199.243.0/24
+
+volumes:
+  hp-data:

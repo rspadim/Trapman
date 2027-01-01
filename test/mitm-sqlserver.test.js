@@ -293,17 +293,17 @@ test('(2) wrong creds route to decoy; real backend untouched', async () => {
   });
 });
 
-test('(3) SSPI login routes to real', async () => {
+test('(3) SSPI login routes to decoy (unverifiable never earns real)', async () => {
   await withRouter(async ({ port, logs, real, decoy }) => {
     const c = new Client(port);
     c.send(buildPreLogin({ encryption: 0x00 }));
     await c.readMessageRaw();
     c.send(buildLogin7({ user: 'integrated-user', password: '', sspi: Buffer.from([0x60, 0x2a, 0xaa, 0xbb, 0xcc]) }));
     const second = await c.readMessageRaw();
-    assert.equal(second.payload.toString('utf8'), 'REAL-BACKEND-MARKER');
-    assert.equal(real.connections.length, 1);
-    assert.equal(decoy.connections.length, 0);
-    assert.ok(logs.some((l) => l.includes('decision=real') && l.includes('reason=sspi')), logs.join(' | '));
+    assert.equal(second.payload.toString('utf8'), 'DECOY-BACKEND-MARKER');
+    assert.equal(decoy.connections.length, 1);
+    assert.equal(real.connections.length, 0);
+    assert.ok(logs.some((l) => l.includes('decision=decoy') && l.includes('reason=sspi-unverifiable')), logs.join(' | '));
     await c.destroy();
   });
 });

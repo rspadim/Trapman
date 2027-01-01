@@ -2,9 +2,15 @@
 
 ## What was run
 
-- Differential test this round; no Group B
-  soak count for PostgreSQL is in this
-  round's grouped data.
+- Differential test this round, plus a
+  dedicated 31-minute wire soak of the
+  listener on its own (1,844 probes:
+  SSLRequest 369 → all `S`, GSSENCRequest
+  369 → all `N`, Startup+MD5 wrong password
+  553 → all `E` with 28P01, garbage frames
+  369 and idle connects 184 survived;
+  0 timeouts/resets/malformed; RSS
+  72.7 → 77.1 MB; close in 2 ms).
 - Real server: PostgreSQL 16.16 via the
   ECR mirror; honeypot pre-fix build
   observed first, fixes re-checked.

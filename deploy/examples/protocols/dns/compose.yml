@@ -1,0 +1,106 @@
+# DNS: real BIND 9 authoritative server + honeypot DNS listener, side by side.
+#   docker compose -f deploy/examples/protocols/dns/compose.yml up -d --build
+#
+# No proxy/front door here, deliberately: DNS has no auth or SNI to route
+# on. The split is by resolver address (port/IP) only:
+#   real BIND 9       -> appnet, published on loopback 127.0.0.1:15354
+#       (udp+tcp) for the demo checks; in production this resolver stays
+#       LAN-only, never published to an untrusted network.
+#   honeypot listener -> decoynet, published on loopback 127.0.0.1:15353
+#       (udp+tcp) as the decoy resolver surface. TRAP_DOMAIN=example.test
+#       makes its fabricated zone carry the same name as the demo zone.
+# A `client` (profile `checks`, not started by a plain `up`) joins both
+# networks purely so the proof checks in README.md can talk to each side
+# from inside Docker, using the `dig` shipped in the BIND image itself
+# (no separate bind-tools image / apk fetch). All demo traffic stays on
+# these Docker networks / host loopback; nothing external is contacted
+# (BIND is authoritative-only with recursion off; the honeypot's egress
+# is DROPped by its entrypoint). See README.md here.
+
+name: dns-example
+
+services:
+  dns-real:
+    # Official ISC BIND 9 image (Alpine). There is no exact `9.20.x-alpine`
+    # tag on Docker Hub: only the rolling channel tags 9.18 / 9.20 / 9.21
+    # exist, so pin by digest instead. Verified with docker buildx
+    # imagetools inspect (via a registry mirror while docker.io returned
+    # 429 unauthenticated rate-limit; digest is identical on Docker Hub):
+    # 9.20 @ sha256:1b79cac9c1f83c459a0171dd62130f2b195807afa192e9b4287cb67f07b84aed
+    # That digest is BIND 9.20.32 (`named -V` / `dig -v` inside the image).
+    image: internetsystemsconsortium/bind9:9.20@sha256:1b79cac9c1f83c459a0171dd62130f2b195807afa192e9b4287cb67f07b84aed
+    volumes:
+      - ./named.conf:/etc/bind/named.conf:ro
+      - ./db.example.test:/etc/bind/db.example.test:ro
+    networks:
+      appnet:
+        aliases: [dns-real]
+    ports:
+      # Loopback only, for the demo checks from the host. Override with
+      # DNS_REAL_PORT if 15354 is taken on the host.
+      - "127.0.0.1:${DNS_REAL_PORT:-15354}:53/udp"
+      - "127.0.0.1:${DNS_REAL_PORT:-15354}:53/tcp"
+
+  honeypot:
+    build:
+      context: ../../../..
+    environment:
+      HP_PROTOCOLS: dns
+      # Same zone name as the real demo zone, so a client pointed at the
+      # decoy resolver gets fiction for exactly the names the real
+      # server answers authoritatively.
+      TRAP_DOMAIN: example.test
+      # Fixed example secret: pins the honeypot world (fabricated IPs,
+      # SOA serial, TXT values) deterministically for this demo. Anyone
+      # can rebuild the same decoy from it — that is the point of the
+      # example; a real deployment uses a private, high-entropy secret.
+      TRAP_SECRET: example-dns-fixed-secret-00000001
+      TRAP_DATA_DIR: /data
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    # Entry point only (iptables, /data ownership, su-exec); node runs without caps.
+    cap_add: [NET_ADMIN, CHOWN, SETUID, SETGID]
+    security_opt: ["no-new-privileges:true"]
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: "0"
+    # No embedded Docker DNS: it would leave through the daemon and punch the block.
+    dns: ["127.0.0.1"]
+    mem_limit: 512m
+    pids_limit: 256
+    tmpfs:
+      - /tmp
+      - /run
+    volumes:
+      - hp-data:/data
+    networks:
+      decoynet:
+        aliases: [honeypot]
+    ports:
+      # The decoy resolver surface (loopback only in this example).
+      # Override with DNS_HONEYPOT_PORT if 15353 is taken on the host
+      # (e.g. by a root-compose honeypot, which also defaults to 15353).
+      - "127.0.0.1:${DNS_HONEYPOT_PORT:-15353}:53/udp"
+      - "127.0.0.1:${DNS_HONEYPOT_PORT:-15353}:53/tcp"
+
+  # dig client for the proof checks: the BIND image itself ships dig,
+  # named-checkconf and named-checkzone. Its entrypoint is `named`, so
+  # override it with `dig` here; usage:
+  #   docker compose -f deploy/examples/protocols/dns/compose.yml \
+  #     --profile checks run --rm client @dns-real www.example.test A
+  # Not started by a plain `up`.
+  client:
+    image: internetsystemsconsortium/bind9:9.20@sha256:1b79cac9c1f83c459a0171dd62130f2b195807afa192e9b4287cb67f07b84aed
+    profiles: ["checks"]
+    entrypoint: ["dig"]
+    command: ["@dns-real", "www.example.test", "A"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    networks: [appnet, decoynet]
+
+networks:
+  appnet:
+  decoynet:
+
+volumes:
+  hp-data:

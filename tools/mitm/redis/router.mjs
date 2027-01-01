@@ -1,13 +1,15 @@
 #!/usr/bin/env node
 // RESP (Redis) AUTH router: reads the client's initial RESP stream verbatim,
-// decides on the FIRST command, then splices the client to the real server
-// (first AUTH matches the users list) or to the decoy (no match, or the first
-// command is not AUTH). No bytes are altered and nothing is terminated: the
+// decides on the first AUTH command (HELLO/CLIENT pre-auth chatter is
+// skipped through), then splices the client to the real server
+// (AUTH matches the users list) or to the decoy (no match, or a
+// non-AUTH data command arrives first). No bytes are altered and nothing is terminated: the
 // AUTH itself is replayed to whichever backend was chosen, so the backend
 // still validates it. Pipelined commands in the same write as AUTH are part
 // of the buffered replay. Self-contained: Node stdlib only, no repo imports.
 // Mirrors the shape of tools/mitm/sqlserver/router.mjs. See README.md here.
 import net from 'node:net';
+import { timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
@@ -18,6 +20,22 @@ const MAX_INLINE_BYTES = 64 * 1024;
 function cleanUserForLog(u) {
   return String(u ?? '').replace(/[\s\u0000-\u001f\u007f]/g, '_').slice(0, 128);
 }
+
+// Constant-time password compare (length mismatch leaks length only).
+function safeEqual(a, b) {
+  const ba = Buffer.from(String(a), 'utf8'), bb = Buffer.from(String(b), 'utf8');
+  return ba.length === bb.length && timingSafeEqual(ba, bb);
+}
+// NaN/negative timeouts from CLI garbage fall back instead of disabling guards.
+function saneTimeoutMs(raw, def) {
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : def;
+}
+function saneMaxConnections(raw) {
+  const n = Number(raw);
+  return Number.isInteger(n) && n > 0 ? n : 512;
+}
+const argStr = (b) => (b === null || b === undefined ? '' : b.toString('utf8'));
 
 function parseHostPort(value, name) {
   if (value && typeof value === 'object') {
@@ -120,7 +138,7 @@ function tryParseCommand(buf) {
       const len = parseRespInt(lenLine.line);
       if (len < -1 || len > MAX_PRE_DECISION_BYTES) throw new Error('malformed_resp');
       pos += 1 + lenLine.bytes;
-      if (len === -1) { args.push(Buffer.alloc(0)); continue; }
+      if (len === -1) { args.push(null); continue; }
       if (buf.length - pos < len + 2) return null; // data + CRLF not all here yet
       if (buf[pos + len] !== 0x0d || buf[pos + len + 1] !== 0x0a) throw new Error('malformed_resp');
       args.push(Buffer.from(buf.subarray(pos, pos + len)));
@@ -147,25 +165,25 @@ function tryParseCommand(buf) {
   return { args: splitInline(text).map((a) => Buffer.from(a, 'utf8')), bytes: line.bytes };
 }
 
-// Decide routing from the first parsed command.
-// Returns { target, decision, reason, user }.
+// Decide routing from the AUTH command (pre-auth HELLO/CLIENT chatter is
+// skipped by the caller). Returns { target, decision, reason, user }.
 function decideFirstCommand(first, users, real, decoy) {
-  const cmd = first.args.length ? first.args[0].toString('utf8') : '';
+  const cmd = first.args.length ? argStr(first.args[0]) : '';
   if (cmd.toUpperCase() !== 'AUTH') {
     return { target: decoy, decision: 'decoy', reason: 'no-auth', user: '' };
   }
   let user = 'default', pass = '';
   if (first.args.length === 2) {
-    pass = first.args[1].toString('utf8');
+    pass = argStr(first.args[1]);
   } else if (first.args.length === 3) {
-    user = first.args[1].toString('utf8');
-    pass = first.args[2].toString('utf8');
+    user = argStr(first.args[1]);
+    pass = argStr(first.args[2]);
   } else {
     // AUTH with wrong arity: let a backend answer the error — decoy side.
-    if (first.args.length > 3) user = first.args[1].toString('utf8');
+    if (first.args.length > 3) user = argStr(first.args[1]);
     return { target: decoy, decision: 'decoy', reason: 'no-match', user };
   }
-  const matched = users.some((u) => u.user === user && u.password === pass);
+  const matched = users.some((u) => u.user === user && safeEqual(u.password, pass));
   return matched
     ? { target: real, decision: 'real', reason: 'match', user }
     : { target: decoy, decision: 'decoy', reason: 'no-match', user };
@@ -175,7 +193,8 @@ export function createRouter(opts = {}) {
   const users = normalizeUsers(opts.users ?? []);
   const real = parseHostPort(opts.real, 'real');
   const decoy = parseHostPort(opts.decoy, 'decoy');
-  const decisionTimeoutMs = opts.decisionTimeoutMs ?? opts.timeoutMs ?? DEFAULT_DECISION_TIMEOUT_MS;
+  const decisionTimeoutMs = saneTimeoutMs(opts.decisionTimeoutMs ?? opts.timeoutMs ?? DEFAULT_DECISION_TIMEOUT_MS, DEFAULT_DECISION_TIMEOUT_MS);
+  const backendTimeoutMs = saneTimeoutMs(opts.backendTimeoutMs ?? 10000, 10000);
   const logger = opts.logger ?? opts.log ?? null;
   const log = (line) => {
     try {
@@ -209,6 +228,7 @@ export function createRouter(opts = {}) {
 
     function destroyAll() {
       clearTimer();
+      clearConnectTimer();
       state = 'done';
       try { backend?.destroy(); } catch { /* ignore */ }
       try { client.destroy(); } catch { /* ignore */ }
@@ -237,6 +257,11 @@ export function createRouter(opts = {}) {
         if (!first) return; // incomplete command: wait for more bytes
         parseBuf = parseBuf.subarray(first.bytes);
         if (first.args.length === 0) continue; // blank inline line: skip, keep deciding
+        const cmdName = argStr(first.args[0]).toUpperCase();
+        // RESP3 clients send HELLO (and CLIENT SETINFO) before AUTH; those
+        // carry no credentials, so keep buffering through them instead of
+        // misrouting a correctly-authenticating client to the decoy.
+        if (cmdName === 'HELLO' || cmdName === 'CLIENT') continue;
         const d = decideFirstCommand(first, users, real, decoy);
         // Never log the password.
         log(`route user=${cleanUserForLog(d.user)} decision=${d.decision} reason=${d.reason}`);
@@ -246,10 +271,17 @@ export function createRouter(opts = {}) {
       }
     }
 
+    let connectTimer = null;
+    function clearConnectTimer() { if (connectTimer) { clearTimeout(connectTimer); connectTimer = null; } }
     function connectBackend(target) {
       backend = net.connect(target.port, target.host || undefined);
       try { backend.setNoDelay(true); } catch { /* ignore */ }
+      if (backendTimeoutMs > 0) {
+        connectTimer = setTimeout(() => fail('backend-connect-timeout', 'route decision=close reason=backend-connect-timeout'), backendTimeoutMs);
+        connectTimer.unref?.();
+      }
       backend.on('connect', () => {
+        clearConnectTimer();
         if (state !== 'connecting') { try { backend.destroy(); } catch { /* ignore */ } return; }
         const buffered = Buffer.concat(rawChunks);
         rawChunks = [];
@@ -282,8 +314,9 @@ export function createRouter(opts = {}) {
     });
     client.on('error', () => destroyAll());
     client.on('end', () => destroyAll());
-    client.on('close', () => { clearTimer(); try { backend?.destroy(); } catch { /* ignore */ } });
+    client.on('close', () => { clearTimer(); clearConnectTimer(); try { backend?.destroy(); } catch { /* ignore */ } });
   });
+  server.maxConnections = saneMaxConnections(opts.maxConnections);
   return server;
 }
 
@@ -313,7 +346,7 @@ function main(argv = process.argv.slice(2)) {
   try { args = parseArgs(argv); } catch (e) { console.error(`redis-router: ${e.message}`); process.exitCode = 1; return; }
   const listen = args.listen, real = args.real, decoy = args.decoy, usersFile = args.users;
   if (!listen || !real || !decoy || !usersFile) {
-    console.error('usage: router.mjs --listen host:port --real host:port --decoy host:port --users users.json [--decision-timeout-ms N]');
+    console.error('usage: router.mjs --listen host:port --real host:port --decoy host:port --users users.json [--decision-timeout-ms N] [--backend-timeout-ms N] [--max-connections N]');
     process.exitCode = 1;
     return;
   }
@@ -325,6 +358,8 @@ function main(argv = process.argv.slice(2)) {
       real,
       decoy,
       decisionTimeoutMs: args['decision-timeout-ms'] !== undefined ? Number(args['decision-timeout-ms']) : undefined,
+      backendTimeoutMs: args['backend-timeout-ms'] !== undefined ? Number(args['backend-timeout-ms']) : undefined,
+      maxConnections: args['max-connections'] !== undefined ? Number(args['max-connections']) : undefined,
     });
     server.once('error', (e) => { console.error(`redis-router: ${e.message}`); process.exitCode = 1; });
     server.listen(listenAddr.port, listenAddr.host || undefined, () => {

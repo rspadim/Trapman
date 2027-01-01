@@ -63,7 +63,7 @@ services:
   #   docker compose -f deploy/examples/protocols/memcached/compose.yml \
   #     --profile checks run --rm client sh -c "printf 'version\r\n' | nc -w 2 memcached 11211"
   client:
-    image: alpine:3.21
+    image: alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
     profiles: ["checks"]
     command: ["sleep", "infinity"]
     cap_drop: [ALL]

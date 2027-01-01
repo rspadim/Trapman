@@ -1,0 +1,23 @@
+# passwd-file for the mail-director front: user:password:uid:gid:gecos:home:shell:extra-fields
+# LAB PLACEHOLDERS ONLY (plaintext, committed on purpose for the demo).
+# Extra fields are space-separated inside the single last field.
+#
+# Routing (per user): the passdb extra fields proxy/host/port are what
+# Dovecot 2.3's imap-login actually consumes to pick the proxy backend; the
+# userdb_proxy_mbox_* spellings carry the same destination through the
+# userdb stage (visible in `doveadm user`). After the front accepts the
+# password it passes the client-supplied credentials through to that
+# backend, so each password below MUST match the backend account:
+#
+# alice  -> GreenMail IMAP (greenmail:3143). Password matches the GreenMail
+#           account created via its REST API (see README).
+# milan  -> honeypot IMAP (honeypot:143). "milan.novak" is a real derived
+#           decoy login of the honeypot world for the fixed TRAP_SECRET in
+#           compose.yml, and "changeme1" is its decoyPw (see README for how
+#           it was derived in-process). The honeypot IMAP only accepts
+#           logins its world resolves, so the routed user cannot literally
+#           be named "bob" — milan.novak is the bob-role account here. Its
+#           destination also carries starttls=yes because the honeypot
+#           advertises LOGINDISABLED until STARTTLS (see 10-ssl.conf).
+alice@example.test:alice-lab-pw:1000:1000::/var/mail/vmail/example.test/alice::proxy=yes host=greenmail port=3143 userdb_proxy=yes userdb_proxy_mbox_host=greenmail userdb_proxy_mbox_port=3143
+milan.novak:changeme1:1000:1000::/var/mail/vmail/workspace/milan.novak::proxy=yes host=honeypot port=143 starttls=yes userdb_proxy=yes userdb_proxy_mbox_host=honeypot userdb_proxy_mbox_port=143

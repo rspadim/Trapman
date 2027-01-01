@@ -35,7 +35,8 @@ operator counters the maze maintains from the event log.
 
 ## A real Zabbix, driven like a user
 
-Disposable Zabbix 7.0.33 (server + web + PostgreSQL, pinned images),
+Disposable Zabbix (server + web + PostgreSQL; screenshots from a
+7.0.33 stack, the versioned example pins `alpine-7.0.9`),
 navigated with Playwright: login page → `Admin` sign-in → dashboard.
 
 <img src="zabbix-login.png" alt="Zabbix login" width="720">
@@ -58,7 +59,7 @@ unknown hosts landed on the honeypot — see
 | Front door (generated nginx) | 31m00s | 7,251 routed requests | **0 mismatches, 0× 502**, frontend memory flat (2.797→2.805 MiB), slow-loris on decoy did not delay real vhost |
 | SSH/Telnet/FTP/mail group | 15m32s | 75 cycles × 6 protocols | banners/prompts/SIZE stable; SMTP=IMAP cert fingerprint equal 75/75 |
 | MySQL/Redis/LDAP/cache group | 16m32s | 978 probes | 0 unexpected; real `mysql` 8.0.46 client got `ERROR 1045` |
-| SMB/DNS/cheap/WG group | 16m05s | 847 probes | all expected classes; proxy-decoy never relays |
+| SMB/DNS/cheap/WG group | 16m05s | 847 probes | expected classes everywhere (TFTP published-port caveat — see [tftp.md](tftp.md)); proxy-decoy never relays |
 
 ## Differential tests against the real implementations
 
@@ -98,8 +99,9 @@ divergences (and which were fixed):
 
 ## Suite
 
-`npm test` on this tree: **776 pass / 0 fail / 2 skipped**
+`npm test` on this tree: **788 pass / 0 fail / 2 skipped** of 790
 (the Windows-only real-OpenSSH test and the env-gated live
-front-door smoke). The Docker-gated integration test
+front-door smoke; one timing-sensitive escapes test can flake
+under heavy parallel load and passes isolated). The Docker-gated integration test
 (`test/frontdoor-integration.test.js`) boots the generated nginx on
 segmented networks and asserts real/decoy/default routing live.

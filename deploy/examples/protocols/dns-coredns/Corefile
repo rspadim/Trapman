@@ -1,0 +1,32 @@
+# CoreDNS front door: route by zone (qname suffix), the DNS-native
+# equivalent of HTTP vhost routing. Longest zone match wins, so
+# decoy.test goes to the honeypot, example.test goes to BIND, and
+# everything else falls through the root block to BIND as well
+# (authoritative-only there, so unknown zones come back REFUSED —
+# there is deliberately no upstream/public resolver in this file).
+# `log` shows each routed query in `docker compose logs front`;
+# `errors` surfaces upstream failures instead of dropping them silently.
+#
+# Destinations are static IPs, not service names: CoreDNS 1.12's
+# forward plugin parses each destination as an IP (or a file of IPs)
+# and refuses hostnames with `not an IP address or file: "bind:53"`.
+# The IPs are the pinned backend addresses from compose.yml
+# (bind = 10.253.250.10 on appnet, honeypot = 10.253.251.10 on decoynet).
+
+decoy.test:53 {
+    forward . 10.253.251.10:53
+    log
+    errors
+}
+
+example.test:53 {
+    forward . 10.253.250.10:53
+    log
+    errors
+}
+
+.:53 {
+    forward . 10.253.250.10:53
+    log
+    errors
+}

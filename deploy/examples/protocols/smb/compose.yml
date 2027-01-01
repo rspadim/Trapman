@@ -1,0 +1,152 @@
+# Samba/SMB: real Samba server + honeypot SMB listener side by side.
+#   docker compose -f deploy/examples/protocols/smb/compose.yml up -d --build
+#
+# No proxy in the middle here, deliberately, and there cannot be an
+# auth-based one: SMB2/3 signing + NTLM/SPNEGO makes transparent
+# auth-oracle routing impractical (the front cannot learn whether a
+# credential is right without terminating the session crypto). The split
+# is therefore by port/network only:
+#   real Samba   -> appnet only, NOT published; internal clients reach
+#       it as `samba:445` on appnet, share EXPORT with user smbuser.
+#   honeypot SMB -> decoynet, published on loopback 127.0.0.1:14445 as
+#       the decoy surface.
+# A `client` (profile `checks`, not started by a plain `up`) joins both
+# networks purely so the proof checks in README.md can talk to each side
+# from inside Docker. All demo traffic stays on these Docker networks /
+# loopback; services contact nothing external.
+# See README.md in this folder for the model and the checks.
+
+name: smb-example
+
+services:
+  samba:
+    # The Samba project's own container images live at quay.io under the
+    # samba.org org (samba-in-kubernetes/samba-container). There is no
+    # `sambaorg/samba` repository on Docker Hub (verified 2027-01-01:
+    # manifest/tags API returns 401 "repository does not exist"), and
+    # the quay tags are floating only (`latest`, `default-fedora-any`,
+    # ...; no exact-version tags), so pin the multi-arch index digest
+    # of `default-fedora-any` verified with
+    # `docker buildx imagetools inspect` / `docker manifest inspect`:
+    #   index   sha256:d987f0832cb63baf01f4db9aa5f576600050dcd9af4c3dded7940af6527296f8
+    #   amd64   sha256:e289bb5999b85795e62146ccfb893006276131fcc28b2b6c8601de5089633375
+    # (Fedora variant, Samba 4.25.3 in both server and client images.)
+    image: quay.io/samba.org/samba-server@sha256:d987f0832cb63baf01f4db9aa5f576600050dcd9af4c3dded7940af6527296f8
+    environment:
+      SAMBACC_CONFIG: /etc/samba-container/example.json
+      SAMBA_CONTAINER_ID: smb-example
+    configs:
+      - source: smb-example-config
+        target: /etc/samba-container/example.json
+    # Seed the share, then hand over to the image's own entrypoint
+    # (`samba-container run smbd`). hello.txt content is the known
+    # fixture the README checks compare against.
+    entrypoint: ["/bin/sh", "-c", "mkdir -p /export && printf 'hello from real samba\\n' > /export/hello.txt && chmod 0777 /export && exec samba-container run smbd"]
+    volumes:
+      - samba-export:/export
+    networks: [appnet]
+    # No published port, ever, in this example.
+
+  honeypot:
+    build:
+      context: ../../../..
+    environment:
+      HP_PROTOCOLS: smb
+      TRAP_COMPACT: "1"
+      TRAP_CONTENTSTORE: "1"
+      # Fixed example secret: pins the honeypot world (host persona,
+      # user pool, seeded weak passwords, share names) deterministically
+      # for this demo. Anyone can rebuild the same decoy from it — that
+      # is the point of the example; a real deployment uses a private,
+      # high-entropy secret.
+      TRAP_SECRET: example-smb-fixed-secret-0000001
+      TRAP_DATA_DIR: /data
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    # Entry point only (iptables, /data ownership, su-exec); node runs without caps.
+    cap_add: [NET_ADMIN, CHOWN, SETUID, SETGID]
+    security_opt: ["no-new-privileges:true"]
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: "0"
+    # No embedded Docker DNS: it would leave through the daemon and punch the block.
+    dns: ["127.0.0.1"]
+    mem_limit: 512m
+    pids_limit: 256
+    tmpfs:
+      - /tmp
+      - /run
+    volumes:
+      - hp-data:/data
+    networks: [decoynet]
+    ports:
+      - "127.0.0.1:14445:445"  # the decoy surface (loopback only)
+
+  # SMB client for the proof checks (the official samba-client image
+  # ships smbclient; no packages are installed at runtime):
+  # not started by a plain `up`.
+  #   docker compose -f deploy/examples/protocols/smb/compose.yml \
+  #     --profile checks run --rm client smbclient -L //samba -N
+  client:
+    # Floating `latest`/`default-fedora-any` tags only upstream, so pin
+    # the multi-arch index digest like the server (amd64 child:
+    # sha256:6c226436a99ee9d43a1261a1eed3a14543c93697649fb1e3b79b4ba17fb80fbf,
+    # Samba 4.25.3, contains smbclient).
+    image: quay.io/samba.org/samba-client@sha256:5b3cebdbdb5f16afd708ffa4dc0d1c7764f95305b57a38f82ac816a3adef1bb1
+    profiles: ["checks"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    networks: [appnet, decoynet]
+
+networks:
+  appnet:
+  decoynet:
+
+volumes:
+  samba-export:
+  hp-data:
+
+# Sambacc config for the real server: one share EXPORT at /export, one
+# user. Placeholder password for the local demo only — change before
+# anything leaves your machine.
+configs:
+  smb-example-config:
+    content: |
+      {
+        "samba-container-config": "v0",
+        "configs": {
+          "smb-example": {
+            "shares": ["EXPORT"],
+            "globals": ["default"],
+            "instance_name": "SAMBA"
+          }
+        },
+        "shares": {
+          "EXPORT": {
+            "options": {
+              "path": "/export",
+              "valid users": "smbuser",
+              "read only": "no"
+            }
+          }
+        },
+        "globals": {
+          "default": {
+            "options": {
+              "security": "user",
+              "server min protocol": "SMB2",
+              "load printers": "no",
+              "printing": "bsd",
+              "printcap name": "/dev/null",
+              "disable spoolss": "yes",
+              "guest ok": "no"
+            }
+          }
+        },
+        "users": {
+          "all_entries": [
+            { "name": "smbuser", "password": "example-smb-pw" }
+          ]
+        },
+        "_footer": 1
+      }

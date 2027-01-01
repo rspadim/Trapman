@@ -1,12 +1,14 @@
 #!/usr/bin/env node
 // TDS (MSSQL) login router: answers Prelogin itself (ENCRYPTION=NOTSUP),
 // parses the following Login7 password, then splices the client verbatim to
-// the real server (credential match, or SSPI) or to the decoy (no match),
+// the real server (credential match) or to the decoy (no match, or
+// SSPI — unverifiable here, so it never earns the real backend),
 // dropping the backend's first message (its Prelogin response).
 // Self-contained: Node stdlib only, no repo imports. Wire formats mirror
 // src/net/tds.js (parsePreLogin / buildPreLoginResponse / parseLogin7) and
 // the builders in test/tds.test.js. See README.md in this directory.
 import net from 'node:net';
+import { timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
@@ -26,6 +28,23 @@ const decodeUtf16 = (buf) => (buf.length % 2 ? buf.subarray(0, buf.length - 1) :
 
 function cleanUserForLog(u) {
   return String(u ?? '').replace(/[\s\u0000-\u001f\u007f]/g, '_').slice(0, 128);
+}
+
+// Constant-time password compare (length mismatch leaks length only).
+function safeEqual(a, b) {
+  const ba = Buffer.from(String(a), 'utf8'), bb = Buffer.from(String(b), 'utf8');
+  return ba.length === bb.length && timingSafeEqual(ba, bb);
+}
+
+// NaN/negative timeouts from CLI garbage fall back to the default instead
+// of silently disabling the slow-loris guard.
+function saneTimeoutMs(raw, def) {
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : def;
+}
+function saneMaxConnections(raw) {
+  const n = Number(raw);
+  return Number.isInteger(n) && n > 0 ? n : 512;
 }
 
 function parseHostPort(value, name) {
@@ -159,6 +178,7 @@ function tryExtractMessage(buf) {
     if (buf.length - off < len) return null;
     const pktType = buf[off], status = buf[off + 1];
     if (type === null) type = pktType;
+    else if (pktType !== type) throw new Error('malformed_packet_type');
     parts.push(buf.subarray(off + 8, off + len));
     off += len;
     if (status & 0x01) return { type, payload: Buffer.concat(parts), bytes: off };
@@ -169,7 +189,8 @@ export function createRouter(opts = {}) {
   const users = normalizeUsers(opts.users ?? []);
   const real = parseHostPort(opts.real, 'real');
   const decoy = parseHostPort(opts.decoy, 'decoy');
-  const decisionTimeoutMs = opts.decisionTimeoutMs ?? opts.timeoutMs ?? DEFAULT_DECISION_TIMEOUT_MS;
+  const decisionTimeoutMs = saneTimeoutMs(opts.decisionTimeoutMs ?? opts.timeoutMs ?? DEFAULT_DECISION_TIMEOUT_MS, DEFAULT_DECISION_TIMEOUT_MS);
+  const backendTimeoutMs = saneTimeoutMs(opts.backendTimeoutMs ?? 10000, 10000);
   const logger = opts.logger ?? opts.log ?? null;
   const log = (line) => {
     try {
@@ -205,6 +226,7 @@ export function createRouter(opts = {}) {
 
     function destroyAll() {
       clearTimer();
+      clearStripTimer();
       state = 'done';
       try { backend?.destroy(); } catch { /* ignore */ }
       try { client.destroy(); } catch { /* ignore */ }
@@ -249,10 +271,11 @@ export function createRouter(opts = {}) {
 
       let target, decision, reason;
       if (login.sspiLen > 0) {
-        // Integrated/SSPI auth cannot be verified against the users list;
-        // documented rule: route to the real server (internal clients).
-        target = real; decision = 'real'; reason = 'sspi';
-      } else if (users.some((u) => u.userLower === login.user.toLowerCase() && u.password === login.password)) {
+        // Integrated/SSPI auth cannot be verified against the users list,
+        // and the flag is attacker-controlled — unverifiable never earns
+        // the real backend. Route to the decoy.
+        target = decoy; decision = 'decoy'; reason = 'sspi-unverifiable';
+      } else if (users.some((u) => u.userLower === login.user.toLowerCase() && safeEqual(u.password, login.password))) {
         target = real; decision = 'real'; reason = 'match';
       } else {
         target = decoy; decision = 'decoy'; reason = 'no-match';
@@ -291,9 +314,17 @@ export function createRouter(opts = {}) {
       }
     }
 
+    let stripTimer = null;
+    function clearStripTimer() { if (stripTimer) { clearTimeout(stripTimer); stripTimer = null; } }
     function connectBackend(target) {
       backend = net.connect(target.port, target.host || undefined);
       try { backend.setNoDelay(true); } catch { /* ignore */ }
+      // A backend that never answers its Prelogin response must not hold
+      // the client socket (and its buffers) forever.
+      if (backendTimeoutMs > 0) {
+        stripTimer = setTimeout(() => fail('backend-timeout', 'route decision=close reason=backend-timeout'), backendTimeoutMs);
+        stripTimer.unref?.();
+      }
       backend.on('connect', () => {
         if (state !== 'connecting') { try { backend.destroy(); } catch { /* ignore */ } return; }
         const buffered = Buffer.concat(rawChunks);
@@ -306,6 +337,7 @@ export function createRouter(opts = {}) {
       backend.on('data', (chunk) => {
         if (state === 'done' || client.destroyed) return;
         if (backendStripped) { writeTo(client, backend, chunk); return; }
+        if (backendBuf.length + chunk.length > 1024 * 1024) { fail('backend-buffer-overflow', 'route decision=close reason=backend-buffer-overflow'); return; }
         backendBuf = backendBuf.length ? Buffer.concat([backendBuf, chunk]) : chunk;
         let msg;
         try { msg = tryExtractMessage(backendBuf); }
@@ -313,6 +345,7 @@ export function createRouter(opts = {}) {
         if (!msg) return; // fragmented backend Prelogin response: keep buffering
         backendBuf = backendBuf.subarray(msg.bytes); // drop exactly this first message
         backendStripped = true;
+        clearStripTimer();
         if (backendBuf.length) {
           const rest = backendBuf;
           backendBuf = Buffer.alloc(0);
@@ -342,8 +375,9 @@ export function createRouter(opts = {}) {
     });
     client.on('error', () => destroyAll());
     client.on('end', () => destroyAll());
-    client.on('close', () => { clearTimer(); try { backend?.destroy(); } catch { /* ignore */ } });
+    client.on('close', () => { clearTimer(); clearStripTimer(); try { backend?.destroy(); } catch { /* ignore */ } });
   });
+  server.maxConnections = saneMaxConnections(opts.maxConnections);
   return server;
 }
 
@@ -373,7 +407,7 @@ function main(argv = process.argv.slice(2)) {
   try { args = parseArgs(argv); } catch (e) { console.error(`sqlserver-router: ${e.message}`); process.exitCode = 1; return; }
   const listen = args.listen, real = args.real, decoy = args.decoy, usersFile = args.users;
   if (!listen || !real || !decoy || !usersFile) {
-    console.error('usage: router.mjs --listen host:port --real host:port --decoy host:port --users users.json [--decision-timeout-ms N]');
+    console.error('usage: router.mjs --listen host:port --real host:port --decoy host:port --users users.json [--decision-timeout-ms N] [--backend-timeout-ms N] [--max-connections N]');
     process.exitCode = 1;
     return;
   }
@@ -385,6 +419,8 @@ function main(argv = process.argv.slice(2)) {
       real,
       decoy,
       decisionTimeoutMs: args['decision-timeout-ms'] !== undefined ? Number(args['decision-timeout-ms']) : undefined,
+      backendTimeoutMs: args['backend-timeout-ms'] !== undefined ? Number(args['backend-timeout-ms']) : undefined,
+      maxConnections: args['max-connections'] !== undefined ? Number(args['max-connections']) : undefined,
     });
     server.once('error', (e) => { console.error(`sqlserver-router: ${e.message}`); process.exitCode = 1; });
     server.listen(listenAddr.port, listenAddr.host || undefined, () => {

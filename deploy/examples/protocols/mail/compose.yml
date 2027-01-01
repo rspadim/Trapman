@@ -1,0 +1,72 @@
+# Mail: real server and honeypot mail trio side by side.
+#   docker compose -f deploy/examples/protocols/mail/compose.yml up -d --build
+#
+# No proxy in the middle here, deliberately: mail has no vhost routing,
+# so a front door can only choose the backend by listen port (stream).
+# In production you would publish ONE set of ports publicly (the decoy),
+# keep the real ones on appnet only, and put an nginx stream block in
+# front when both must share one address. STARTTLS stays end-to-end
+# under a stream front: the honeypot presents its own mail certificate
+# when the client upgrades. See README.md in this folder.
+
+name: mail-example
+
+services:
+  greenmail:
+    # Pinned exact tag; index digest (verified against the Docker Hub
+    # registry API — the newest exact release published):
+    # sha256:9828726bf37261e8db743800b618ec3838717ba449ed8fcea19f4f4edd47e1c1
+    # GreenMail is itself a test/demo mail server (SMTP+POP3+IMAP+API in
+    # one image, in-memory store) — in production the same shape works
+    # with Postfix + Dovecot behind the same stream front.
+    image: greenmail/standalone:2.1.19
+    environment:
+      # The image default (-Dgreenmail.setup.test.all -Dgreenmail.hostname=
+      # 0.0.0.0 -Dgreenmail.tls.keystore... -Dgreenmail.auth.disabled)
+      # runs the full test setup but with authentication switched OFF.
+      # This override is that same default WITHOUT the auth.disabled
+      # flag (the flag disables auth by mere presence — even
+      # =false still accepted any password when verified), so the demo
+      # behaves like a real Postfix+Dovecot (wrong password refused)
+      # and the API-provisioned user is meaningful.
+      GREENMAIL_OPTS: "-Dgreenmail.setup.test.all -Dgreenmail.hostname=0.0.0.0 -Dgreenmail.tls.keystore.file=/home/greenmail/greenmail.p12 -Dgreenmail.tls.keystore.password=changeit"
+    # Note the +3000 port offset: inside the container the mail ports
+    # are 3025/3110/3143, not 25/110/143. Create the demo user through
+    # the API (8080) — see README.md.
+    networks: [appnet]
+    ports:
+      # Demo only, loopback: in prod the real ports stay un-published.
+      - "127.0.0.1:13025:3025"   # SMTP
+      - "127.0.0.1:13110:3110"   # POP3
+      - "127.0.0.1:13143:3143"   # IMAP
+      - "127.0.0.1:18080:8080"   # GreenMail API (user provisioning)
+
+  honeypot:
+    build:
+      context: ../../../..
+    environment:
+      HP_PROTOCOLS: smtp,pop3,imap
+      TRAP_COMPACT: "1"
+      # Fixed example secret so the honeypot persona (including the weak
+      # decoy password it accepts for a known login) is deterministic
+      # for this lab demo. In any real deployment use a random secret
+      # from a secret store.
+      TRAP_SECRET: example-mail-trap-secret-0123456789abcdef
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN, CHOWN, SETUID, SETGID]
+    security_opt: ["no-new-privileges:true"]
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: "0"
+    networks: [decoynet]
+    ports:
+      # The decoy surface, mirroring the root compose high ports.
+      # Override with MAIL_SMTP_PORT / MAIL_POP3_PORT / MAIL_IMAP_PORT
+      # if those host ports are taken (e.g. by a root-compose honeypot
+      # already running — the defaults collide with it by design).
+      - "127.0.0.1:${MAIL_SMTP_PORT:-25025}:25"    # SMTP
+      - "127.0.0.1:${MAIL_POP3_PORT:-1110}:110"    # POP3
+      - "127.0.0.1:${MAIL_IMAP_PORT:-1143}:143"    # IMAP
+
+networks:
+  appnet:
+  decoynet:

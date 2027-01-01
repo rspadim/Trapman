@@ -44,6 +44,13 @@ services:
   honeypot:
     build:
       context: ../../../..
+    # Entrypoint-only caps for the egress drop (same hardening as the
+    # root compose); without NET_ADMIN the entrypoint exits 4.
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN, CHOWN, SETUID, SETGID]
+    security_opt: ["no-new-privileges:true"]
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: "0"
     networks: [decoynet]
     ports:
       - "127.0.0.1:9091:9091"
