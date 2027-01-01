@@ -1,0 +1,55 @@
+# Halfway honeypot: merge with the repo root compose.yml.
+#   docker compose -f compose.yml -f deploy/examples/frontdoor/compose.override.yml --env-file deploy/examples/frontdoor/.env.example up -d --build
+#
+# HP_BIND decides which host IP(s) the decoy ports publish on. Use your
+# real external IP only on a host you intend to expose; the dashboard
+# stays on loopback no matter what.
+
+services:
+  honeypot:
+    ports: !override
+      - "${HP_BIND:-127.0.0.1}:8088:8088"
+      - "127.0.0.1:9091:9091"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_SSH:-2222}:22"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_TELNET:-23023}:23"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_DNS:-15353}:53/udp"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_DNS:-15353}:53/tcp"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_SMTP:-25025}:25"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_POP3:-1110}:110"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_IMAP:-1143}:143"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_SMB:-1445}:445"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_MYSQL:-13306}:3306"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_PGSQL:-15432}:5432"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_TDS:-11433}:1433"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_REDIS:-16379}:6379"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_FTP:-21021}:21"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_NNTP:-1119}:119"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_WHOIS:-1043}:43"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_FINGER:-1079}:79"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_GOPHER:-1070}:70"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_IDENT:-1113}:113"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_TFTP:-6969}:69/udp"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_LDAP:-1389}:389"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_SOCKS:-11080}:1080"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_HTTP_PROXY:-13128}:3128"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_MEMCACHED:-11112}:11211"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_MQTT:-11883}:1883"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_SNMP:-1161}:161/udp"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_WIREGUARD:-15180}:51820/udp"
+
+  # Placeholder for YOUR real service. Replace with the real app image,
+  # build context or compose include; nginx proxies to it as `app:80`.
+  app:
+    image: nginx:alpine
+
+  frontend:
+    image: nginx:alpine
+    depends_on: [honeypot, app]
+    volumes:
+      - ./deploy/examples/frontdoor/nginx.conf:/etc/nginx/nginx.conf:ro
+      # - ./certs:/etc/nginx/certs:ro
+    ports:
+      - "${HP_BIND:-127.0.0.1}:80:80"
+      - "${HP_BIND:-127.0.0.1}:443:443"
+      # Only when nginx.conf's stream block owns 22 (no real sshd there):
+      - "${HP_BIND:-127.0.0.1}:22:22"

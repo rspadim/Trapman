@@ -24,7 +24,7 @@ A real agent finding its way in, drawn from the visitor log with invented names.
 
 **Contents:** [Quick start](#quick-start) · [How it works](#how-it-works) · [Architecture](#architecture) · [Generating world content](#generating-world-content) ·
 [Dashboard](#dashboard) · [Settings](#settings-environment) · [On your LAN](#trying-it-on-your-lan) ·
-[Cloudflare deployment](#deploy-on-a-server-with-cloudflare) · [Updating](#updating) · [Safety](#safety) ·
+[Cloudflare deployment](#deploy-on-a-server-with-cloudflare) · [Halfway honeypot](#halfway-honeypot-fronting-a-real-service) · [Updating](#updating) · [Safety](#safety) ·
 [Ideas](#ideas-for-later) · [Testing](#testing) · [In the news](#in-the-news) · [Thanks](#thanks)
 
 ## Quick start
@@ -301,6 +301,10 @@ is one extra line in it. A visitor keeps its depth, since that is its place in t
 | `TRAP_LANGUAGE` | | Languages next to English, for `TRAP_COMPACT=1`: `tr` puts some parts of the group in Turkey. It changes people and mail, so set it before the first start |
 | `TRAP_PORTAL` | | Name of the maze's website, such as `app`, when a separate landing page is at the root of the domain |
 | `TRAP_TOKEN_PREFIX` | `twk` | Start of every token; the first two letters also name the cookie and the buckets. Changing it ends the hunts in progress |
+
+## Halfway honeypot: fronting a real service
+
+With one external IP and a real service that must keep working, put a reverse proxy in front: real vhosts pass through to your application, and the decoy ports/subdomain on the same IP answer with the honeypot. It is a pseudo-firewall for people who know exactly what they exposed — not a firewall. A worked example (nginx + compose override, topologies for one-IP and multi-IP hosts, and the honest limits) lives in [`deploy/examples/frontdoor/`](deploy/examples/frontdoor/README.md).
 
 ## Trying it on your LAN
 
