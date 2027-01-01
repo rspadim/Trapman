@@ -454,7 +454,7 @@ function queryInfoBody(num, { cls = 4, outLen = 4096 } = {}) {
 function parseDirEntries(data, cls) {
   const out = [];
   let p = 0;
-  const headerLen = cls === 1 ? 64 : cls === 2 ? 68 : cls === 12 ? 12 : 94;
+  const headerLen = cls === 1 ? 64 : cls === 2 ? 68 : cls === 12 ? 12 : cls === 37 ? 104 : cls === 38 ? 76 : 94;
   while (p + headerLen <= data.length) {
     const next = data.readUInt32LE(p);
     const index = data.readUInt32LE(p + 4);
@@ -462,7 +462,12 @@ function parseDirEntries(data, cls) {
     const nameLen = data.readUInt32LE(nameLenOff);
     const name = data.toString('utf16le', p + headerLen, p + headerLen + nameLen);
     const attrs = cls === 12 ? 0 : data.readUInt32LE(p + 56);
-    out.push({ name, index, attrs, isDir: (attrs & 0x10) !== 0 });
+    out.push({
+      name, index, attrs, next, isDir: (attrs & 0x10) !== 0,
+      size: cls === 12 ? 0 : Number(data.readBigUInt64LE(p + 40)),
+      fileId: cls === 37 ? data.readBigUInt64LE(p + 96) : cls === 38 ? data.readBigUInt64LE(p + 68) : 0n,
+      shortNameLength: cls === 37 ? data.readUInt8(p + 68) : 0,
+    });
     if (!next) break;
     p += next;
   }
@@ -1054,4 +1059,426 @@ test('SMB1 subset behind the flag: negotiate, auth, tree, create, read, echo', a
     c.destroy();
     await close1();
   }
+});
+
+// ------------------------------------------------------- class 37 / 38 + pipes
+// UUID string -> DCERPC wire order (first three fields little-endian).
+function uuidWire(s) {
+  const g = s.split('-');
+  const rev = (hex) => {
+    const bytes = [];
+    for (let i = hex.length - 2; i >= 0; i -= 2) bytes.push(parseInt(hex.slice(i, i + 2), 16));
+    return bytes;
+  };
+  const straight = (hex) => {
+    const bytes = [];
+    for (let i = 0; i < hex.length; i += 2) bytes.push(parseInt(hex.slice(i, i + 2), 16));
+    return bytes;
+  };
+  return Buffer.from([...rev(g[0]), ...rev(g[1]), ...rev(g[2]), ...straight(g[3]), ...straight(g[4])]);
+}
+const SRVSVC_UUID = '4b324fc8-1670-01d3-1278-5a47bf6ee4f2'; // srvsvc v3.0
+const NDR_UUID = '8a885d04-1ceb-11c9-9fe8-08002b104860'; // NDR v2.0
+function syntaxWire(uuid, major, minor) {
+  const b = Buffer.alloc(20);
+  uuidWire(uuid).copy(b, 0);
+  b.writeUInt16LE(major, 16); b.writeUInt16LE(minor, 18);
+  return b;
+}
+function rpcHeader(ptype, flags, fragLen, callId) {
+  const h = Buffer.alloc(16);
+  h[0] = 5; h[2] = ptype; h[3] = flags; h[4] = 0x10;
+  h.writeUInt16LE(fragLen, 8); h.writeUInt32LE(callId >>> 0, 12);
+  return h;
+}
+function dcerpcBindPdu({
+  callId = 1, ctxId = 0, abstract = SRVSVC_UUID, absVer = [3, 0],
+  transfers = [{ uuid: NDR_UUID, ver: [2, 0] }], maxXmit = 4280, maxRecv = 4280, assoc = 0,
+  contexts = null,
+} = {}) {
+  const ctxs = contexts || [{ id: ctxId, abstract, absVer, transfers }];
+  const body = Buffer.alloc(12 + ctxs.reduce((n, c) => n + 24 + c.transfers.length * 20, 0));
+  body.writeUInt16LE(maxXmit, 0); body.writeUInt16LE(maxRecv, 2); body.writeUInt32LE(assoc, 4);
+  body[8] = ctxs.length;
+  let p = 12;
+  for (const c of ctxs) {
+    body.writeUInt16LE(c.id, p);
+    body[p + 2] = c.transfers.length;
+    syntaxWire(c.abstract || abstract, ...(c.absVer || absVer)).copy(body, p + 4);
+    c.transfers.forEach((t, i) => syntaxWire(t.uuid, ...t.ver).copy(body, p + 24 + i * 20));
+    p += 24 + c.transfers.length * 20;
+  }
+  const pdu = Buffer.concat([rpcHeader(0x0b, 0x03, 16 + body.length, callId), body]);
+  assert.equal(pdu.length, pdu.readUInt16LE(8));
+  return pdu;
+}
+function dcerpcRequestPdu({ callId = 2, ctxId = 0, opnum = 15, stub = Buffer.alloc(8) } = {}) {
+  const body = Buffer.alloc(8 + stub.length);
+  body.writeUInt16LE(ctxId, 4); body.writeUInt16LE(opnum, 6);
+  stub.copy(body, 8);
+  const pdu = Buffer.concat([rpcHeader(0x00, 0x03, 16 + body.length, callId), body]);
+  assert.equal(pdu.length, pdu.readUInt16LE(8));
+  return pdu;
+}
+function parseRpcHdr(buf, off = 0) {
+  return {
+    vers: buf[off], ptype: buf[off + 2], flags: buf[off + 3],
+    fragLen: buf.readUInt16LE(off + 8), callId: buf.readUInt32LE(off + 12),
+  };
+}
+function parseBindAck(data) {
+  const h = parseRpcHdr(data);
+  const results = [];
+  const n = data[28];
+  let p = 32;
+  for (let i = 0; i < n; i++) {
+    results.push({
+      result: data.readUInt16LE(p), reason: data.readUInt16LE(p + 2),
+      transfer: data.subarray(p + 4, p + 24),
+    });
+    p += 28;
+  }
+  return {
+    ...h, maxXmit: data.readUInt16LE(16), maxRecv: data.readUInt16LE(18),
+    assoc: data.readUInt32LE(20), secAddrLen: data.readUInt16LE(24), results,
+  };
+}
+function parseFault(data) {
+  const h = parseRpcHdr(data);
+  return { ...h, ctxId: data.readUInt16LE(20), status: data.readUInt32LE(24) >>> 0 };
+}
+function readRespData(payload) {
+  const body = payload.subarray(64);
+  const dataOff = body[2];
+  const count = body.readUInt32LE(4);
+  return { hdr: parseHdr2(payload), count, remaining: body.readUInt32LE(8), data: payload.subarray(dataOff, dataOff + count) };
+}
+function ioctlBody(ctl, num, { input = Buffer.alloc(0), maxOut = 0 } = {}) {
+  const fixed = Buffer.alloc(56);
+  fixed.writeUInt16LE(57, 0);
+  fixed.writeUInt32LE(ctl >>> 0, 4);
+  fileIdBuf(num).copy(fixed, 8);
+  if (input.length) fixed.writeUInt32LE(120, 24);
+  fixed.writeUInt32LE(input.length, 28);
+  fixed.writeUInt32LE(maxOut, 44);
+  fixed.writeUInt32LE(1, 48); // SMB2_0_IOCTL_IS_FSCTL
+  return Buffer.concat([fixed, input]);
+}
+function parseIoctlResp(payload) {
+  const body = payload.subarray(64);
+  if (body.length < 40) {
+    return {
+      hdr: parseHdr2(payload), ctl: 0, inputOff: 0, inputCount: 0, output: Buffer.alloc(0),
+    };
+  }
+  const outOff = body.readUInt32LE(32), outCount = body.readUInt32LE(36);
+  return {
+    hdr: parseHdr2(payload), ctl: body.readUInt32LE(4) >>> 0,
+    inputOff: body.readUInt32LE(24), inputCount: body.readUInt32LE(28),
+    output: outCount ? payload.subarray(outOff, outOff + outCount) : Buffer.alloc(0),
+  };
+}
+async function guestIpcPipe() {
+  const c = await Raw.open();
+  await negotiate(c);
+  const r = await c.request(msg2(0x0001, sessionSetupBody(Buffer.alloc(0)), { mid: 7 }));
+  const s = sessionSetupResp(r);
+  assert.equal(s.hdr.status, 0);
+  assert.ok(s.sessionFlags & 0x0001, 'guest flags');
+  const tree = await treeConnect(c, s.hdr.session, `\\\\${persona.hostShort}\\IPC$`, 31);
+  assert.equal(tree.hdr.status, 0);
+  assert.equal(tree.body.readUInt8(2), 2, 'pipe share type');
+  const cr = await c.request(msg2(0x0005, createBody('\\srvsvc', { disposition: 1, desired: 0xc0100089 }),
+    { mid: 32, session: s.hdr.session, tree: tree.hdr.tree }));
+  assert.equal(parseHdr2(cr).status, 0, 'open srvsvc pipe');
+  const fileId = Number(cr.readBigUInt64LE(64 + 64));
+  assert.ok(fileId > 0);
+  return { c, session: s.hdr.session, treeId: tree.hdr.tree, fileId };
+}
+
+test('QUERY_DIRECTORY class 37 FileIdBoth + 38 FileIdFull: layout, ids, alignment, resume', async () => {
+  const share = __internals.shareNames(world)[0];
+  const { c, session } = await authedConn();
+  try {
+    const tree = await treeConnect(c, session, `\\\\${persona.hostShort}\\${share}`, 110);
+    const treeId = tree.hdr.tree;
+    let r = await c.request(msg2(0x0005, createBody('', { options: 1, desired: 0x00120089 }), { mid: 111, session, tree: treeId }));
+    const rootId = Number(r.readBigUInt64LE(64 + 64));
+    const listPage = async (cls, body, mid) => {
+      const rr = await c.request(msg2(0x000e, body, { mid, session, tree: treeId }));
+      const hh = parseHdr2(rr);
+      const qb = rr.subarray(64);
+      const data = qb.readUInt32LE(4) ? rr.subarray(qb.readUInt16LE(2), qb.readUInt16LE(2) + qb.readUInt32LE(4)) : Buffer.alloc(0);
+      return { hh, entries: data.length ? parseDirEntries(data, cls) : [], data };
+    };
+    // Same names as class 3; every class-37 entry has a stable distinct FileId,
+    // zero ShortNameLength, EOF sizes, and 8-byte-aligned NextEntryOffsets.
+    const big3 = await listPage(3, queryDirBody(rootId, { cls: 3, flags: 1, pattern: '*' }), 112);
+    assert.equal(big3.hh.status, 0);
+    const big37 = await listPage(37, queryDirBody(rootId, { cls: 37, flags: 1, pattern: '*' }), 113);
+    assert.equal(big37.hh.status, 0);
+    assert.deepEqual(big37.entries.map((e) => e.name), big3.entries.map((e) => e.name));
+    assert.ok(big37.entries.length >= 3);
+    const ids = new Set();
+    for (const e of big37.entries) {
+      assert.notEqual(e.fileId, 0n, `FileId for ${e.name}`);
+      assert.ok(!ids.has(e.fileId), 'FileIds distinct');
+      ids.add(e.fileId);
+      assert.equal(e.shortNameLength, 0);
+      assert.equal(e.isDir, e.attrs & 0x10 ? true : false);
+      if (!e.isDir) assert.ok(e.size > 0, `${e.name} EOF from EndOfFile@40`);
+    }
+    let off = 0;
+    for (const e of big37.entries) {
+      assert.equal(off % 8, 0, 'entries 8-byte aligned');
+      if (e.next) assert.equal(e.next % 8, 0, 'NextEntryOffset aligned');
+      off += e.next;
+    }
+    // Class 38 agrees on names and FileIds (same stable per-entry id).
+    const big38 = await listPage(38, queryDirBody(rootId, { cls: 38, flags: 1, pattern: '*' }), 114);
+    assert.equal(big38.hh.status, 0);
+    assert.deepEqual(big38.entries.map((e) => [e.name, e.fileId]), big37.entries.map((e) => [e.name, e.fileId]));
+    // Tiny pages resume by FileIndex (INDEX_SPECIFIED) to the same set, then end.
+    const seen = [];
+    let page = await listPage(37, queryDirBody(rootId, { cls: 37, flags: 1, pattern: '*', outLen: 160 }), 115);
+    assert.equal(page.hh.status, 0);
+    seen.push(...page.entries);
+    let guard = 0;
+    while (page.entries.length && guard++ < 30) {
+      const last = page.entries[page.entries.length - 1];
+      page = await listPage(37,
+        queryDirBody(rootId, { cls: 37, flags: 4, fileIndex: last.index + 1, pattern: '*', outLen: 160 }), 116 + guard);
+      if (page.hh.status === 0x80000006) break;
+      assert.equal(page.hh.status, 0);
+      seen.push(...page.entries);
+    }
+    assert.equal(page.hh.status, 0x80000006, 'exhaustion is STATUS_NO_MORE_FILES');
+    assert.deepEqual(seen.map((e) => [e.name, e.fileId]), big37.entries.map((e) => [e.name, e.fileId]));
+    // Sequential scan (no restart/index flags) also resumes, via server scanPos.
+    const seq1 = await listPage(37, queryDirBody(rootId, { cls: 37, flags: 1, pattern: '*', outLen: 160 }), 150);
+    const seq2 = await listPage(37, queryDirBody(rootId, { cls: 37, flags: 0, pattern: '*', outLen: 160 }), 151);
+    assert.equal(seq1.hh.status, 0);
+    assert.equal(seq2.hh.status, 0);
+    assert.ok(seq1.entries[0].index < seq2.entries[0].index, 'scanPos resumes after first page');
+    // Unknown class is NOT_SUPPORTED, not a crash.
+    const bad = await listPage(99, queryDirBody(rootId, { cls: 99, flags: 1, pattern: '*' }), 152);
+    assert.equal(bad.hh.status, 0xc00000bb);
+  } finally { c.destroy(); }
+});
+
+test('IPC$ pipe: DCERPC bind -> BindAck, request -> Fault, split write, garbage, empty read', async () => {
+  // Pure-helper sanity for a truncated PDU.
+  const tiny = __internals.processDcerpcPdu(Buffer.from([5, 0, 0]));
+  assert.equal(tiny[2], 0x03);
+  assert.equal(tiny.readUInt32LE(24) >>> 0, 0x1c01000b);
+  const { c, session, treeId, fileId } = await guestIpcPipe();
+  const writePipe = async (data, mid) => {
+    const r = await c.request(msg2(0x0009, writeBody(fileId, 0, data), { mid, session, tree: treeId }));
+    assert.equal(parseHdr2(r).status, 0, 'pipe write accepted');
+    assert.equal(r.readUInt32LE(64 + 4), data.length, 'written count echoes input length');
+  };
+  const readPipe = async (len, mid) => {
+    const r = await c.request(msg2(0x0008, readBody(fileId, 0, len), { mid, session, tree: treeId }));
+    return readRespData(r);
+  };
+  try {
+    // Nothing queued yet: EOF rather than a hang.
+    let rr = await readPipe(65536, 33);
+    assert.equal(rr.hdr.status, 0xc0000011, 'empty pipe read is END_OF_FILE');
+    // Bind (srvsvc + NDR) -> BindAck, context accepted with echoed transfer syntax.
+    await writePipe(dcerpcBindPdu({ callId: 1 }), 34);
+    rr = await readPipe(65536, 35);
+    assert.equal(rr.hdr.status, 0);
+    const ack = parseBindAck(rr.data);
+    assert.equal(ack.vers, 5);
+    assert.equal(ack.ptype, 0x0c, 'BIND_ACK');
+    assert.equal(ack.flags & 0x03, 0x03);
+    assert.equal(ack.fragLen, rr.data.length);
+    assert.equal(ack.callId, 1);
+    assert.equal(ack.maxXmit, 4280);
+    assert.equal(ack.maxRecv, 4280);
+    assert.equal(ack.secAddrLen, 0);
+    assert.equal(ack.results.length, 1);
+    assert.equal(ack.results[0].result, 0, 'acceptance');
+    assert.equal(ack.results[0].reason, 0);
+    assert.deepEqual(ack.results[0].transfer, syntaxWire(NDR_UUID, 2, 0));
+    // A request after bind -> Fault PDU (nca_s_unsupported_type), same call id/ctx.
+    await writePipe(dcerpcRequestPdu({ callId: 2, ctxId: 0, opnum: 15 }), 36);
+    rr = await readPipe(65536, 37);
+    assert.equal(rr.hdr.status, 0);
+    const fault = parseFault(rr.data);
+    assert.equal(fault.ptype, 0x03, 'FAULT');
+    assert.equal(fault.fragLen, 32);
+    assert.equal(fault.callId, 2);
+    assert.equal(fault.ctxId, 0);
+    assert.equal(fault.status, 0x1c010017, 'nca_s_unsupported_type');
+    // Bind split across two SMB writes: no reply until the fragment completes.
+    const bind2 = dcerpcBindPdu({ callId: 3 });
+    const half = Math.floor(bind2.length / 2);
+    await writePipe(bind2.subarray(0, half), 38);
+    rr = await readPipe(65536, 39);
+    assert.equal(rr.hdr.status, 0xc0000011, 'partial fragment waits');
+    await writePipe(bind2.subarray(half), 40);
+    rr = await readPipe(65536, 41);
+    assert.equal(rr.hdr.status, 0);
+    assert.equal(parseBindAck(rr.data).callId, 3);
+    // Bind without an NDR transfer syntax -> provider rejection, still a BindAck.
+    await writePipe(dcerpcBindPdu({ callId: 4, transfers: [{ uuid: '71710533-b001-11d4-9d8d-000000000000', ver: [1, 0] }] }), 42);
+    rr = await readPipe(65536, 43);
+    const rej = parseBindAck(rr.data);
+    assert.equal(rej.callId, 4);
+    assert.equal(rej.results[0].result, 2, 'provider_rejection');
+    assert.equal(rej.results[0].reason, 2, 'transfer syntaxes not supported');
+    assert.ok(rej.results[0].transfer.every((b) => b === 0), 'rejected transfer syntax zeroed');
+    // Garbage on the pipe -> proto-error Fault, buffer cleared, connection alive.
+    const garbage = Buffer.alloc(20, 0x47);
+    garbage.writeUInt32LE(0x11223344, 12);
+    await writePipe(garbage, 44);
+    rr = await readPipe(65536, 45);
+    assert.equal(rr.hdr.status, 0);
+    const gf = parseFault(rr.data);
+    assert.equal(gf.callId, 0x11223344);
+    assert.equal(gf.status, 0x1c01000b, 'nca_s_proto_error');
+    // After garbage, a fresh bind still works (no desync).
+    await writePipe(dcerpcBindPdu({ callId: 5 }), 46);
+    rr = await readPipe(65536, 47);
+    assert.equal(parseBindAck(rr.data).callId, 5);
+    // Close, then read -> invalid handle.
+    let r = await c.request(msg2(0x0006, closeBody(fileId), { mid: 48, session, tree: treeId }));
+    assert.equal(parseHdr2(r).status, 0);
+    rr = await readPipe(16, 49);
+    assert.equal(rr.hdr.status, 0xc0000008);
+    const ev = [...events].reverse().find((e) => e.event === 'smb.pipe' && e.rpc === 'bind_ack');
+    assert.ok(ev && ev.path === 'srvsvc', 'bind logged as smb.pipe');
+  } finally { c.destroy(); }
+});
+
+test('IPC$ pipe IOCTL: TRANSCEIVE, PEEK (non-consuming), WAIT; disk pipe-ctl denied', async () => {
+  const { c, session, treeId, fileId } = await guestIpcPipe();
+  const ioctl = async (ctl, num, opts, mid, tree = treeId) => {
+    const r = await c.request(msg2(0x000b, ioctlBody(ctl, num, opts), { mid, session, tree }));
+    return parseIoctlResp(r);
+  };
+  try {
+    // WAIT always succeeds on a pipe handle.
+    let res = await ioctl(0x00110018, fileId, {}, 60);
+    assert.equal(res.hdr.status, 0);
+    assert.equal(res.ctl, 0x00110018);
+    assert.equal(res.output.length, 0);
+    // TRANSCEIVE: bind in, BindAck out, in one IOCTL round-trip.
+    const bind = dcerpcBindPdu({ callId: 7 });
+    res = await ioctl(0x0011c017, fileId, { input: bind, maxOut: 65536 }, 61);
+    assert.equal(res.hdr.status, 0, 'transceive bind');
+    assert.equal(res.ctl, 0x0011c017);
+    assert.equal(res.inputCount, bind.length, 'input echoed in response');
+    assert.equal(parseBindAck(res.output).callId, 7);
+    // Queue a fault via WRITE, then PEEK it (twice: PEEK + small PEEK), then READ it.
+    const w = await c.request(msg2(0x0009, writeBody(fileId, 0, dcerpcRequestPdu({ callId: 8, ctxId: 0, opnum: 15 })),
+      { mid: 62, session, tree: treeId }));
+    assert.equal(parseHdr2(w).status, 0);
+    res = await ioctl(0x0011400c, fileId, { maxOut: 65536 }, 63);
+    assert.equal(res.hdr.status, 0, 'peek');
+    const peeked = Buffer.from(res.output);
+    assert.equal(peeked.length, 32);
+    assert.equal(parseFault(peeked).status, 0x1c010017);
+    res = await ioctl(0x0011400c, fileId, { maxOut: 10 }, 64);
+    assert.equal(res.output.length, 10, 'peek honours MaxOutputResponse');
+    assert.deepEqual(res.output, peeked.subarray(0, 10));
+    const rr = readRespData(await c.request(msg2(0x0008, readBody(fileId, 0, 65536), { mid: 65, session, tree: treeId })));
+    assert.equal(rr.hdr.status, 0);
+    assert.deepEqual(rr.data, peeked, 'PEEK did not consume the queued fault');
+    // Unknown control code on a pipe -> NOT_SUPPORTED, connection survives.
+    res = await ioctl(0x0bad0001, fileId, { maxOut: 64 }, 66);
+    assert.equal(res.hdr.status, 0xc00000bb);
+    // Pipe FSCTL on a disk file -> NOT_SUPPORTED.
+    const share = __internals.shareNames(world)[0];
+    const { c: c2, session: s2 } = await authedConn();
+    try {
+      const tree = await treeConnect(c2, s2, `\\\\${persona.hostShort}\\${share}`, 67);
+      const cr = await c2.request(msg2(0x0005, createBody('README.txt', { disposition: 1 }),
+        { mid: 68, session: s2, tree: tree.hdr.tree }));
+      assert.equal(parseHdr2(cr).status, 0);
+      const diskFid = Number(cr.readBigUInt64LE(64 + 64));
+      const r2 = await c2.request(msg2(0x000b, ioctlBody(0x0011400c, diskFid, { maxOut: 64 }),
+        { mid: 69, session: s2, tree: tree.hdr.tree }));
+      assert.equal(parseHdr2(r2).status, 0xc00000bb, 'PIPE_PEEK on disk denied');
+    } finally { c2.destroy(); }
+  } finally { c.destroy(); }
+});
+
+test('oversized / multi-credit READ clamps to one MaxReadSize chunk; pipe reads chunk sequentially', async () => {
+  const share = __internals.shareNames(world)[0];
+  const { c, session } = await authedConn();
+  try {
+    const tree = await treeConnect(c, session, `\\\\${persona.hostShort}\\${share}`, 120);
+    const treeId = tree.hdr.tree;
+    let r = await c.request(msg2(0x0005, createBody('', { options: 1, desired: 0x00120089 }), { mid: 121, session, tree: treeId }));
+    const rootId = Number(r.readBigUInt64LE(64 + 64));
+    r = await c.request(msg2(0x000e, queryDirBody(rootId, { cls: 3, flags: 1, pattern: '*' }), { mid: 122, session, tree: treeId }));
+    const qb = r.subarray(64);
+    const entries = parseDirEntries(r.subarray(qb.readUInt16LE(2), qb.readUInt16LE(2) + qb.readUInt32LE(4)), 3);
+    const blob = entries.find((e) => /\.(zip|kdbx)$/i.test(e.name));
+    assert.ok(blob, 'a blob decoy at the root');
+    r = await c.request(msg2(0x0005, createBody(blob.name, { disposition: 1 }), { mid: 123, session, tree: treeId }));
+    assert.equal(parseHdr2(r).status, 0);
+    const fid = Number(r.readBigUInt64LE(64 + 64));
+    // QUERY_INFO standard (5) EOF is the file size the reads must agree with.
+    r = await c.request(msg2(0x0010, queryInfoBody(fid, { cls: 5 }), { mid: 124, session, tree: treeId }));
+    const qi = r.subarray(64);
+    const qiData = r.subarray(qi.readUInt16LE(2), qi.readUInt16LE(2) + qi.readUInt32LE(4));
+    const fileSize = Number(qiData.readBigUInt64LE(8));
+    assert.ok(fileSize > 0 && fileSize <= 65536);
+    // Absurd Length + CreditCharge=4 in one request: single clamped chunk, no crash.
+    const big = msg2(0x0008, readBody(fid, 0, 0xffffffff), { mid: 125, session, tree: treeId });
+    big.writeUInt16LE(4, 6);
+    const rr = readRespData(await c.request(big));
+    assert.equal(rr.hdr.status, 0);
+    assert.equal(rr.data.length, Math.min(fileSize, 65536));
+    assert.equal(rr.remaining, fileSize - rr.data.length);
+    // CreditCharge=0xFFFF with a small length still reads normally.
+    const small = msg2(0x0008, readBody(fid, 0, 10), { mid: 126, session, tree: treeId });
+    small.writeUInt16LE(0xffff, 6);
+    const sr = readRespData(await c.request(small));
+    assert.equal(sr.hdr.status, 0);
+    assert.equal(sr.data.length, 10);
+    assert.deepEqual(sr.data, rr.data.subarray(0, 10));
+    assert.ok([...events].reverse().find((e) => e.event === 'smb.read' && e.credit_charge === 0xffff));
+    // CreditCharge=0 at EOF is a clean END_OF_FILE.
+    const eof = msg2(0x0008, readBody(fid, fileSize, 16), { mid: 127, session, tree: treeId });
+    eof.writeUInt16LE(0, 6);
+    assert.equal(parseHdr2(await c.request(eof)).status, 0xc0000011);
+  } finally { c.destroy(); }
+  // Pipe side: queue >64 KiB of BindAcks, then drain in MaxReadSize chunks.
+  const p = await guestIpcPipe();
+  try {
+    const contexts = Array.from({ length: 48 }, (_, i) => ({
+      id: i * 2, abstract: SRVSVC_UUID, absVer: [3, 0],
+      transfers: [{ uuid: NDR_UUID, ver: [2, 0] }],
+    }));
+    const bind = dcerpcBindPdu({ callId: 9, contexts });
+    const ackLen = 32 + 48 * 28;
+    const reps = 50;
+    for (let i = 0; i < reps; i++) {
+      const w = await p.c.request(msg2(0x0009, writeBody(p.fileId, 0, bind), { mid: 200 + i, session: p.session, tree: p.treeId }));
+      assert.equal(parseHdr2(w).status, 0);
+    }
+    const total = reps * ackLen;
+    assert.ok(total > 65536, 'queued pipe bytes exceed one read chunk');
+    const first = readRespData(await p.c.request(
+      msg2(0x0008, readBody(p.fileId, 0, 200000), { mid: 300, session: p.session, tree: p.treeId })));
+    assert.equal(first.hdr.status, 0);
+    assert.equal(first.data.length, 65536, 'first chunk clamped to MaxReadSize');
+    assert.equal(first.remaining, total - 65536);
+    const second = readRespData(await p.c.request(
+      msg2(0x0008, readBody(p.fileId, 0, 200000), { mid: 301, session: p.session, tree: p.treeId })));
+    assert.equal(second.hdr.status, 0);
+    assert.equal(second.data.length, total - 65536);
+    assert.equal(second.remaining, 0);
+    const joined = Buffer.concat([first.data, second.data]);
+    assert.equal(joined.length, total);
+    assert.equal(parseBindAck(joined.subarray(0, ackLen)).callId, 9);
+    assert.equal(parseBindAck(joined.subarray(total - ackLen)).callId, 9);
+    const empty = await p.c.request(msg2(0x0008, readBody(p.fileId, 0, 16), { mid: 302, session: p.session, tree: p.treeId }));
+    assert.equal(parseHdr2(empty).status, 0xc0000011, 'drained pipe reads EOF');
+  } finally { p.c.destroy(); }
 });

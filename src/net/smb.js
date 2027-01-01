@@ -16,6 +16,20 @@
 //    are accepted (opcode 0x14 alias, class 0->basic, 1->standard).
 //  - Signing verification for verified sessions is deferred (spec SS10 MVP);
 //    we never require signing/encryption and always send zero signatures.
+//  - QUERY_DIRECTORY classes 37 (FileIdBothDirectoryInfo, the class Windows
+//    and Samba clients actually request) and 38 (FileIdFullDirectoryInfo)
+//    are implemented alongside 1/2/3/12 with 8-byte entry alignment.
+//  - IPC$ named pipes implement a minimal DCERPC layer: a Bind PDU gets a
+//    BindAck (contexts accepted when NDR transfer syntax is offered) and
+//    every other PDU (request/alter/shutdown/...) gets a Fault PDU, so RPC
+//    clients fail at the RPC layer instead of hanging on a denied pipe
+//    read/write. srvsvc/wkssvc/samr/... NDR stub operations are NOT
+//    implemented: `smbclient -L //host` will negotiate/bind successfully
+//    and then fail the NetrShareEnum* call with an RPC fault instead of
+//    listing shares (no share enumeration over RPC is faked). SMB1 pipe
+//    transceive is likewise deferred (SMB2 pipe path only). Pipe reads
+//    ignore the file offset (sequential stream, chunked at MaxReadSize)
+//    and an empty pipe returns STATUS_END_OF_FILE rather than blocking.
 import net from 'node:net';
 import { createHmac, createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { makeSeed } from '../seed.js';
@@ -33,6 +47,18 @@ const ST = {
   NOT_SUPPORTED: 0xc00000bb,
   INVALID_PARAMETER: 0xc000000d,
   NOT_IMPLEMENTED: 0xc0000002,
+};
+// FSCTL codes handled for named pipes (MS-SMB2 2.2.31 / MS-FSCC 2.3).
+const FSCTL = {
+  PIPE_PEEK: 0x0011400c,
+  PIPE_WAIT: 0x00110018,
+  PIPE_TRANSCEIVE: 0x0011c017,
+};
+// DCERPC connection-oriented PDU types (MS-RPCE) subset used on IPC$ pipes.
+const RPC_PTYPE = { REQUEST: 0x00, RESPONSE: 0x02, FAULT: 0x03, BIND: 0x0b, BIND_ACK: 0x0c };
+const RPC_FAULT = {
+  PROTO_ERROR: 0x1c01000b, // nca_s_proto_error: malformed PDU / version
+  UNSUPPORTED_TYPE: 0x1c010017, // nca_s_unsupported_type: operation not implemented here
 };
 const ST_NAME = new Map(Object.entries(ST).map(([k, v]) => [v, `STATUS_${k}`]));
 const stName = (s) => ST_NAME.get(s) || `0x${(s >>> 0).toString(16).padStart(8, '0')}`;
@@ -576,6 +602,103 @@ function contentSlice(W, entry, sid, offset, length) {
 }
 const entryAttrs = (e) => (e.isDir ? 0x10 : 0x80);
 
+// ------------------------------------------------- DCERPC on IPC$ pipes (min)
+// Connection-oriented RPC (MS-RPCE) over an SMB named pipe, single-fragment
+// PDUs only: parse a Bind, answer BindAck, fault everything else. The
+// presentation-context transfer syntax is echoed byte-for-byte from the
+// request so no GUID byte-order assumptions are needed on our side; a
+// context is accepted iff it offers NDR (8a885d04-1ceb-11c9-9fe8-08002b104860
+// v2.x) in wire order (time_low/mid/hi little-endian, rest as-is).
+const NDR_UUID_WIRE = Buffer.from([
+  0x04, 0x5d, 0x88, 0x8a, 0xeb, 0x1c, 0xc9, 0x11,
+  0x9f, 0xe8, 0x08, 0x00, 0x2b, 0x10, 0x48, 0x60,
+]);
+function rpcPduHeader(ptype, fragLen, callId) {
+  const h = Buffer.alloc(16);
+  h[0] = 5; // rpc_vers
+  h[1] = 0; // rpc_vers_minor
+  h[2] = ptype;
+  h[3] = 0x03; // PFC_FIRST_FRAG | PFC_LAST_FRAG
+  h[4] = 0x10; // packed_drep: little-endian NDR
+  h.writeUInt16LE(fragLen, 8);
+  h.writeUInt16LE(0, 10); // auth_length
+  h.writeUInt32LE((callId || 0) >>> 0, 12);
+  return h;
+}
+function buildDcerpcFault(callId, ctxId, status) {
+  // 16-byte common header + alloc_hint(4) + ctx_id(2) + cancel_count(1) +
+  // reserved(1) + status(4) + reserved2(4) = 32 bytes total (MS-RPCE fault).
+  const b = Buffer.alloc(32);
+  rpcPduHeader(RPC_PTYPE.FAULT, 32, callId).copy(b, 0);
+  b.writeUInt32LE(0, 16); // alloc_hint
+  b.writeUInt16LE(ctxId || 0, 20);
+  b.writeUInt32LE(status >>> 0, 24);
+  return b;
+}
+function parseDcerpcBind(pdu) {
+  if (!pdu || pdu.length < 28) throw new RangeError('bind short');
+  const maxXmit = pdu.readUInt16LE(16), maxRecv = pdu.readUInt16LE(18);
+  const assoc = pdu.readUInt32LE(20);
+  const numCtx = pdu[24];
+  if (numCtx === 0) throw new RangeError('bind no contexts');
+  const contexts = [];
+  let p = 28; // 24: count, 25..27 reserved
+  for (let i = 0; i < numCtx; i++) {
+    if (p + 24 > pdu.length) throw new RangeError('bind context truncated');
+    const id = pdu.readUInt16LE(p);
+    const numTrans = pdu[p + 2];
+    const abstract = pdu.subarray(p + 4, p + 24); // UUID(16)+major(2)+minor(2)
+    if (numTrans === 0 || p + 24 + numTrans * 20 > pdu.length) throw new RangeError('bind transfer truncated');
+    const transfers = [];
+    for (let t = 0; t < numTrans; t++) transfers.push(pdu.subarray(p + 24 + t * 20, p + 24 + (t + 1) * 20));
+    contexts.push({ id, abstract: Buffer.from(abstract), transfers: transfers.map((x) => Buffer.from(x)) });
+    p += 24 + numTrans * 20;
+  }
+  return { maxXmit, maxRecv, assoc, contexts };
+}
+function buildDcerpcBindAck(pdu) {
+  const bind = parseDcerpcBind(pdu);
+  const callId = pdu.readUInt32LE(12);
+  const clampFrag = (v) => (v > 0 ? Math.min(v, 16384) : 4280);
+  const results = bind.contexts.map((c) => {
+    const r = Buffer.alloc(28);
+    const ndr = c.transfers.find((t) => t.subarray(0, 16).equals(NDR_UUID_WIRE) && t.readUInt16LE(16) === 2);
+    if (ndr) {
+      r.writeUInt16LE(0, 0); // acceptance
+      r.writeUInt16LE(0, 2); // reason_not_specified
+      ndr.copy(r, 4); // chosen transfer syntax, echoed verbatim
+    } else {
+      r.writeUInt16LE(2, 0); // provider_rejection
+      r.writeUInt16LE(2, 2); // proposed_transfer_syntaxes_not_supported
+    }
+    return r;
+  });
+  const body = Buffer.alloc(16);
+  body.writeUInt16LE(clampFrag(bind.maxXmit), 0);
+  body.writeUInt16LE(clampFrag(bind.maxRecv), 2);
+  body.writeUInt32LE(bind.assoc >>> 0, 4);
+  body.writeUInt16LE(0, 8); // sec_addr_len (no security address on the pipe)
+  body[12] = results.length; // num_results; 10..11 pad, 13..15 reserved
+  const fragLen = 16 + body.length + results.reduce((n, r) => n + r.length, 0);
+  return Buffer.concat([rpcPduHeader(RPC_PTYPE.BIND_ACK, fragLen, callId), body, ...results]);
+}
+// One complete DCERPC fragment -> one response PDU. Bind gets BindAck; any
+// operation PDU (and anything unrecognised) gets a Fault PDU so callers
+// (smbclient/impacket RPC runtimes) unwind at the RPC layer, not by hanging
+// waiting for pipe bytes that will never arrive.
+function processDcerpcPdu(pdu) {
+  if (!pdu || pdu.length < 16) return buildDcerpcFault(0, 0, RPC_FAULT.PROTO_ERROR);
+  const callId = pdu.readUInt32LE(12);
+  if (pdu[0] !== 5) return buildDcerpcFault(callId, 0, RPC_FAULT.PROTO_ERROR);
+  if (pdu[2] === RPC_PTYPE.BIND) {
+    try { return buildDcerpcBindAck(pdu); }
+    catch { return buildDcerpcFault(callId, 0, RPC_FAULT.PROTO_ERROR); }
+  }
+  let ctxId = 0;
+  if (pdu[2] === RPC_PTYPE.REQUEST && pdu.length >= 22) ctxId = pdu.readUInt16LE(20);
+  return buildDcerpcFault(callId, ctxId, RPC_FAULT.UNSUPPORTED_TYPE);
+}
+
 // ------------------------------------------------------------ SMB2 plumbing
 function smb2ResponseMessage(r) {
   // r: {command,status,body,messageId(BigInt),sessionId(BigInt),treeId,related}
@@ -1092,9 +1215,60 @@ const smb = {
       if ((desiredAccess & writeBits) && entry.kind !== 'pipe') return done(ST.ACCESS_DENIED, null);
       const file = {
         num: S.nextFileId++, treeId: hdr.treeId, tree, entry, scanPos: 0,
+        // Named-pipe stream state (IPC$): client bytes accumulate in pipeIn
+        // until a whole DCERPC fragment is present; responses queue in
+        // pipeOut and are drained sequentially by READ / PIPE_PEEK /
+        // PIPE_TRANSCEIVE. Unused for disk files.
+        pipeIn: Buffer.alloc(0), pipeOut: Buffer.alloc(0), pipeBound: false,
       };
       S.files.set(file.num, file);
       return done(ST.SUCCESS, file);
+    }
+    // Append client bytes to the pipe stream and answer every *complete*
+    // DCERPC fragment already buffered (partial fragments wait for the
+    // next WRITE, so split PDUs across SMB writes reassemble cleanly).
+    // Garbage that cannot be a fragment (bad RPC version / frag_len < 16,
+    // or an incomplete buffer ballooning past the cap) gets one Fault PDU
+    // and a cleared buffer instead of desyncing/hanging the caller.
+    function feedPipe(S, file, chunk) {
+      if (!chunk || !chunk.length) return;
+      file.pipeIn = Buffer.concat([file.pipeIn || Buffer.alloc(0), chunk]);
+      file.pipeOut = file.pipeOut || Buffer.alloc(0);
+      while (file.pipeIn.length >= 16) {
+        const ver = file.pipeIn[0];
+        const fragLen = file.pipeIn.readUInt16LE(8);
+        const callId = file.pipeIn.readUInt32LE(12);
+        if (ver !== 5 || fragLen < 16) {
+          file.pipeOut = Buffer.concat([file.pipeOut, buildDcerpcFault(callId, 0, RPC_FAULT.PROTO_ERROR)]);
+          emit(S, {
+            event: 'smb.pipe', method: 'DATA', path: '/smb/pipe', status: 501,
+            share: file.tree.share.name, path: file.entry.path, rpc: 'fault',
+            rpc_ptype: file.pipeIn[2], call_id: callId, result: 'proto-error',
+          });
+          file.pipeIn = Buffer.alloc(0);
+          break;
+        }
+        if (file.pipeIn.length < fragLen) {
+          if (file.pipeIn.length > 256 * 1024) {
+            file.pipeOut = Buffer.concat([file.pipeOut, buildDcerpcFault(callId, 0, RPC_FAULT.PROTO_ERROR)]);
+            file.pipeIn = Buffer.alloc(0);
+          }
+          break; // incomplete fragment: wait for more pipe bytes
+        }
+        const pdu = Buffer.from(file.pipeIn.subarray(0, fragLen));
+        const ptype = pdu[2];
+        file.pipeIn = file.pipeIn.subarray(fragLen);
+        const resp = processDcerpcPdu(pdu);
+        if (ptype === RPC_PTYPE.BIND) file.pipeBound = true;
+        file.pipeOut = Buffer.concat([file.pipeOut, resp]);
+        emit(S, {
+          event: 'smb.pipe', method: 'DATA', path: '/smb/pipe', status: 200,
+          share: file.tree.share.name, path: file.entry.path,
+          rpc: ptype === RPC_PTYPE.BIND ? 'bind_ack' : 'fault',
+          rpc_ptype: ptype, call_id: callId,
+          result: ptype === RPC_PTYPE.BIND ? 'bound' : 'unsupported-operation',
+        });
+      }
     }
     function hRead(S, hdr, body) {
       if (body.length < 48) throw new RangeError('read short');
@@ -1102,27 +1276,44 @@ const smb = {
       const offsetBig = body.readBigUInt64LE(8);
       const file = fileOf(S, body, 16);
       const filePath = file ? file.entry.path : '';
+      // Multi-credit robustness: a client may ask for a huge Length and/or
+      // a CreditCharge > 1 (even absurd values). One response never exceeds
+      // the advertised MaxReadSize; disk clients resume by Offset, pipe
+      // clients by sequential reads, and Remaining reports what is left.
+      const credits = Number.isInteger(hdr.creditCharge) && hdr.creditCharge > 0 ? hdr.creditCharge : 1;
+      const chunkCap = MAX_READ;
       const done = (status, data, extra = {}) => {
         emit(S, {
           event: 'smb.read', method: 'DATA', path: '/smb/read', status: status === 0 ? 200 : 404,
           share: file ? file.tree.share.name : '', path: filePath,
           offset: Number(offsetBig > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : offsetBig),
-          length, bytes: data ? data.length : 0, result: stName(status),
+          length, bytes: data ? data.length : 0, credit_charge: credits, result: stName(status),
         });
         const datas = data || Buffer.alloc(0);
         const fixed = Buffer.alloc(16);
         fixed.writeUInt16LE(17, 0);
-        fixed.writeUInt8(datas.length || status ? 80 : 80, 2);
+        fixed.writeUInt8(80, 2);
         fixed.writeUInt32LE(datas.length, 4);
         fixed.writeUInt32LE(extra.remaining || 0, 8);
         return { status, body: Buffer.concat([fixed, datas]) };
       };
       if (!file) return done(ST.INVALID_HANDLE, null);
       if (file.entry.isDir) return done(ST.ACCESS_DENIED, null);
-      if (file.entry.kind === 'pipe') return done(ST.ACCESS_DENIED, null);
+      if (file.entry.kind === 'pipe') {
+        // Sequential stream: the request Offset is ignored, queued RPC
+        // response bytes drain in order. Nothing queued -> END_OF_FILE
+        // (a real pipe would block; returning EOF fails the RPC call
+        // cleanly instead of pinning the connection).
+        const queued = (file.pipeOut || Buffer.alloc(0)).length;
+        if (!queued) return done(ST.END_OF_FILE, Buffer.alloc(0), { remaining: 0 });
+        const want = Math.min(length > 0 ? length : chunkCap, chunkCap, queued);
+        const data = Buffer.from(file.pipeOut.subarray(0, want));
+        file.pipeOut = file.pipeOut.subarray(want);
+        return done(ST.SUCCESS, data, { remaining: file.pipeOut.length });
+      }
       const size = contentLength(W, file.entry, S.sid);
       const offset = offsetBig > BigInt(size) ? size : Number(offsetBig);
-      const len = Math.min(length, MAX_READ, Math.max(0, size - offset));
+      const len = Math.min(length, chunkCap, Math.max(0, size - offset));
       if (offset >= size) return done(ST.END_OF_FILE, Buffer.alloc(0), { remaining: 0 });
       const data = contentSlice(W, file.entry, S.sid, offset, len);
       return done(ST.SUCCESS, data, { remaining: size - offset - data.length });
@@ -1131,15 +1322,113 @@ const smb = {
       if (body.length < 48) throw new RangeError('write short');
       const length = body.readUInt32LE(4);
       const offsetBig = body.readBigUInt64LE(8);
+      const dataOff = body.readUInt16LE(2);
       const file = fileOf(S, body, 16);
+      const isPipe = !!file && file.entry.kind === 'pipe';
+      const status = !file ? ST.INVALID_HANDLE : isPipe ? ST.SUCCESS : ST.ACCESS_DENIED;
+      // Pipe writes carry DCERPC bytes (any offset); disk-share writes are
+      // denied coherently with the read-only MaximalAccess from TreeConnect.
+      let data = Buffer.alloc(0);
+      if (isPipe) {
+        const rel = dataOff - 64;
+        if (rel >= 0 && rel <= body.length) {
+          const take = length > 0 ? Math.min(length, body.length - rel) : body.length - rel;
+          data = body.subarray(rel, rel + take);
+        } else {
+          data = body.subarray(48, Math.min(body.length, 48 + (length || 0)));
+        }
+        feedPipe(S, file, data);
+      }
       emit(S, {
-        event: 'smb.write', method: 'DATA', path: '/smb/write', status: 403,
+        event: 'smb.write', method: 'DATA', path: '/smb/write', status: status === 0 ? 200 : 403,
         share: file ? file.tree.share.name : '', path: file ? file.entry.path : '',
         offset: Number(offsetBig > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : offsetBig),
-        length, result: stName(ST.ACCESS_DENIED),
+        length, bytes: isPipe ? data.length : 0, result: stName(status),
       });
-      if (!file) return { status: ST.INVALID_HANDLE, body: errorBody() };
-      return { status: ST.ACCESS_DENIED, body: errorBody() };
+      if (!file) return { status, body: errorBody() };
+      if (!isPipe) return { status, body: errorBody() };
+      const b = Buffer.alloc(16);
+      b.writeUInt16LE(17, 0);
+      b.writeUInt32LE(data.length, 4); // Count of bytes written
+      return { status: ST.SUCCESS, body: b };
+    }
+    // SMB2 IOCTL response: 48-byte fixed part (StructureSize 49), then the
+    // Buffer area (input echo + padding to 8-byte header-relative alignment
+    // + output). Offsets are from the start of the SMB2 header, so Buffer
+    // begins at 64+48=112. OutputOffset is 0 when there is no output.
+    function ioctlResponseBody(ctl, file, inputEcho, output) {
+      const fixedLen = 48;
+      const inputOff = 64 + fixedLen;
+      const inBuf = inputEcho || Buffer.alloc(0);
+      const outBuf = output || Buffer.alloc(0);
+      const aligned = align8(inputOff + inBuf.length);
+      const pad = aligned - (inputOff + inBuf.length);
+      const fixed = Buffer.alloc(fixedLen);
+      fixed.writeUInt16LE(49, 0);
+      fixed.writeUInt32LE(ctl >>> 0, 4);
+      if (file) {
+        fixed.writeBigUInt64LE(BigInt(file.num), 8);
+        fixed.writeBigUInt64LE(BigInt(file.num), 16);
+      }
+      fixed.writeUInt32LE(inputOff, 24); // InputOffset (Buffer start)
+      fixed.writeUInt32LE(inBuf.length, 28); // InputCount
+      fixed.writeUInt32LE(outBuf.length ? aligned : 0, 32); // OutputOffset
+      fixed.writeUInt32LE(outBuf.length, 36); // OutputCount
+      return Buffer.concat([fixed, inBuf, Buffer.alloc(pad), outBuf]);
+    }
+    function hIoctl(S, hdr, body) {
+      if (body.length < 8) throw new RangeError('ioctl short');
+      const ctl = body.readUInt32LE(4);
+      const file = body.length >= 24 ? fileOf(S, body, 8) : null;
+      const isPipeCtl = ctl === FSCTL.PIPE_PEEK || ctl === FSCTL.PIPE_WAIT || ctl === FSCTL.PIPE_TRANSCEIVE;
+      if (!isPipeCtl) return unsupported(S, hdr.opcode, ctl);
+      if (!file) {
+        emit(S, {
+          event: 'smb.ioctl', method: 'IOCTL', path: '/smb/ioctl', status: 404,
+          opcode: hdr.opcode, ctl, result: stName(ST.INVALID_HANDLE),
+        });
+        return { status: ST.INVALID_HANDLE, body: errorBody() };
+      }
+      if (file.entry.kind !== 'pipe') {
+        emit(S, {
+          event: 'smb.ioctl', method: 'IOCTL', path: '/smb/ioctl', status: 501,
+          opcode: hdr.opcode, ctl, share: file.tree.share.name, path: file.entry.path,
+          result: stName(ST.NOT_SUPPORTED),
+        });
+        return { status: ST.NOT_SUPPORTED, body: errorBody() };
+      }
+      const inputOff = body.length >= 28 ? body.readUInt32LE(24) : 0;
+      const inputCount = body.length >= 32 ? body.readUInt32LE(28) : 0;
+      const maxOut = body.length >= 48 ? body.readUInt32LE(44) : 0;
+      let input = Buffer.alloc(0);
+      if (inputCount > 0 && inputOff >= 64) {
+        const rel = inputOff - 64;
+        if (rel > body.length) return { status: ST.INVALID_PARAMETER, body: errorBody() };
+        input = body.subarray(rel, Math.min(body.length, rel + inputCount));
+      }
+      let output = Buffer.alloc(0);
+      let feed = null;
+      if (ctl === FSCTL.PIPE_PEEK) {
+        // Peek queued response bytes without consuming them; never blocks.
+        const avail = (file.pipeOut || Buffer.alloc(0)).length;
+        const n = maxOut > 0 ? Math.min(maxOut, avail) : 0;
+        output = Buffer.from((file.pipeOut || Buffer.alloc(0)).subarray(0, n));
+      } else if (ctl === FSCTL.PIPE_WAIT) {
+        output = Buffer.alloc(0); // an instance is always immediately available
+      } else { // PIPE_TRANSCEIVE: write the PDU, read the reply in one round-trip
+        feedPipe(S, file, input);
+        const avail = (file.pipeOut || Buffer.alloc(0)).length;
+        const n = maxOut > 0 ? Math.min(maxOut, avail) : avail;
+        output = Buffer.from((file.pipeOut || Buffer.alloc(0)).subarray(0, n));
+        file.pipeOut = file.pipeOut.subarray(n);
+        feed = input.length;
+      }
+      emit(S, {
+        event: 'smb.ioctl', method: 'IOCTL', path: '/smb/ioctl', status: 200,
+        opcode: hdr.opcode, ctl, share: file.tree.share.name, path: file.entry.path,
+        bytes_in: feed === null ? input.length : feed, bytes_out: output.length, result: 'ok',
+      });
+      return { status: ST.SUCCESS, body: ioctlResponseBody(ctl, file, ctl === FSCTL.PIPE_TRANSCEIVE ? input : Buffer.alloc(0), output) };
     }
     function hClose(S, hdr, body) {
       if (body.length < 24) throw new RangeError('close short');
@@ -1161,6 +1450,16 @@ const smb = {
       b.writeBigUInt64LE(BigInt(size), 48);
       b.writeUInt32LE(entryAttrs(file.entry), 56);
       return { status: ST.SUCCESS, body: b };
+    }
+    // Stable 64-bit FileId per entry: seeded from share+path so it is the
+    // same across connections/restarts with the same secret (like an NTFS
+    // file reference number), and distinct per file. Resume still uses the
+    // positional FileIndex, per this module's scan design.
+    function fileIdForEntry(e) {
+      try {
+        const id = BigInt(`0x${W.hex(16, 'smb', 'fileid', e.share, e.path)}`);
+        return id === 0n ? 1n : id;
+      } catch { return 1n; }
     }
     function dirEntryBuffer(cls, e, idx, nextOffset, sid) {
       const nameB = utf16le(e.name);
@@ -1194,6 +1493,34 @@ const smb = {
         nameB.copy(b, 12);
         return b;
       }
+      if (cls === 38) { // FILE_ID_FULL_DIRECTORY_INFORMATION: header 76
+        const b = Buffer.alloc(76 + nameB.length);
+        b.writeUInt32LE(nextOffset, 0); b.writeUInt32LE(idx, 4);
+        b.writeBigUInt64LE(ft(t.creation), 8); b.writeBigUInt64LE(ft(t.access), 16);
+        b.writeBigUInt64LE(ft(t.write), 24); b.writeBigUInt64LE(ft(t.change), 32);
+        b.writeBigUInt64LE(BigInt(size), 40); b.writeBigUInt64LE(BigInt(size), 48);
+        b.writeUInt32LE(entryAttrs(e), 56); b.writeUInt32LE(nameB.length, 60);
+        b.writeUInt32LE(0, 64); // EaSize
+        b.writeBigUInt64LE(fileIdForEntry(e), 68); // FileId
+        nameB.copy(b, 76);
+        return b;
+      }
+      if (cls === 37) { // FILE_ID_BOTH_DIRECTORY_INFORMATION: header 104
+        // Same prefix as class 3 through EaSize@64, then ShortNameLength@68,
+        // Reserved1@69, ShortName[12]@70..93 (zero here), Reserved2@94..95,
+        // FileId@96..103, FileName@104 (MS-FSCC 2.4.22).
+        const b = Buffer.alloc(104 + nameB.length);
+        b.writeUInt32LE(nextOffset, 0); b.writeUInt32LE(idx, 4);
+        b.writeBigUInt64LE(ft(t.creation), 8); b.writeBigUInt64LE(ft(t.access), 16);
+        b.writeBigUInt64LE(ft(t.write), 24); b.writeBigUInt64LE(ft(t.change), 32);
+        b.writeBigUInt64LE(BigInt(size), 40); b.writeBigUInt64LE(BigInt(size), 48);
+        b.writeUInt32LE(entryAttrs(e), 56); b.writeUInt32LE(nameB.length, 60);
+        b.writeUInt32LE(0, 64); // EaSize
+        b.writeUInt8(0, 68); // ShortNameLength (no 8.3 name faked)
+        b.writeBigUInt64LE(fileIdForEntry(e), 96); // FileId
+        nameB.copy(b, 104);
+        return b;
+      }
       // class 3 FILE_BOTH_DIRECTORY_INFORMATION: header 94
       const b = Buffer.alloc(94 + nameB.length);
       b.writeUInt32LE(nextOffset, 0); b.writeUInt32LE(idx, 4);
@@ -1221,7 +1548,7 @@ const smb = {
         if (rel < 0 || rel + nameLen > body.length) throw new RangeError('qd name range');
         pattern = body.toString('utf16le', rel, rel + nameLen) || '*';
       }
-      const supported = [1, 2, 3, 12].includes(cls);
+      const supported = [1, 2, 3, 12, 37, 38].includes(cls);
       const done = (status, entriesBuf, count) => {
         emit(S, {
           event: 'smb.list', method: 'QUERY', path: '/smb/list', status: status === 0 ? 200 : 404,
@@ -1245,18 +1572,27 @@ const smb = {
       if (start >= all.length) { file.scanPos = all.length; return done(ST.NO_MORE_FILES, Buffer.alloc(0), 0); }
       const maxEntries = (qflags & 0x02) ? 1 : 64;
       const maxBytes = Math.min(outLen > 0 ? outLen : 8192, 8192);
+      // Classes 37/38 entries are padded to an 8-byte boundary (MS-FSCC:
+      // each element MUST be aligned when several are present; receivers
+      // follow NextEntryOffset and ignore the zero padding). Older classes
+      // keep this module's existing unpadded packing.
+      const alignEntries = cls === 37 || cls === 38;
+      const entryCost = (len) => (alignEntries ? align8(len) : len);
       const picked = [];
       let total = 0;
       for (let i = start; i < all.length && picked.length < maxEntries; i++) {
         const probe = dirEntryBuffer(cls, all[i], i, 0, S.sid);
-        if (picked.length && total + probe.length > maxBytes) break;
+        if (picked.length && total + entryCost(probe.length) > maxBytes) break;
         picked.push({ entry: all[i], index: i });
-        total += probe.length;
+        total += entryCost(probe.length);
       }
-      const parts = picked.map((p, j) => {
-        const next = j + 1 < picked.length
-          ? dirEntryBuffer(cls, p.entry, p.index, 0, S.sid).length : 0;
-        return dirEntryBuffer(cls, p.entry, p.index, next, S.sid);
+      const parts = [];
+      picked.forEach((p, j) => {
+        const isLast = j + 1 === picked.length;
+        const rawLen = dirEntryBuffer(cls, p.entry, p.index, 0, S.sid).length;
+        const next = isLast ? 0 : entryCost(rawLen);
+        parts.push(dirEntryBuffer(cls, p.entry, p.index, next, S.sid));
+        if (!isLast && alignEntries && next > rawLen) parts.push(Buffer.alloc(next - rawLen));
       });
       const buf = Buffer.concat(parts);
       file.scanPos = start + picked.length;
@@ -1366,11 +1702,7 @@ const smb = {
         case CMD.READ: return hRead(S, hdr, body);
         case CMD.WRITE: return hWrite(S, hdr, body);
         case CMD.LOCK: return { status: ST.SUCCESS, body: ok4() };
-        case CMD.IOCTL: {
-          let ctl = 0;
-          try { ctl = body.readUInt32LE(4); } catch { /* ignore */ }
-          return unsupported(S, hdr.opcode, ctl);
-        }
+        case CMD.IOCTL: return hIoctl(S, hdr, body);
         case CMD.CANCEL: return { status: ST.SUCCESS, body: null, noResponse: true };
         case CMD.ECHO: return { status: ST.SUCCESS, body: ok4() };
         case CMD.QUERY_DIRECTORY: return hQueryDirectory(S, hdr, body);
@@ -1397,6 +1729,7 @@ const smb = {
         const rawOpcode = sub.readUInt16LE(12);
         const hdr = {
           opcode: rawOpcode,
+          creditCharge: sub.readUInt16LE(6),
           flags,
           messageId: sub.readBigUInt64LE(24),
           treeId: sub.readUInt32LE(36),
@@ -1904,6 +2237,11 @@ export const __internals = {
   md4,
   rc4,
   ntHashOf,
+  processDcerpcPdu,
+  buildDcerpcFault,
+  RPC_PTYPE,
+  RPC_FAULT,
+  FSCTL,
   weakPasswordFor: (world, login) => weakPasswordFor(makeAdapter(world, {}), login),
   isAdminFor: (world, login) => isAdminFor(makeAdapter(world, {}), login),
   shareNames: (world) => shareNames(makeAdapter(world, {})),
