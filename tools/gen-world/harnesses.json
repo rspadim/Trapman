@@ -1,5 +1,5 @@
 {
-  "comment": "Templates only: adjust flags here when a harness changes its headless syntax. {prompt} is appended as the final argument; {model} is substituted inside modelArgs when --model is given. Less-common harnesses (amp, cline, continue, kiro) ship best-effort templates — fix the flags here if yours differs.",
+  "comment": "Templates only: adjust flags here when a harness changes its headless syntax. {prompt} is appended as the final argument (or substituted in run tokens); {model} is substituted in run tokens or modelArgs when --model is given. Less-common harnesses (cursor-agent, amp, cline, continue, kiro, deepseek) are best-effort/experimental — verify with <binary> --help and --dry-run before trusting them headless; some originals may be interactive-only.",
   "harnesses": [
     {
       "name": "opencode",

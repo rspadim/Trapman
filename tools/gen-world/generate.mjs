@@ -10,16 +10,19 @@ const PROMPT = `You generate fictional content for a honeypot world. Invent ever
 
 Return ONLY a JSON object with this shape:
 {
-  "company": {"name": string, "industry": string, "domain": string ending in .test},
+  "company": {"name": string, "industry": string, "domain": string on a fictional TLD (.test/.example/.localhost/.invalid/.local)},
   "letters": [{"id": slug, "subject": string, "from": email@companydomain, "body": string >= 80 chars}],
   "baitDocs": [{"id": slug, "title": string, "kind": string, "body": string >= 40 chars}],
   "dbTables": [{"name": snake_case, "columns": [snake_case, ...]}],
-  "weakPasswords": [common weak decoy passwords],
+  "shares": [{"name": string, "files": [string, ...]}],
+  "weakPasswords": [common weak decoy passwords, 4-64 chars, unique],
   "serviceVersions": {"ssh": string, "mysql": string, "postgresql": string, "redis": string, "smb": string, "smtp": string}
 }
 
-Letter bodies may use {{slot}} placeholders (lowercase snake_case). Write varied,
-plausible operational text: handover notes, schedules, maintenance warnings.
+Rules the validator enforces: ids are unique slugs per kind; subjects/titles 3-200 chars;
+{{slot}} placeholders are lowercase snake_case starting with a letter; snake_case names
+start with a letter; total JSON <= 256 KiB; every email at the company domain.
+Write varied, plausible operational text: handover notes, schedules, maintenance warnings.
 No real brands. No private keys. JSON only.`;
 
 function args() {
@@ -40,23 +43,34 @@ async function draftWithLlm() {
   if (!url || !key || !model) {
     throw new Error('Set GENWORLD_LLM_URL, GENWORLD_LLM_KEY and GENWORLD_LLM_MODEL (any OpenAI-compatible endpoint), or generate candidates with any LLM and pass --input <file>');
   }
-  const res = await fetch(url, {
+  if (!url.startsWith('https://') && process.env.GENWORLD_LLM_ALLOW_HTTP !== '1') {
+    throw new Error('GENWORLD_LLM_URL must be https (set GENWORLD_LLM_ALLOW_HTTP=1 for a local endpoint)');
+  }
+  const call = (withFormat) => fetch(url, {
     method: 'POST',
     headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
+    signal: AbortSignal.timeout(120000),
     body: JSON.stringify({
       model,
       messages: [{ role: 'user', content: PROMPT }],
-      response_format: { type: 'json_object' },
+      ...(withFormat ? { response_format: { type: 'json_object' } } : {}),
     }),
   });
+  let res = await call(true);
+  if (res.status === 400) res = await call(false); // endpoints that reject response_format
   if (!res.ok) throw new Error(`LLM endpoint answered HTTP ${res.status}`);
-  const text = res.json ? (await res.json()).choices?.[0]?.message?.content : null;
+  const content = (await res.json()).choices?.[0]?.message?.content;
+  const text = Array.isArray(content) ? content.map((p) => p.text || '').join('') : content;
   if (!text) throw new Error('LLM endpoint returned no message content');
-  return JSON.parse(text.replace(/```(?:json)?|```/g, '').trim());
+  return JSON.parse(text.replace(/^\s*```(?:json)?\s*/i, '').replace(/\s*```\s*$/, '').trim());
 }
+
+const USAGE_G = 'usage: node tools/gen-world/generate.mjs --input <candidates.json> [--out <corpus.json>] | --llm [--out <corpus.json>]';
 
 async function main() {
   const opt = args();
+  if (process.argv.includes('--help') || process.argv.includes('-h')) { console.log(USAGE_G); return; }
+  if (!opt.llm && !opt.input) { console.error(`gen-world: ${USAGE_G}`); process.exit(2); }
   const bundle = opt.llm ? await draftWithLlm() : JSON.parse(readFileSync(opt.input || '', 'utf8'));
   const errors = validate(bundle);
   if (errors.length) {

@@ -141,7 +141,7 @@ flowchart TB
 
 ## Generating world content
 
-Dev-only and offline: `tools/gen-world/` helps author the fictional world's text corpus (letters, bait documents, table sketches, service versions) with an LLM, before anything is deployed.
+Dev-only, on the operator machine: `tools/gen-world/` helps author the fictional world's text corpus (letters, bait documents, table sketches, service versions) with an LLM, before anything is deployed. You can point it at a company brief, a folder of references or a URL to crawl for inspiration; the generated company is always invented.
 
 `console.mjs` detects the agent harnesses installed on the operator machine (OpenCode, Claude Code, Codex, Gemini, Qwen, Copilot and others; see `harnesses.json`) and runs one headless against `RUNBOOK.md`, the versioned task description. The harness writes candidates; the console audits them with `validate.mjs` (fictional domains only, no real brands, no secrets, schema checks) and feeds the exact errors back for up to `--rounds` generate-audit-fix rounds (default 3), then writes the corpus with `generate.mjs`. You review it by hand before promoting it to `src/content/`.
 

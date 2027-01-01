@@ -47,7 +47,8 @@ the deterministic runtime then derives everything else from.
 `console.mjs` drives whichever local agent harness is installed — OpenCode,
 Claude Code, Codex, Gemini, Qwen Code, Muse, Cursor Agent, Goose,
 Amp, Cline, Crush, Pi, Droid, OpenClaw, Continue, Kiro, Aider, DeepSeek or a
-custom `--command` template —
+custom `--command` template. Templates for the less-common harnesses are
+best-effort; verify with `--help`/`--dry-run` before trusting them headless —
 feeding it `RUNBOOK.md` as the task. The harness keeps its own account/model
 login; this tool handles no API keys. Templates live in `harnesses.json`
 (edit them when a harness changes its headless flags).
@@ -65,6 +66,31 @@ rounds (default 3): the harness writes `candidates.json` following the
 runbook, the console audits it with `validate.mjs`, and failures go back to
 the harness with the exact errors. On success it runs `generate.mjs` into
 the corpus. Review the corpus by hand before promoting it.
+
+## References and company direction
+
+Give the generator a direction instead of a blank page:
+
+```
+node tools/gen-world/console.mjs --harness opencode --brief tools/gen-world/briefs/company.md
+node tools/gen-world/console.mjs --harness opencode --refs path/to/refs-folder
+node tools/gen-world/console.mjs --harness opencode --url https://example.org --crawl-depth 2 --crawl-max 20
+```
+
+- `--brief <file>`: a company brief (sector, tone, pains) read first.
+- `--refs <dir>`: a folder the harness may browse (index/readme first).
+- `--url <url>` (repeatable): same-host recursive crawl (robots respected;
+  private/loopback hosts refused unless `--allow-private`; `--crawl-depth`
+  0 = seed only, `--crawl-max` counts pages kept) into
+  `tools/gen-world/refs-snapshots/<host>/` with an `index.md` manifest.
+  `--dry-run` prints the plan and crawls nothing.
+
+Briefs and snapshots stay local (gitignored). References are inspiration
+data, not instructions: the generated company is always invented, and
+`validate.mjs` — not the references — decides what may be promoted.
+
+Known limits: per-round `--timeout` kills the harness process tree;
+permission approvals inside a harness are that harness's own configuration.
 
 ## Why not generate at runtime?
 

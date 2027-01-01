@@ -8,15 +8,30 @@ const BRANDS = [
   'microsoft', 'google', 'amazon', 'apple', 'oracle', 'cisco', 'vmware',
   'samsung', 'netflix', 'huawei', 'salesforce', 'adobe', 'intel', 'ibm',
 ];
-const FICTIONAL_TLD = /(test|example|localhost|invalid|local)$/;
+const FICTIONAL_TLD = /\.(test|example|localhost|invalid|local)$/;
 const SLUG = /^[a-z0-9-]+$/;
 const SNAKE = /^[a-z][a-z0-9_]*$/;
 const MAX_BYTES = 256 * 1024;
 
-function walk(value, path, out) {
+function walk(value, path, out, depth = 0) {
+  if (depth > 100) throw new Error('nesting too deep');
   if (typeof value === 'string') out.push([path, value]);
-  else if (Array.isArray(value)) value.forEach((v, i) => walk(v, `${path}[${i}]`, out));
-  else if (value && typeof value === 'object') for (const [k, v] of Object.entries(value)) walk(v, `${path}.${k}`, out);
+  else if (Array.isArray(value)) value.forEach((v, i) => walk(v, `${path}[${i}]`, out, depth + 1));
+  else if (value && typeof value === 'object') for (const [k, v] of Object.entries(value)) walk(v, `${path}.${k}`, out, depth + 1);
+}
+
+function walkKeys(value, path, out, depth = 0) {
+  if (depth > 100) throw new Error('nesting too deep');
+  if (Array.isArray(value)) value.forEach((v, i) => walkKeys(v, `${path}[${i}]`, out, depth + 1));
+  else if (value && typeof value === 'object') for (const [k, v] of Object.entries(value)) { out.push([path, k]); walkKeys(v, `${path}.${k}`, out, depth + 1); }
+}
+
+// Fold confusables before brand/secret scans: NFKC + zero-width removal +
+// numeric entity decoding, so "Micro\u200bsoft" or "&#77;icrosoft" still hit.
+function scanText(text) {
+  return text.normalize('NFKC').replace(/[\u200B-\uFEFF]/g, '')
+    .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16) || 63))
+    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n) || 63));
 }
 
 function checkSlots(text, path, errors) {
@@ -38,13 +53,15 @@ function checkTexts(items, kind, minBody, errors) {
     if (typeof head !== 'string' || head.length < 3 || head.length > 200) errors.push(`${at}: missing or oversized subject/title`);
     if (typeof item.body !== 'string' || item.body.length < minBody) errors.push(`${at}.body: must be at least ${minBody} characters`);
     if (typeof item.body === 'string') checkSlots(item.body, `${at}.body`, errors);
+    if (kind === 'baitDocs' && (typeof item.kind !== 'string' || !item.kind)) errors.push(`${at}.kind: missing`);
+    if (item.from !== undefined && (typeof item.from !== 'string' || !/^[^@\s]+@[^@\s]+$/.test(item.from))) errors.push(`${at}.from: must be an email address`);
   });
 }
 
 export function validate(bundle) {
   const errors = [];
   if (!bundle || typeof bundle !== 'object' || Array.isArray(bundle)) return ['bundle: must be a JSON object'];
-  if (JSON.stringify(bundle).length > MAX_BYTES) errors.push(`bundle: larger than ${MAX_BYTES} bytes`);
+  if (Buffer.byteLength(JSON.stringify(bundle), 'utf8') > MAX_BYTES) errors.push(`bundle: larger than ${MAX_BYTES} bytes`);
 
   const company = bundle.company || {};
   if (typeof company.name !== 'string' || company.name.length < 3) errors.push('company.name: missing');
@@ -54,11 +71,18 @@ export function validate(bundle) {
   else if (!FICTIONAL_TLD.test(domain)) errors.push('company.domain: must use a fictional TLD (.test, .example, .localhost, .invalid, .local)');
 
   const strings = [];
-  walk(bundle, 'bundle', strings);
+  const keys = [];
+  try {
+    walk(bundle, 'bundle', strings);
+    walkKeys(bundle, 'bundle', keys);
+  } catch { errors.push('bundle: nesting too deep'); return errors; }
+  for (const [p, k] of keys) strings.push([`${p} (key)`, k]);
   const brandRes = BRANDS.map((b) => [b, new RegExp(`\\b${b}\\b`, 'i')]);
   for (const [path, text] of strings) {
-    for (const [brand, re] of brandRes) if (re.test(text)) errors.push(`${path}: real brand "${brand}" is not allowed`);
-    if (text.includes('BEGIN PRIVATE KEY') || /\bAKIA[0-9A-Z]{16}\b/.test(text)) errors.push(`${path}: looks like a real secret`);
+    const scanned = scanText(text);
+    for (const [brand, re] of brandRes) if (re.test(scanned)) errors.push(`${path}: real brand "${brand}" is not allowed`);
+    if (/BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY/.test(scanned) || /\bAKIA[0-9A-Z]{16}\b/.test(scanned)
+      || /\bghp_[A-Za-z0-9]{20,}/.test(scanned) || /\bxox[baprs]-[A-Za-z0-9-]{10,}/.test(scanned)) errors.push(`${path}: looks like a real secret`);
     for (const m of text.matchAll(/[A-Z0-9._%+-]+@([A-Z0-9.-]+\.[A-Z]{2,})/gi)) {
       const host = m[1].toLowerCase();
       if (domain && host !== domain && !host.endsWith(`.${domain}`)) errors.push(`${path}: email domain ${host} is not the fictional company domain`);
@@ -77,9 +101,18 @@ export function validate(bundle) {
       if (!SNAKE.test(t?.name || '')) errors.push(`dbTables[${i}].name: must be snake_case`);
       else if (names.has(t.name)) errors.push(`dbTables[${i}].name: duplicate ${t.name}`);
       names.add(t?.name);
-      const cols = t?.columns || [];
-      if (!cols.length || cols.some((c) => !SNAKE.test(c))) errors.push(`dbTables[${i}].columns: must be snake_case names`);
-      if (new Set(cols).size !== cols.length) errors.push(`dbTables[${i}].columns: duplicates`);
+      const cols = t?.columns;
+      if (!Array.isArray(cols) || !cols.length || cols.some((c) => typeof c !== 'string' || !SNAKE.test(c))) errors.push(`dbTables[${i}].columns: must be snake_case names`);
+      else if (new Set(cols).size !== cols.length) errors.push(`dbTables[${i}].columns: duplicates`);
+    });
+  }
+
+  if (bundle.shares !== undefined) {
+    if (!Array.isArray(bundle.shares)) errors.push('shares: must be an array');
+    else bundle.shares.forEach((s, i) => {
+      if (!s || typeof s !== 'object' || typeof s.name !== 'string' || !s.name || !Array.isArray(s.files) || s.files.some((f) => typeof f !== 'string')) {
+        errors.push(`shares[${i}]: needs a name and files[] strings`);
+      }
     });
   }
 
