@@ -94,6 +94,10 @@ test('renderProxy is deterministic and contains real, decoy, stream and default 
   assert.match(a.nginx, /stream \{[\s\S]*listen 22;[\s\S]*proxy_pass v_stream_22;/);
   assert.match(a.nginx, /proxy_set_header Host www\.example\.com;/);
   assert.match(a.nginx, /server_tokens off;/);
+  assert.match(a.nginx, /limit_req_zone .*zone=decoy_req:10m rate=10r\/s;/);
+  assert.match(a.nginx, /limit_req zone=decoy_req burst=20 nodelay;/);
+  assert.match(a.nginx, /limit_req zone=real_req burst=100 nodelay;/);
+  assert.match(a.nginx, /proxy_set_header Upgrade \$http_upgrade;/);
   assert.match(a.compose, /TRAP_TRUST_PROXY: "1"/);
   // explicit default server first on port 80, defaulting to the decoy
   assert.match(a.nginx, /listen 80 default_server;/);

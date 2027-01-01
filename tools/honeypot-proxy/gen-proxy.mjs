@@ -17,6 +17,7 @@ const REAL_TUNING = [
   'proxy_connect_timeout 5s;',
   'proxy_send_timeout 30s;',
   'proxy_read_timeout 60s;',
+  'proxy_http_version 1.1;',
   'client_body_timeout 30s;',
   'client_max_body_size 16m;',
 ];
@@ -41,7 +42,12 @@ function headerLines(kind, tls, mazeHost) {
     'proxy_set_header X-Real-IP $remote_addr;',
     'proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;',
   ];
-  if (kind === 'real') lines.push(`proxy_set_header X-Forwarded-Proto ${tls ? 'https' : '$scheme'};`);
+  if (kind === 'real') {
+    lines.push(`proxy_set_header X-Forwarded-Proto ${tls ? 'https' : '$scheme'};`);
+    // WebSocket pass-through on real routes only: the map in the http block
+    // turns this into "close" when no upgrade was requested.
+    lines.push('proxy_set_header Upgrade $http_upgrade;', 'proxy_set_header Connection $connection_upgrade;');
+  }
   return lines;
 }
 
@@ -50,10 +56,15 @@ function tuningLines(kind) {
 }
 
 function proxyLocation(kind, tls, upstream, indent, mazeHost) {
+  // Audience-aware friction: real routes get a generous request budget and
+  // full websocket support; decoy routes throttle bursty explorers at the
+  // edge (the honeypot's own delays stack on top once through).
+  const reqLimit = kind === 'real' ? 'limit_req zone=real_req burst=100 nodelay;' : 'limit_req zone=decoy_req burst=20 nodelay;';
   return [
     `${indent}proxy_pass http://${upstream};`,
     ...headerLines(kind, tls, mazeHost).map((l) => `${indent}${l}`),
     ...tuningLines(kind).map((l) => `${indent}${l}`),
+    `${indent}${reqLimit}`,
   ];
 }
 
@@ -104,6 +115,9 @@ function renderNginx(spec) {
     '    resolver_timeout 5s;',
     '    limit_conn_zone $binary_remote_addr zone=real_conn:10m;',
     '    limit_conn_zone $binary_remote_addr zone=decoy_conn:10m;',
+    '    limit_req_zone $binary_remote_addr zone=real_req:10m rate=100r/s;',
+    '    limit_req_zone $binary_remote_addr zone=decoy_req:10m rate=10r/s;',
+    '    map $http_upgrade $connection_upgrade { default upgrade; \'\' close; }',
     '',
   );
 

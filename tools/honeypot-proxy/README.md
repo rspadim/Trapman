@@ -125,6 +125,12 @@ cd tools/honeypot-proxy/out
 `reload.sh` runs `docker exec <frontend> nginx -t` and only then
 `nginx -s reload`.
 
+Tuning is per audience: real routes keep generous timeouts/body size,
+websocket upgrades and a high request budget, so normal clients see no
+difference from connecting directly. Decoy routes throttle bursty
+explorers at the edge (low request rate, long timeouts, tiny connection
+cap) on top of the honeypot's own delays.
+
 ## Hard limits
 
 - **Nginx is not a firewall.** It decides who answers on a port; it
