@@ -1482,3 +1482,15 @@ test('oversized / multi-credit READ clamps to one MaxReadSize chunk; pipe reads 
     assert.equal(parseHdr2(empty).status, 0xc0000011, 'drained pipe reads EOF');
   } finally { p.c.destroy(); }
 });
+
+test('drain destroys idle sessions instead of waiting out drainMs', async () => {
+  const h = await smb.start(ctxFor());
+  const sock = connect(h.port, '127.0.0.1');
+  await new Promise((r) => sock.once('connect', r));
+  const began = Date.now();
+  await h.drain();
+  const ms = Date.now() - began;
+  assert.ok(ms < 400, `drain took ${ms}ms with an idle session open`);
+  assert.ok(sock.destroyed || (await new Promise((r) => { sock.once('close', () => r(true)); sock.once('error', () => r(true)); setTimeout(() => r(sock.destroyed), 1000); })));
+  await h.close();
+});

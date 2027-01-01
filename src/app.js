@@ -101,6 +101,7 @@ export async function startApp(cfg, secret, { persist = true } = {}) {
       const h = await d.start(ctxFor(d.name));
       listeners[d.name] = h;
       netPorts[d.name] = h?.port || cfg.net.ports[d.name] || 0;
+      if (h?.ports?.http) netPorts['proxy-http'] = h.ports.http;
     } catch (e) { console.error(`net listener ${d.name} failed: ${e.message}`); }
   }
   netStats.setListeners(NET_MODULES.filter((d) => cfg.net?.enabled?.includes(d.name)).map((d) => ({ name: d.name, port: netPorts[d.name] || 0, up: Boolean(listeners[d.name]), error: listeners[d.name] ? null : 'failed to start' })));

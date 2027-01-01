@@ -2075,6 +2075,12 @@ const smb = {
       }
       const ip = plainIp(socket.remoteAddress || '');
       const ipKey = keyOf(ip);
+      let perIp = 0;
+      for (const s of sessions) if (s.ipKey === ipKey) perIp++;
+      if (perIp >= 16) {
+        try { socket.destroy(); } catch { /* ignore */ }
+        return;
+      }
       const connNonce = randomBytes(16).toString('hex');
       let challenge;
       try { challenge = Buffer.from(W.hex(16, 'smb', 'challenge', connNonce), 'hex'); }
@@ -2219,6 +2225,13 @@ const smb = {
     close.shares = [...shares.values()].map((s) => s.name);
     close.sessions = sessions;
     close.drain = async () => {
+      // Sessions are long-lived and never finish on their own: destroy them
+      // so done promises settle now instead of burning the full drainMs
+      // here and again inside close() (measured 2x drainMs at shutdown).
+      try { server.close(); } catch { /* ignore */ }
+      for (const s of [...sessions]) {
+        try { s.socket.destroy(); } catch { /* ignore */ }
+      }
       const pending = [...inflight, ...[...sessions].map((s) => s.done)];
       if (!pending.length) return;
       await Promise.race([Promise.allSettled(pending), sleep(drainMs)]);
