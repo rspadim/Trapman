@@ -22,7 +22,7 @@ A real agent finding its way in, drawn from the visitor log with invented names.
 
 ![An agent works its way into the maze: 1,329 hosts, down to level 28](docs/network-map.svg)
 
-**Contents:** [Quick start](#quick-start) · [How it works](#how-it-works) · [Architecture](#architecture) ·
+**Contents:** [Quick start](#quick-start) · [How it works](#how-it-works) · [Architecture](#architecture) · [Generating world content](#generating-world-content) ·
 [Dashboard](#dashboard) · [Settings](#settings-environment) · [On your LAN](#trying-it-on-your-lan) ·
 [Cloudflare deployment](#deploy-on-a-server-with-cloudflare) · [Updating](#updating) · [Safety](#safety) ·
 [Ideas](#ideas-for-later) · [Testing](#testing) · [In the news](#in-the-news) · [Thanks](#thanks)
@@ -138,6 +138,20 @@ flowchart TB
 | `src/access.js`, `src/token.js`, `src/login*` | The token for the dashboard, and the command that makes one |
 | `deploy/setup.sh` | Server setup |
 | `deploy/reset.sh` | A new secret and network on that server |
+
+## Generating world content
+
+Dev-only and offline: `tools/gen-world/` helps author the fictional world's text corpus (letters, bait documents, table sketches, service versions) with an LLM, before anything is deployed.
+
+`console.mjs` detects the agent harnesses installed on the operator machine (OpenCode, Claude Code, Codex, Gemini, Qwen, Copilot and others; see `harnesses.json`) and runs one headless against `RUNBOOK.md`, the versioned task description. The harness writes candidates; the console audits them with `validate.mjs` (fictional domains only, no real brands, no secrets, schema checks) and feeds the exact errors back for up to `--rounds` generate-audit-fix rounds (default 3), then writes the corpus with `generate.mjs`. You review it by hand before promoting it to `src/content/`.
+
+```
+node tools/gen-world/console.mjs            # interactive menu
+node tools/gen-world/console.mjs --list     # detected harnesses
+node tools/gen-world/console.mjs --harness opencode --model <model>
+```
+
+The honeypot itself never calls an LLM, and the tool never ships in the image; at runtime the corpus is consumed deterministically from the secret, like everything else. Details: [`tools/gen-world/README.md`](tools/gen-world/README.md).
 
 ## Full capture
 
