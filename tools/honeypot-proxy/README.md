@@ -1,0 +1,156 @@
+# honeypot-proxy — dual-audience front door
+
+One IP, two audiences. Normal clients reach the real application;
+everyone else — decoy vhosts, unknown hosts, decoy ports — lands on the
+honeypot. Anything not explicitly mapped to the real service falls to
+the decoy (or a plain 404), never accidentally onto the real backend.
+
+This is the productized version of the static example in
+`deploy/examples/frontdoor/`: you write a validated `routes.json`, and
+`gen-proxy.mjs` renders a standalone `nginx.conf` + `compose.yml`
+bundle deterministically. (The sibling `tools/gen-fleet/` drafts whole
+topologies; this tool owns the single-host front-door bundle.)
+
+```
+internet ──► host IP
+               ├─ example.com     ──► app:80          (real traffic)
+               ├─ old.example.com ──► honeypot:8088   (decoy portal)
+               ├─ <unknown host>  ──► honeypot:8088   (or 404, per spec)
+               ├─ 22 (stream)     ──► honeypot:22     (decoy SSH)
+               ├─ decoyPorts      ──► honeypot        (direct, listed in spec)
+               └─ 127.0.0.1:9091  ──► dashboard       (loopback only, always)
+```
+
+## Routing spec
+
+Start from `routes.example.json`. Unknown fields are tolerated
+(annotations pass through the validator untouched).
+
+| Field | Meaning |
+|---|---|
+| `version` | Must be `1`. |
+| `defaultAction` | `"decoy"` (default) or `"404"` — what the per-port default server does with unmapped hosts. |
+| `routes[].serverName` | Domain (wildcard `*.example.com` allowed). |
+| `routes[].kind` | `"real"` or `"decoy"`. |
+| `routes[].upstream` | `<service>:<port>`. Real routes must point at `app`, decoy routes at `honeypot` — pinned by the validator. |
+| `routes[].listen` | Optional; defaults to 80, or 443 when `tls` is true. |
+| `routes[].tls` / `cert` / `key` | TLS routes require both `cert` and `key` paths (paths **inside** the frontend container, e.g. `/etc/nginx/certs/fullchain.pem`; mount host certs at `./certs`). |
+| `streams[]` | `{listen, to}` TCP stream forwards (e.g. SSH). `to` service must be allowlisted and never `:9091`. |
+| `decoyPorts[]` | Explicit direct-publish list for honeypot listeners the frontend does not proxy: `{hostPort, containerPort, proto? ("tcp" default), bind? ("external" default, or "loopback")}`. Nothing is published unless listed here. |
+
+Validator rules (`validate-routes.mjs`): routes unique by
+`(listen, serverName)`; upstream services must be in the allowlist
+(default `[app, honeypot]`, override with `--allowlist a,b,c` — note
+streams may use extra services, but real/decoy HTTP routes stay pinned
+to `app`/`honeypot`); stream listens must not collide with http
+listens; TLS and plain routes cannot mix on one listen port; and the
+dashboard port **9091 is forbidden outright** — as an upstream, a
+listen, a stream target, or a `decoyPorts` entry. The renderer always
+publishes `127.0.0.1:9091:9091` on the honeypot service itself.
+
+## Generate + run
+
+```bash
+cp routes.example.json routes.json   # edit to your topology
+node tools/honeypot-proxy/validate-routes.mjs routes.json
+node tools/honeypot-proxy/gen-proxy.mjs --input routes.json --out-dir tools/honeypot-proxy/out
+```
+
+Expected layout (paths in the rendered `compose.yml` assume this):
+
+```
+tools/honeypot-proxy/
+  routes.json            # your spec (not generated)
+  out/
+    compose.yml          # build context ../../.. → repo root
+    nginx.conf           # mounted at /etc/nginx/nginx.conf:ro
+    .env                 # HP_BIND=<external IP>, TRAP_DOMAIN=..., TRAP_COMPANY=...
+    certs/               # only when a TLS route exists
+```
+
+If you prefer the bundle at the top level, copy `out/compose.yml` and
+`out/nginx.conf` into `tools/honeypot-proxy/` and change the honeypot
+build `context: ../../..` to `context: ../..` (the `./nginx.conf`
+mount is relative to the compose file and keeps working).
+
+Then replace the placeholder `app` service in the rendered
+`compose.yml` with your real application (image or `build:`), keeping
+it **unpublished**, and start:
+
+```bash
+cd tools/honeypot-proxy/out
+docker compose up -d --build
+curl -H 'Host: example.com'     http://127.0.0.1/   # real app
+curl -H 'Host: old.example.com' http://127.0.0.1/   # honeypot maze
+curl -H 'Host: nobody.example'  http://127.0.0.1/   # default server (decoy or 404)
+```
+
+## What's in the bundle
+
+- **frontend** (`nginx:alpine`): publishes each route/stream listen
+  port on `${HP_BIND:-127.0.0.1}` and mounts `./nginx.conf` read-only
+  (plus `./certs` when TLS is used). One `upstream` block per vhost,
+  with the `resolve` parameter + Docker DNS (`127.0.0.11`) so the
+  generated config also passes a standalone `nginx -t`.
+- **Real blocks** forward `X-Real-IP`, `X-Forwarded-For`,
+  `X-Forwarded-Proto` and use short timeouts (5s/30s/60s), a 16m body
+  cap and `limit_conn real_conn 50`.
+- **Decoy blocks** (and the default server) skip
+  `X-Forwarded-Proto`, use long decoy-friendly timeouts
+  (10s/300s/300s), a 1m body cap and `limit_conn decoy_conn 5` — a
+  scanner lingering on the maze does not starve the real app.
+- **Default server**: an explicit `default_server` per http listen
+  port is rendered *first* (`server_name _;`), so unknown hosts can
+  never fall through to the first real vhost. On TLS ports it reuses
+  the first TLS route's certificate so SNI-less clients still get a
+  handshake.
+- **app**: placeholder `nginx:alpine`, unpublished. Replace it; the
+  frontend is the only way in.
+- **honeypot**: built from the repo root, `HP_PROTOCOLS=all`, the same
+  hardening as the root `compose.yml`, dashboard on
+  `127.0.0.1:9091` only, and published ports **only** from
+  `decoyPorts`.
+
+## Reloading
+
+After editing the generated `nginx.conf` (the mounted file), validate
+before reload — never reload a broken config into the running
+frontend:
+
+```bash
+cd tools/honeypot-proxy/out
+../reload.sh                # or: ../reload.sh <frontend-container>
+```
+
+`reload.sh` runs `docker exec <frontend> nginx -t` and only then
+`nginx -s reload`.
+
+## Hard limits
+
+- **Nginx is not a firewall.** It decides who answers on a port; it
+  filters nothing by source. Host firewall rules, provider security
+  groups and patching of the real app remain the actual boundary.
+- **FTP, TFTP and WireGuard stay direct-published outside this tool.**
+  FTP passive mode negotiates a separate data connection with
+  advertised ports/IPs, TFTP renegotiates its UDP TID per transfer,
+  and WireGuard is a UDP VPN tunnel — none of these survive a plain
+  nginx stream proxy. Publish them exactly as the root `compose.yml`
+  does (or not at all).
+- **Stream routes lose the source IP.** Without PROXY protocol there
+  is no way to forward the client address across a stream block: the
+  honeypot sees the frontend's IP for SSH etc. (HTTP routes still pass
+  the real IP via `X-Real-IP`/`X-Forwarded-For`.) Adding PROXY protocol
+  later is possible; it is not rendered today.
+- The real app and the honeypot share a host kernel and a Docker
+  network in this bundle. For anything beyond a lab, run the honeypot
+  in its own VM and let only the front proxy straddle the two.
+- The dashboard must never be published off loopback, in any topology.
+  This tool enforces it by construction.
+
+## Files
+
+- `routes.example.json` — example spec (real + TLS + decoy vhosts, one
+  stream, decoy ports, default-to-decoy).
+- `validate-routes.mjs` — spec validator (`validateRoutes(spec, {allowlist})`, CLI exit 0/1/2).
+- `gen-proxy.mjs` — deterministic renderer (`renderProxy(spec)` → `{compose, nginx}`, CLI `--input/--out-dir`).
+- `reload.sh` — `nginx -t`-gated reload of the running frontend.

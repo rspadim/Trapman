@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "defaultAction": "decoy",
+  "routes": [
+    { "serverName": "example.com", "kind": "real", "listen": 80, "upstream": "app:80" },
+    {
+      "serverName": "example.com",
+      "kind": "real",
+      "listen": 443,
+      "upstream": "app:80",
+      "tls": true,
+      "cert": "/etc/nginx/certs/fullchain.pem",
+      "key": "/etc/nginx/certs/privkey.pem"
+    },
+    { "serverName": "old.example.com", "kind": "decoy", "listen": 80, "upstream": "honeypot:8088" }
+  ],
+  "streams": [
+    { "listen": 22, "to": "honeypot:22" }
+  ],
+  "decoyPorts": [
+    { "hostPort": 2222, "containerPort": 22 },
+    { "hostPort": 3306, "containerPort": 3306 },
+    { "hostPort": 6379, "containerPort": 6379 },
+    { "hostPort": 15353, "containerPort": 53, "proto": "tcp" },
+    { "hostPort": 15353, "containerPort": 53, "proto": "udp" }
+  ]
+}
