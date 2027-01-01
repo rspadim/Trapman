@@ -17,6 +17,10 @@ internet ──► host IP
                dashboard stays on 127.0.0.1:9091, always
 ```
 
+Per-protocol routing examples — which mode each listener should use
+(reverse HTTP, stream passthrough, or direct publish) with copy-paste
+snippets and client checks: [`protocols.md`](protocols.md).
+
 ## Run it
 
 1. Copy `.env.example` (this folder) to the repo-root `.env` and set
