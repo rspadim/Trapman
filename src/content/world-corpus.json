@@ -1,0 +1,181 @@
+{
+  "company": {
+    "name": "Hearthlight Knowledge Foundation",
+    "industry": "nonprofit free-knowledge publishing and volunteer reference editions",
+    "domain": "hearthlight.test"
+  },
+  "letters": [
+    {
+      "id": "grant-cycle-handover",
+      "subject": "Q3 small-grant cycle handover and the old ledger export",
+      "from": "grants.ops@hearthlight.test",
+      "body": "Hi {{lead_name}},\n\nThe small-grant cycle closes on Thursday and I am handing the review queue over to you. The request log lives on {{host}} under the grants folder; the spreadsheet named grant-tranches-q3.xlsx is the current version, not the one in the archive directory.\n\nTwo things to watch: the approval column was renamed mid-quarter, so the July export will not line up with the August one, and the old ledger system still has a shared sign-in that nobody has retired. Please do not use it for the reconciliation. If a tranche looks duplicated, check the payment reference against the finance share before contacting the recipient.\n\nThe board pack draft needs the final disbursement count by Friday afternoon.\n\nThanks,\ngrants operations"
+    },
+    {
+      "id": "edition-rota-autumn",
+      "subject": "Autumn review rota across the language editions",
+      "from": "editorial.desk@hearthlight.test",
+      "body": "Team,\n\nHere is the review rota for {{edition}} and the three partner editions for the coming six weeks. New article drafts go into the translation queue first, then a second editor checks citations before anything is published. We are short on reviewers for the weekend shift again, so please claim a slot in the shared calendar rather than assuming someone else picked it up.\n\nThe pilot schedule that circulated in July is obsolete; it points at a retired folder and lists coordinators who have moved on. Use the version in the editorial share marked current.\n\n— editorial desk"
+    },
+    {
+      "id": "media-vault-window",
+      "subject": "Media vault replica maintenance on Sunday night",
+      "from": "infra.ops@hearthlight.test",
+      "body": "Notice for all edition coordinators:\n\nReplica {{replica}} will be taken out of rotation between 22:00 and 01:00 for thumbnail index rebuilds. Uploads will keep succeeding but previews may lag by up to twenty minutes. The rebuild script reads the object list from the vault database, so do not rename object keys during the window.\n\nWe are also retiring the legacy ingestion account that several volunteers still have saved in their clients. Its password has been reused across too many test boxes; after Sunday it will be disabled and the per-editor accounts are the only supported method.\n\nReport stuck previews to the infra mailbox with the object key and timestamp."
+    },
+    {
+      "id": "volunteer-onboarding-batch",
+      "subject": "Onboarding batch {{batch_id}}: mentor sign-offs and training notes",
+      "from": "community.ops@hearthlight.test",
+      "body": "Hello {{lead_name}},\n\nBatch {{batch_id}} has thirty-two new volunteer editors across five editions. Mentor sign-offs are due next Tuesday; the training notes in the community share explain the citation checklist and the image licensing rules that trip people up most often.\n\nA few mentors are still logging into the old orientation portal out of habit. That portal stopped syncing with the roster last spring, which is why new names are missing from the printed directory. Please point them to the roster export instead and remind them not to forward the sign-in sheet by mail.\n\nIf an editor needs a local edition code added, reply with the code and the mentor name.\n\nBest,\ncommunity operations"
+    },
+    {
+      "id": "donation-export-mismatch",
+      "subject": "Recurring donation export has the wrong fiscal label",
+      "from": "finance.ops@hearthlight.test",
+      "body": "Quick heads-up: the recurring pledge export generated this morning carries last fiscal year's label in the header row even though the amounts are current. Do not load it straight into the board pack. The corrected file will be posted to the finance share once the reconciliation with {{host}} finishes, probably before lunch.\n\nAlso, the monthly donor dashboard is showing a stale total from the spring campaign; use the pledge table in the reporting database for the actual figure.\n\n— finance ops"
+    },
+    {
+      "id": "automated-traffic-review",
+      "subject": "Automated scraping spikes and temporary rate limits",
+      "from": "trust.safety@hearthlight.test",
+      "body": "Colleagues,\n\nWe have seen sustained automated traffic against the article history endpoints of the larger editions for the past four days. Several requests are using volunteer-style client names, which makes them harder to separate from legitimate research tools.\n\nStarting tonight we are applying tighter rate limits to unregistered clients on {{host}} and asking edition coordinators to flag any community bot whose work suddenly stops. The allowlist is maintained manually in the infra share; please send additions with the operator contact and the intended schedule so we can review them in the Monday meeting.\n\nNo reader-facing pages will be taken offline."
+    }
+  ],
+  "baitDocs": [
+    {
+      "id": "legacy-grant-ledger-note",
+      "title": "Legacy grant ledger handover (retired)",
+      "kind": "note",
+      "body": "The old grant ledger was decommissioned after the spring audit. Its export job ran under one shared account used by three teams, and the nightly CSV was copied to a public-facing folder by mistake twice. All current tranche data belongs in the reporting database; ask the records office if you need the archived binders."
+    },
+    {
+      "id": "edition-data-sketch",
+      "title": "Schema sketch for edition and volunteer services",
+      "kind": "schema",
+      "body": "The editorial service tracks volunteer editors, article revisions, and edition codes. Volunteers still carry a legacy pin column from the orientation portal that has never been purged, and the revision table records free-text summaries that sometimes contain contact details. Reports read from replicas while all writes go to the primary listed in the infra share."
+    },
+    {
+      "id": "media-vault-runbook",
+      "title": "Media vault thumbnail rebuild notes",
+      "kind": "note",
+      "body": "To rebuild previews, stop the ingestion worker on the secondary replica, run the index pass against media_objects, and confirm the checksum report before returning the node to rotation. The historical script references an ingestion account that is being retired; replace it with a per-service login from the secrets register. Never delete object keys to clear a stuck queue."
+    },
+    {
+      "id": "board-pack-inventory",
+      "title": "Annual report and transparency pack file inventory",
+      "kind": "note",
+      "body": "Draft inventory for the yearly public reporting bundle: donor summary CSV, grant disbursement table, edition growth charts, volunteer activity samples, and the policy response timeline. Filenames include {{fiscal_year}} as a placeholder until finance signs off. Keep personal editor handles out of the public samples."
+    },
+    {
+      "id": "scheduling-export-header",
+      "title": "Edition scheduling export column guide",
+      "kind": "export",
+      "body": "Weekly scheduling CSV columns: edition_code, shift_date, slot_hours, coordinator_handle, review_queue, backup_handle, notes. Blank backup cells mean the shift is unassigned, not cancelled. The summer export used a different column order and should not be imported into the current calendar."
+    }
+  ],
+  "dbTables": [
+    {
+      "name": "volunteers",
+      "columns": [
+        "id",
+        "handle",
+        "edition_code",
+        "role",
+        "joined_on",
+        "legacy_pin"
+      ]
+    },
+    {
+      "name": "article_revisions",
+      "columns": [
+        "id",
+        "article_id",
+        "edition_code",
+        "editor_id",
+        "summary",
+        "created_at"
+      ]
+    },
+    {
+      "name": "grant_tranches",
+      "columns": [
+        "id",
+        "grant_id",
+        "tranche_no",
+        "amount_cents",
+        "approved_by",
+        "paid_on"
+      ]
+    },
+    {
+      "name": "donation_pledges",
+      "columns": [
+        "id",
+        "donor_ref",
+        "frequency",
+        "amount_cents",
+        "next_charge_on",
+        "status"
+      ]
+    },
+    {
+      "name": "media_objects",
+      "columns": [
+        "id",
+        "object_key",
+        "license_code",
+        "uploaded_by",
+        "byte_size",
+        "checked_at"
+      ]
+    }
+  ],
+  "shares": [
+    {
+      "name": "editorial",
+      "files": [
+        "edition-rota-current.csv",
+        "translation-queue.txt",
+        "handover-notes-old.txt",
+        "archive"
+      ]
+    },
+    {
+      "name": "media-vault",
+      "files": [
+        "thumbnail-rebuild.txt",
+        "replica-list.txt",
+        "licenses"
+      ]
+    },
+    {
+      "name": "finance",
+      "files": [
+        "grant-tranches-q3.xlsx",
+        "pledge-export-corrected.csv",
+        "board-pack-drafts"
+      ]
+    }
+  ],
+  "weakPasswords": [
+    "password",
+    "letmein",
+    "admin123",
+    "qwerty2024",
+    "changeme1",
+    "welcome2026",
+    "rootpass",
+    "trustno1",
+    "summer2026",
+    "editorial1"
+  ],
+  "serviceVersions": {
+    "ssh": "OpenSSH 9.6p1 (hearthlight build)",
+    "mysql": "8.0.36-hl1",
+    "postgresql": "15.6-hl2",
+    "redis": "7.2.4-hl",
+    "smb": "SMB2",
+    "smtp": "relayd 3.4"
+  }
+}
