@@ -1492,6 +1492,30 @@ test('drain destroys idle sessions instead of waiting out drainMs', async () => 
   await h.close();
 });
 
+test('flaky archive reads to the bad sector then IO_DEVICE_ERROR; Archive listing fails on page 2', async () => {
+  const share = __internals.shareNames(world)[0];
+  const { c, session } = await authedConn();
+  try {
+    const tree = await treeConnect(c, session, `\\\\${persona.hostShort}\\${share}`, 80);
+    assert.equal(tree.hdr.status, 0);
+    const treeId = tree.hdr.tree;
+    let r = await c.request(msg2(0x0005, createBody('archive-2024.zip', { disposition: 1 }), { mid: 81, session, tree: treeId }));
+    assert.equal(parseHdr2(r).status, 0, 'flaky file still opens');
+    const fileId = Number(r.readBigUInt64LE(64 + 64));
+    r = await c.request(msg2(0x0008, readBody(fileId, 0, 1024), { mid: 82, session, tree: treeId }));
+    assert.equal(parseHdr2(r).status, 0, 'reads before the bad sector succeed');
+    r = await c.request(msg2(0x0008, readBody(fileId, 4096, 1024), { mid: 83, session, tree: treeId }));
+    assert.equal(parseHdr2(r).status, 0xc0000185, 'read at the bad sector fails with IO_DEVICE_ERROR');
+    r = await c.request(msg2(0x0005, createBody('Archive', { disposition: 1, options: 1 }), { mid: 84, session, tree: treeId }));
+    assert.equal(parseHdr2(r).status, 0);
+    const dirId = Number(r.readBigUInt64LE(64 + 64));
+    r = await c.request(msg2(0x000e, queryDirBody(dirId, { cls: 3, flags: 1 | 2, pattern: '*' }), { mid: 85, session, tree: treeId }));
+    assert.equal(parseHdr2(r).status, 0, 'first page lists');
+    r = await c.request(msg2(0x000e, queryDirBody(dirId, { cls: 3, flags: 2, pattern: '*' }), { mid: 86, session, tree: treeId }));
+    assert.equal(parseHdr2(r).status, 0xc0000185, 'second page fails with IO_DEVICE_ERROR');
+  } finally { c.destroy(); }
+});
+
 test('restricted dir and files deny CREATE with ACCESS_DENIED', async () => {
   const share = __internals.shareNames(world)[0];
   const { c, session } = await authedConn();

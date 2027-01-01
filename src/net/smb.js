@@ -46,6 +46,7 @@ const ST = {
   INVALID_HANDLE: 0xc0000008,
   OBJECT_NAME_NOT_FOUND: 0xc0000034,
   ACCESS_DENIED: 0xc0000022,
+  IO_DEVICE_ERROR: 0xc0000185,
   LOGON_FAILURE: 0xc000006d,
   NOT_SUPPORTED: 0xc00000bb,
   INVALID_PARAMETER: 0xc000000d,
@@ -507,7 +508,18 @@ function buildShare(W, name, type) {
     for (const p of PIPES) add(mkEntry(W, name, '', p, 'pipe'));
   } else {
     const dirs = pickDistinct(W, SUBDIR_NAMES, 2 + W.int(2, 'smb', 'dir-count', name), 'smb', 'subdir', name);
-    for (const d of dirs) add(mkEntry(W, name, '', d, 'dir'));
+    for (const d of dirs) {
+      const de = mkEntry(W, name, '', d, 'dir');
+      if (d === 'Archive') de.flakyList = true;
+      add(de);
+    }
+    if (!dirs.includes('Archive')) {
+      const ad = mkEntry(W, name, '', 'Archive', 'dir');
+      ad.flakyList = true;
+      add(ad);
+      add(mkEntry(W, name, 'Archive', 'old-export.txt', 'text'));
+      add(mkEntry(W, name, 'Archive', 'snapshot-2023.zip', 'zip'));
+    }
     add(mkEntry(W, name, '', 'README.txt', 'text'));
     for (const t of pickDistinct(W, TEXT_NAMES, 2, 'smb', 'text', name)) {
       if (t !== 'README.txt') add(mkEntry(W, name, '', t, 'text'));
@@ -530,8 +542,11 @@ function buildShare(W, name, type) {
     if (W.chance(0.5, 'smb', 'excel-share', name)) {
       add(mkEntry(W, name, '', 'budget-2024.xlsx', 'excel'));
     }
+    const flakyArchive = mkEntry(W, name, '', 'archive-2024.zip', 'zip');
+    flakyArchive.readErrorAfter = 4096;
+    add(flakyArchive);
     const blobName = W.pick(BLOB_NAMES, 'smb', 'blob', name);
-    add(mkEntry(W, name, '', blobName, blobKind(blobName)));
+    if (blobName !== 'archive-2024.zip') add(mkEntry(W, name, '', blobName, blobKind(blobName)));
     for (const d of dirs) {
       for (const t of pickDistinct(W, TEXT_NAMES, 2, 'smb', 'subtext', name, d)) {
         add(mkEntry(W, name, d, t, 'text'));
@@ -1407,9 +1422,13 @@ const smb = {
         file.pipeOut = file.pipeOut.subarray(want);
         return done(ST.SUCCESS, data, { remaining: file.pipeOut.length });
       }
+      if (file.entry.readErrorAfter !== undefined && offsetBig >= BigInt(file.entry.readErrorAfter)) {
+        return done(ST.IO_DEVICE_ERROR, null);
+      }
       const size = contentLength(W, file.entry, S.sid);
       const offset = offsetBig > BigInt(size) ? size : Number(offsetBig);
-      const len = Math.min(length, chunkCap, Math.max(0, size - offset));
+      let len = Math.min(length, chunkCap, Math.max(0, size - offset));
+      if (file.entry.readErrorAfter !== undefined) len = Math.min(len, Math.max(0, file.entry.readErrorAfter - offset));
       if (offset >= size) return done(ST.END_OF_FILE, Buffer.alloc(0), { remaining: 0 });
       const data = contentSlice(W, file.entry, S.sid, offset, len);
       return done(ST.SUCCESS, data, { remaining: size - offset - data.length });
@@ -1665,6 +1684,7 @@ const smb = {
       if (qflags & 0x01) { start = 0; file.scanPos = 0; }
       else if (qflags & 0x04) start = fileIndex;
       else start = file.scanPos;
+      if (file.entry.flakyList && start > 0) return done(ST.IO_DEVICE_ERROR, null, 0);
       const all = listDir(file.tree.share, file.entry.path).filter((e) => fnmatch(pattern, e.name));
       if (start >= all.length) { file.scanPos = all.length; return done(ST.NO_MORE_FILES, Buffer.alloc(0), 0); }
       const maxEntries = (qflags & 0x02) ? 1 : 64;
