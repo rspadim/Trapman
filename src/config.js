@@ -50,6 +50,40 @@ export function loadConfig(env = process.env) {
   const languages = [...new Set((env.TRAP_LANGUAGE || '').toLowerCase().split(',').map((s) => s.trim()).filter(Boolean))];
   if (languages.some((l) => !Object.hasOwn(LANGUAGES, l))) throw new Error(`TRAP_LANGUAGE must be empty or a list of ${Object.keys(LANGUAGES).join(', ')}`);
   if (languages.length && env.TRAP_COMPACT !== '1') throw new Error('TRAP_LANGUAGE needs TRAP_COMPACT=1');
+  // Net listeners (src/net/*): additive HP_* knobs only. Host-side publishing
+  // uses HP_PORT_* in compose/.env; the process itself binds HP_<PROTO>_PORT.
+  // Empty HP_PROTOCOLS (the default) starts no listeners: bare runs and the
+  // upstream test suite stay byte-identical. The Docker image sets all.
+  const KNOWN_NET = ['ssh', 'telnet', 'dns', 'smtp', 'pop3', 'imap', 'smb', 'mysql', 'postgresql', 'redis'];
+  const netPorts = {
+    ssh: number(env, 'HP_SSH_PORT', 22, 0, 65535, true),
+    telnet: number(env, 'HP_TELNET_PORT', 23, 0, 65535, true),
+    dns: number(env, 'HP_DNS_PORT', 53, 0, 65535, true),
+    smtp: number(env, 'HP_SMTP_PORT', 25, 0, 65535, true),
+    pop3: number(env, 'HP_POP3_PORT', 110, 0, 65535, true),
+    imap: number(env, 'HP_IMAP_PORT', 143, 0, 65535, true),
+    smb: number(env, 'HP_SMB_PORT', 445, 0, 65535, true),
+    mysql: number(env, 'HP_MYSQL_PORT', 3306, 0, 65535, true),
+    postgresql: number(env, env.HP_POSTGRESQL_PORT !== undefined ? 'HP_POSTGRESQL_PORT' : 'HP_PGSQL_PORT', 5432, 0, 65535, true),
+    redis: number(env, 'HP_REDIS_PORT', 6379, 0, 65535, true),
+  };
+  const protoList = (env.HP_PROTOCOLS || '').toLowerCase().split(',').map((s) => s.trim()).filter(Boolean);
+  const netEnabled = protoList.includes('all') ? [...KNOWN_NET] : protoList;
+  for (const p of netEnabled) if (!KNOWN_NET.includes(p)) throw new Error(`HP_PROTOCOLS: unknown protocol ${p} (known: ${KNOWN_NET.join(', ')})`);
+  const dashPortCheck = number(env, 'DASH_PORT', 9091, 0, 65535, true);
+  const seenPorts = new Map();
+  for (const p of netEnabled) {
+    const pt = netPorts[p];
+    if (pt === 0) continue;
+    if (pt === port || pt === dashPortCheck) throw new Error(`HP_${p.toUpperCase()}_PORT collides with the maze/dashboard port`);
+    if (seenPorts.has(pt)) throw new Error(`HP_${p.toUpperCase()}_PORT and HP_${seenPorts.get(pt).toUpperCase()}_PORT collide on ${pt}`);
+    seenPorts.set(pt, p);
+  }
+  const net = {
+    enabled: netEnabled, ports: netPorts,
+    drainMs: number(env, 'HP_NET_DRAIN_MS', 5000, 0, 60000, true),
+    idleMs: number(env, 'HP_NET_IDLE_MS', 60000, 1000, 3600000, true),
+  };
   return {
     company, tokenPrefix, profile, portal, languages,
     dataDir, port, domain, scheme, epoch,
@@ -65,7 +99,7 @@ export function loadConfig(env = process.env) {
     capture: env.TRAP_CAPTURE === '1', maxCaptureBytes: number(env, 'TRAP_MAX_CAPTURE_MB', 2000, 1, 100000) * 1024 * 1024,
     adapt: env.TRAP_ADAPT === '1', compact: env.TRAP_COMPACT === '1', firewall: env.TRAP_FIREWALL === '1',
     asnFile: env.TRAP_ASN_FILE || join(dataDir, 'ip2asn-combined.tsv.gz'),
-    secret: env.TRAP_SECRET || null,
+    secret: env.TRAP_SECRET || null, net,
   };
 }
 

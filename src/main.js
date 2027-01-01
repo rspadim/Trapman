@@ -6,6 +6,7 @@ try {
   const app = await startApp(cfg, loadSecret(cfg));
   console.log(`maze       ${app.world.url('www')}  (listening on ${cfg.host}:${app.port})`);
   console.log(`dashboard  http://localhost:${app.dashPort}`);
+  for (const [name, pt] of Object.entries(app.netPorts || {})) console.log(`${name.padEnd(11)} ${cfg.host}:${pt}`);
   // A token file that cannot be read costs the dashboard, and not the maze.
   let known = true;
   try { known = !!app.access.hash; } catch (e) { console.error('dashboard failed:', e.message); }

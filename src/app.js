@@ -5,10 +5,20 @@ import { makeWorld } from './world.js';
 import { makeServices } from './services.js';
 import { Telemetry } from './telemetry.js';
 import { Origins } from './origin.js';
-import { Capture } from './capture.js';
+import { Capture, makeCensor } from './capture.js';
 import { Adapt } from './adapt.js';
 import { Firewall } from './firewall.js';
-import { createTrap } from './trap.js';
+import { createTrap, clientKey, plainIp } from './trap.js';
+import ssh from './net/ssh.js';
+import telnet from './net/telnet.js';
+import dns from './net/dns.js';
+import smtp from './net/smtp.js';
+import pop3 from './net/pop3.js';
+import imap from './net/imap.js';
+import smb from './net/smb.js';
+import mysql from './net/mysql.js';
+import postgresql from './net/postgresql.js';
+import redis from './net/redis.js';
 import { Access } from './access.js';
 import { createDashboard } from './dashboard.js';
 
@@ -17,6 +27,10 @@ const listen = (server, port, host) => new Promise((resolve, reject) => {
   server.once('error', reject);
   server.listen(port, host, () => { server.off('error', reject); resolve(server.address().port); });
 });
+
+// Literal registration list (no auto-discovery): each entry is a protocol
+// descriptor { name, transport, defaultPort/port, start(ctx) } from src/net/.
+const NET_MODULES = [ssh, telnet, dns, smtp, pop3, imap, smb, mysql, postgresql, redis];
 
 export async function startApp(cfg, secret, { persist = true } = {}) {
   const origins = new Origins();
@@ -34,13 +48,52 @@ export async function startApp(cfg, secret, { persist = true } = {}) {
   const dash = createDashboard({ access, telemetry, capture, adapt, firewall: cfg.firewall, domain: cfg.domain, company: cfg.company });
   const port = await listen(trap, cfg.port, cfg.host);
   const dashPort = await listen(dash, cfg.dashPort, cfg.dashHost);
+  // Net listeners share the one world/telemetry/capture (sid, censor marks and
+  // log shape match HTTP), so a visitor is one session across protocols.
+  const censor = makeCensor(world);
+  const tarpit = {
+    delay: async () => { if (cfg.delayMs > 0) await new Promise((r) => setTimeout(r, 15 + Math.random() * cfg.delayMs)); },
+    after: (ms, fn) => new Promise((r) => setTimeout(() => { fn?.(); r(); }, ms)),
+  };
+  const emitFor = (name) => (ev) => {
+    const e = { ts: Date.now(), proto: name, ...ev };
+    if (e.ip) e.ip = clientKey(plainIp(String(e.ip)));
+    if (!e.sid && e.ip) e.sid = world.hex(8, 'sid', e.ip);
+    telemetry.record(e);
+  };
+  const ctxFor = (name) => ({
+    cfg, config: cfg, name, world, seed: makeSeed(secret), censor, telemetry, capture,
+    events: { emit: emitFor(name), record: emitFor(name) }, emit: emitFor(name),
+    sidFor: (ip) => world.hex(8, 'sid', clientKey(plainIp(ip))),
+    clientKey, plainIp,
+    allow: (ip) => cfg.allow.has(plainIp(ip)),
+    tarpit, registerInflight: () => {},
+    listen: (server, p, host) => listen(server, p ?? 0, host ?? cfg.host),
+  });
+  const listeners = {}, netPorts = {};
+  for (const d of NET_MODULES) {
+    if (!cfg.net?.enabled?.includes(d.name)) continue;
+    try {
+      const h = await d.start(ctxFor(d.name));
+      listeners[d.name] = h;
+      netPorts[d.name] = h?.port || cfg.net.ports[d.name] || 0;
+    } catch (e) { console.error(`net listener ${d.name} failed: ${e.message}`); }
+  }
   const close = async () => {
     for (const s of [trap, dash]) { s.close(); s.closeAllConnections(); }
     // Let requests that are still reading or waiting finish their log line first.
-    await trap.drain();
+    await trap.drain().catch(() => {});
+    // Net listeners drain with a deadline, then close: long-lived sessions
+    // must not hang shutdown, and nothing may emit after the log waits below.
+    await Promise.allSettled(Object.values(listeners).map(async (h) => {
+      try {
+        if (h?.drain) await Promise.race([h.drain(), new Promise((r) => setTimeout(r, cfg.net?.drainMs || 5000))]);
+      } catch { /* closing anyway */ }
+      try { if (typeof h?.close === 'function') await h.close(); else if (typeof h === 'function') await h(); } catch { /* already closed */ }
+    }));
     trap.flush();
     while (telemetry.writing) await telemetry.writing;
     await capture.writing;
   };
-  return { access, telemetry, world, port, dashPort, close, flush: trap.flush };
+  return { access, telemetry, world, port, dashPort, close, flush: trap.flush, listeners, netPorts };
 }
