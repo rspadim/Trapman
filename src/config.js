@@ -54,7 +54,8 @@ export function loadConfig(env = process.env) {
   // uses HP_PORT_* in compose/.env; the process itself binds HP_<PROTO>_PORT.
   // Empty HP_PROTOCOLS (the default) starts no listeners: bare runs and the
   // upstream test suite stay byte-identical. The Docker image sets all.
-  const KNOWN_NET = ['ssh', 'telnet', 'dns', 'smtp', 'pop3', 'imap', 'smb', 'mysql', 'postgresql', 'redis'];
+  const KNOWN_NET = ['ssh', 'telnet', 'dns', 'smtp', 'pop3', 'imap', 'smb', 'mysql', 'postgresql', 'redis',
+    'tds', 'ftp', 'nntp', 'whois', 'finger', 'gopher', 'ident', 'tftp', 'ldap', 'proxy-decoy'];
   const netPorts = {
     ssh: number(env, 'HP_SSH_PORT', 22, 0, 65535, true),
     telnet: number(env, 'HP_TELNET_PORT', 23, 0, 65535, true),
@@ -66,7 +67,19 @@ export function loadConfig(env = process.env) {
     mysql: number(env, 'HP_MYSQL_PORT', 3306, 0, 65535, true),
     postgresql: number(env, env.HP_POSTGRESQL_PORT !== undefined ? 'HP_POSTGRESQL_PORT' : 'HP_PGSQL_PORT', 5432, 0, 65535, true),
     redis: number(env, 'HP_REDIS_PORT', 6379, 0, 65535, true),
+    tds: number(env, 'HP_TDS_PORT', 1433, 0, 65535, true),
+    ftp: number(env, 'HP_FTP_PORT', 21, 0, 65535, true),
+    nntp: number(env, 'HP_NNTP_PORT', 119, 0, 65535, true),
+    whois: number(env, 'HP_WHOIS_PORT', 43, 0, 65535, true),
+    finger: number(env, 'HP_FINGER_PORT', 79, 0, 65535, true),
+    gopher: number(env, 'HP_GOPHER_PORT', 70, 0, 65535, true),
+    ident: number(env, 'HP_IDENT_PORT', 113, 0, 65535, true),
+    tftp: number(env, 'HP_TFTP_PORT', 69, 0, 65535, true),
+    ldap: number(env, 'HP_LDAP_PORT', 389, 0, 65535, true),
+    socks: number(env, 'HP_SOCKS_PORT', 1080, 0, 65535, true),
+    httpProxy: number(env, 'HP_HTTP_PROXY_PORT', 3128, 0, 65535, true),
   };
+  netPorts['proxy-decoy'] = netPorts.socks; // enabled-name alias for the SOCKS listener
   const protoList = (env.HP_PROTOCOLS || '').toLowerCase().split(',').map((s) => s.trim()).filter(Boolean);
   const netEnabled = protoList.includes('all') ? [...KNOWN_NET] : protoList;
   for (const p of netEnabled) if (!KNOWN_NET.includes(p)) throw new Error(`HP_PROTOCOLS: unknown protocol ${p} (known: ${KNOWN_NET.join(', ')})`);

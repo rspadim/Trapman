@@ -22,6 +22,16 @@ import smb from './net/smb.js';
 import mysql from './net/mysql.js';
 import postgresql from './net/postgresql.js';
 import redis from './net/redis.js';
+import tds from './net/tds.js';
+import ftp from './net/ftp.js';
+import nntp from './net/nntp.js';
+import whois from './net/whois.js';
+import finger from './net/finger.js';
+import gopher from './net/gopher.js';
+import ident from './net/ident.js';
+import tftp from './net/tftp.js';
+import ldap from './net/ldap.js';
+import proxyDecoy from './net/proxy-decoy.js';
 import { Access } from './access.js';
 import { createDashboard } from './dashboard.js';
 
@@ -33,7 +43,8 @@ const listen = (server, port, host) => new Promise((resolve, reject) => {
 
 // Literal registration list (no auto-discovery): each entry is a protocol
 // descriptor { name, transport, defaultPort/port, start(ctx) } from src/net/.
-const NET_MODULES = [ssh, telnet, dns, smtp, pop3, imap, smb, mysql, postgresql, redis];
+const NET_MODULES = [ssh, telnet, dns, smtp, pop3, imap, smb, mysql, postgresql, redis,
+  tds, ftp, nntp, whois, finger, gopher, ident, tftp, ldap, proxyDecoy];
 
 export async function startApp(cfg, secret, { persist = true } = {}) {
   const origins = new Origins();
