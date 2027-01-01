@@ -163,7 +163,7 @@ function parseCompound(payload) {
 const align8 = (n) => (n + 7) & ~7;
 
 const CTX_PREAUTH = 0x0001, CTX_ENCRYPTION = 0x0002, CTX_COMPRESSION = 0x0003,
-  CTX_NETNAME = 0x0005, CTX_SIGNING = 0x0008;
+  CTX_NETNAME = 0x0004, CTX_SIGNING = 0x0008;
 function ctxData(type) {
   if (type === CTX_PREAUTH) {
     const d = Buffer.alloc(4 + 2 + 32);
@@ -503,7 +503,7 @@ test('negotiate 3.1.1: dialect, caps, guidance, context echo rules', async () =>
   const c = await Raw.open();
   try {
     const { hdr, body } = await negotiate(c, {
-      contexts: [CTX_PREAUTH, CTX_ENCRYPTION, CTX_SIGNING, CTX_COMPRESSION, CTX_NETNAME],
+      contexts: [CTX_PREAUTH, CTX_ENCRYPTION, CTX_COMPRESSION, CTX_NETNAME],
     });
     assert.equal(hdr.status, 0);
     assert.equal(body.readUInt16LE(0), 65);
@@ -522,17 +522,13 @@ test('negotiate 3.1.1: dialect, caps, guidance, context echo rules', async () =>
     assert.deepEqual(body.subarray(8, 24), Buffer.from(world.hex(32, 'smb', 'guid'), 'hex'));
     assert.equal(body.readUInt32LE(40) && body.readBigUInt64LE(40), filetimeOfMs(world.epoch));
     const ctxs = parseContexts(body);
-    assert.deepEqual(ctxs.map((x) => x.type), [CTX_PREAUTH, CTX_ENCRYPTION, CTX_SIGNING],
-      'only offered+selectable contexts echoed; netname/compression never selected');
+    assert.deepEqual(ctxs.map((x) => x.type), [CTX_PREAUTH],
+      'only preauth echoed; encryption deliberately not selected (invalid cipher broke smbclient); signing is not a context; netname/compression never selected');
     const pre = ctxs[0].data;
     assert.equal(pre.readUInt16LE(0), 1);
     assert.equal(pre.readUInt16LE(2), 32);
     assert.equal(pre.readUInt16LE(4), 1);
     assert.equal(pre.length, 4 + 2 + 32);
-    const enc = ctxs[1].data;
-    assert.equal(enc.readUInt16LE(0), 3);
-    assert.deepEqual([enc.readUInt16LE(2), enc.readUInt16LE(4), enc.readUInt16LE(6)], [2, 3, 0]);
-    assert.deepEqual([ctxs[2].data.readUInt16LE(0), ctxs[2].data.readUInt16LE(2)], [1, 0]);
     const ev = events.slice(evAt).find((e) => e.event === 'smb.negotiate');
     assert.ok(ev);
     assert.equal(ev.netname, 'ATTACKER-PC');

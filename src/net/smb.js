@@ -33,6 +33,7 @@
 import net from 'node:net';
 import { createHmac, createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { makeSeed } from '../seed.js';
+import { wireguardKeys } from './wireguard.js';
 
 // ---------------------------------------------------------------- constants
 const ST = {
@@ -510,6 +511,10 @@ function buildShare(W, name, type) {
     }
     const bait = W.pick(BAIT_NAMES, 'smb', 'bait', name);
     add(mkEntry(W, name, '', bait, 'text'));
+    if (W.chance(0.6, 'smb', 'wg-share', name)) {
+      add(mkEntry(W, name, '', 'wg0.conf', 'text'));
+      add(mkEntry(W, name, '', 'wg-noc-b.conf', 'text'));
+    }
     add(mkEntry(W, name, '', W.pick(BLOB_NAMES, 'smb', 'blob', name), 'blob'));
     for (const d of dirs) {
       for (const t of pickDistinct(W, TEXT_NAMES, 2, 'smb', 'subtext', name, d)) {
@@ -549,7 +554,32 @@ function listDir(share, dirPath) {
   const norm = normalizeRel(dirPath);
   return share.byDir.get(norm.toLowerCase()) || [];
 }
+// WireGuard client configs planted as bait: keys derive from the same
+// secret as the wireguard listener, so importing either file completes a
+// real handshake against it (keys A and B are the two authorized peers).
+function wireguardConf(W, which) {
+  const k = wireguardKeys(W);
+  const priv = which === 'a' ? k.clientPrivB64 : k.client2PrivB64;
+  const addr = which === 'a' ? k.clientAIp : k.clientBIp;
+  const other = which === 'a' ? k.clientBIp : k.clientAIp;
+  return [
+    '# Remote-access VPN - do not commit or share outside the team',
+    '[Interface]',
+    `PrivateKey = ${priv}`,
+    `Address = ${addr}/32`,
+    `DNS = ${k.serverIp}`,
+    '',
+    '[Peer]',
+    `PublicKey = ${k.serverPubB64}`,
+    `Endpoint = vpn.${W.base}:51820`,
+    `AllowedIPs = ${k.serverIp}/32, ${other}/32`,
+    'PersistentKeepalive = 25',
+    '',
+  ].join('\n');
+}
 function contentText(W, entry, sid) {
+  if (entry.name === 'wg0.conf') return wireguardConf(W, 'a');
+  if (entry.name === 'wg-noc-b.conf') return wireguardConf(W, 'b');
   const p = W.person(W.int(9000, 'smb', 'file-person', entry.path));
   const label = W.child('www', 'smb-file', entry.share, entry.path);
   const token = W.cred(label, sid);
@@ -991,7 +1021,7 @@ const smb = {
           const type = body.readUInt16LE(p), len = body.readUInt16LE(p + 2);
           const data = body.subarray(p + 8, Math.min(body.length, p + 8 + len));
           offered.set(type, data);
-          if (type === 0x0005) { try { netname = data.toString('utf16le'); } catch { /* ignore */ } }
+          if (type === 0x0004) { try { netname = data.toString('utf16le'); } catch { /* ignore */ } }
           const advance = 8 + len;
           const aligned = align8(p + advance);
           if (aligned <= p) break;
@@ -1023,16 +1053,10 @@ const smb = {
           S.preSalt.copy(d, 6);
           ctxs.push([0x0001, d]);
         }
-        if (offered.has(0x0002)) {
-          const d = Buffer.alloc(8);
-          d.writeUInt16LE(3, 0);
-          [2, 1, 0].forEach((c, i) => d.writeUInt16LE(c, 2 + i * 2));
-          ctxs.push([0x0002, d]);
-        }
-        // Encryption context deliberately not echoed: selecting a cipher we
-        // do not actually negotiate breaks smbclient at negotiate time
-        // (cipher 0 is invalid); omitting it keeps the session plaintext,
-        // which is what this listener implements.
+        // Only PREAUTH is echoed. EncryptionCapabilities (0x0002) is not
+        // selected: this listener never encrypts, and echoing a cipher list
+        // (especially an invalid cipher 0) breaks smbclient at negotiate
+        // time. Signing is not a negotiate context — SecurityMode bit only.
       }
       const fixed = Buffer.alloc(64);
       fixed.writeUInt16LE(65, 0);
