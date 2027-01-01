@@ -17,6 +17,7 @@ RUN chmod 755 /usr/local/bin/entrypoint.sh \
 ENV TRAP_HOST=0.0.0.0 \
     DASH_HOST=0.0.0.0 \
     TRAP_DATA_DIR=/data \
+    TRAP_COMPACT=1 \
     HP_PROTOCOLS=all
 
 VOLUME /data
