@@ -6,28 +6,28 @@ loopback and Docker-internal traffic only, no external destinations.
 
 ## The maze in a real browser (Playwright/Chromium)
 
-![Maze home page](maze-home.png)
+<img src="maze-home.png" alt="Maze home page" width="720">
 
 Home page of the invented company (`200`, title *Tarnwick Freight*),
 served by the in-process honeypot. A click-through to a linked service
 page also returned 200 with different content, and a reload was
 byte-identical (determinism).
 
-![Dashboard sign-in](dashboard-login.png)
+<img src="dashboard-login.png" alt="Dashboard sign-in" width="720">
 
 The operator dashboard's token sign-in page, rendered as a browser
 would show it. The dashboard itself stays loopback-only in every
 deployment shape in this repo.
 
-![Maze services page](maze-services.png)
+<img src="maze-services.png" alt="Maze services page" width="720">
 
 One click deeper: the services page, and below it the /handover/
 index every generated website carries — README, banking.csv, keys/,
 notes/, wallets/ — the script-work layer of the maze.
 
-![Handover index](maze-handover.png)
+<img src="maze-handover.png" alt="Handover index" width="720">
 
-![Dashboard overview, signed in](dashboard-overview.png)
+<img src="dashboard-overview.png" alt="Dashboard overview, signed in" width="720">
 
 The dashboard signed in (disposable instance, fresh token): totals,
 the live session table with diagnosis/depth/requests, and the
@@ -38,11 +38,11 @@ operator counters the maze maintains from the event log.
 Disposable Zabbix 7.0.33 (server + web + PostgreSQL, pinned images),
 navigated with Playwright: login page → `Admin` sign-in → dashboard.
 
-![Zabbix login](zabbix-login.png)
+<img src="zabbix-login.png" alt="Zabbix login" width="720">
 
-![Zabbix dashboard after login](zabbix-dashboard.png)
+<img src="zabbix-dashboard.png" alt="Zabbix dashboard after login" width="860">
 
-![Zabbix hosts navigation](zabbix-hosts.png)
+<img src="zabbix-hosts.png" alt="Zabbix hosts navigation" width="720">
 
 The same Zabbix stack behind the generated front door answered
 `200` with its real login page through the proxy, while decoy and
@@ -82,6 +82,19 @@ port 15432 failed: FATAL:  password authentication failed for user "zabbix". Wai
 - The MITM example (`deploy/examples/frontdoor/mitm-https/`) logged
   the decrypted decoy request (`GET http://honeypot:8088/`) and
   returned the maze's response through the terminated TLS.
+
+## Per-protocol evidence
+
+One page per listener — method, soak/differential numbers, known
+divergences (and which were fixed):
+
+[SSH](ssh.md) · [Telnet](telnet.md) · [FTP](ftp.md) · [SMTP](smtp.md) ·
+[POP3](pop3.md) · [IMAP](imap.md) · [MySQL](mysql.md) ·
+[PostgreSQL](postgresql.md) · [Redis](redis.md) · [Memcached](memcached.md) ·
+[LDAP](ldap.md) · [MQTT](mqtt.md) · [NNTP](nntp.md) · [TDS](tds.md) ·
+[SMB](smb.md) · [DNS](dns.md) · [Whois](whois.md) · [Finger](finger.md) ·
+[Gopher](gopher.md) · [Ident](ident.md) · [TFTP](tftp.md) · [SNMP](snmp.md) ·
+[WireGuard](wireguard.md) · [Proxy decoy](proxy-decoy.md)
 
 ## Suite
 
