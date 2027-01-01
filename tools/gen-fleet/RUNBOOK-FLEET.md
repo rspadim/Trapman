@@ -14,6 +14,43 @@ specifics) and the target path for the fleet JSON. Start from
 `deploy/examples/frontdoor/` is the same topology in rendered form) and
 adapt it — do not invent a new schema.
 
+## Discovery inventory
+
+When your prompt says `Discovery inventory: read <path> first`, read that
+probe JSON before proposing anything. It is a read-only snapshot of a host
+the operator owns (connect/banner/TLS/DNS checks only); treat its facts as
+the ground truth for what is real on that host:
+
+- **Listening = real.** A TCP entry with `state: "open"` (a UDP entry with
+  `state: "open"`/`"responded"`) is a real service on that host port: build
+  the real machine/backend for it and publish that host port for the real
+  service. Do not invent a real machine for a service the inventory did
+  not show listening.
+- **`closed`** means the connection was refused: nothing is listening
+  there, so nothing real lives on that port (a decoy may take it).
+  **`filtered`** (TCP timeout) and UDP **`no-response`** are indeterminate
+  — a firewall or a silent service; they prove neither presence nor
+  absence. Never present them as confirmed real services.
+- **Banners name the service.** The first line (e.g. an `SSH-…` greeting,
+  an SMTP/FTP greeting, a MySQL greeting) identifies the product/protocol
+  behind an open port; pick the real machine's `image`/role from that, not
+  from the port number alone. Some services (LDAP, PostgreSQL, MQTT…)
+  legitimately send no banner unsolicited — an open port with no banner is
+  still open.
+- **HTTP facts name the web backend.** `http.status`, `http.server` and
+  `http.title` identify the site/app serving that port; a TLS port with
+  matching `http` facts is the HTTPS instance of it.
+- **TLS facts name the vhost.** `tls.subject`/`tls.issuer`/`tls.san`/
+  `tls.validTo`/`tls.protocol` describe the installed certificate:
+  DNS names in the SAN are candidate real `vhosts[].serverName`s pointing
+  at the real backend. `tls.authorized: false` is expected (the probe
+  records certificates without trusting them) and says nothing about the
+  certificate's validity. Copy names only — never certificate/key material
+  (the inventory contains none).
+- **Contested ports go to the real service.** If a decoy and a real service
+  want the same port, the real (inventoried) service publishes that host
+  port and the decoy moves to a high port, per the rules below.
+
 ## Output shape
 
 ```json

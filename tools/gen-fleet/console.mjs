@@ -7,13 +7,14 @@
 // Zero deps, Node stdlib only. Never runs inside the honeypot container.
 import { spawn } from 'node:child_process';
 import { exec } from 'node:child_process';
-import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline/promises';
 import { dirname, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { summary, validateFleet } from './validate-fleet.mjs';
 import { renderFleet } from './gen-fleet.mjs';
+import { parsePortsList, probeHost } from './probe.mjs';
 
 const execAsync = promisify(exec);
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -26,7 +27,10 @@ const USAGE = `usage:
   node tools/gen-fleet/console.mjs --list           show detected harnesses
   node tools/gen-fleet/console.mjs --harness <name> [--model <m>] [--brief <path>]
       [--rounds <n>] [--timeout <seconds>] [--out-dir <dir>] [--dry-run]
-      [--command "<template>"]                      run one harness non-interactively`;
+      [--probe <host>] [--probe-ports <csv>] [--allow-private]
+      [--command "<template>"]                      run one harness non-interactively
+  --probe <host> probes a host you own read-only first and writes
+  <out-dir>/inventory.json for the harness to design the fleet from.`;
 
 function loadTemplates() {
   return JSON.parse(readFileSync(resolve(HERE, '../gen-world/harnesses.json'), 'utf8')).harnesses;
@@ -118,10 +122,15 @@ async function interactive(detected, defaults = {}) {
     }
     const briefQ = (await rl.question(`Topology brief file (blank = ${defaults.brief || 'none'}): `)).trim();
     const brief = briefQ || defaults.brief || null;
-    console.log(`\nRun: ${harness.name}${model ? ` model=${model}` : ''} rounds=${rounds} brief=${brief || '-'} out-dir=${defaults.outDir || 'tools/fleet/out'}`);
+    let probeTarget = defaults.probe || null;
+    if (!probeTarget) {
+      const probeQ = (await rl.question('Probe host you own (blank = skip): ')).trim();
+      probeTarget = probeQ || null;
+    }
+    console.log(`\nRun: ${harness.name}${model ? ` model=${model}` : ''} rounds=${rounds} brief=${brief || '-'} probe=${probeTarget || '-'} out-dir=${defaults.outDir || 'tools/fleet/out'}`);
     const confirm = (await rl.question('Run it now? [Y/n]: ')).trim().toLowerCase();
     if (confirm === 'n' || confirm === 'no') return { cancelled: true };
-    return { harness, model, rounds, brief };
+    return { harness, model, rounds, brief, probe: probeTarget };
   } finally { process.off('SIGINT', onSigint); rl.close(); }
 }
 
@@ -130,8 +139,9 @@ async function main() {
   const opt = {
     list: false, harness: null, model: null, brief: null, dryRun: false, command: null,
     timeout: 600, rounds: 3, outDir: 'tools/fleet/out',
+    probe: null, probePorts: null, allowPrivate: false,
   };
-  const VALUE_FLAGS = ['--harness', '--model', '--brief', '--rounds', '--timeout', '--out-dir', '--command'];
+  const VALUE_FLAGS = ['--harness', '--model', '--brief', '--rounds', '--timeout', '--out-dir', '--command', '--probe', '--probe-ports'];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (VALUE_FLAGS.includes(a) && argv[i + 1] === undefined) { console.error(`gen-fleet console: ${a} needs a value`); process.exit(2); }
@@ -143,6 +153,9 @@ async function main() {
     else if (a === '--timeout') opt.timeout = Number(argv[++i]);
     else if (a === '--out-dir') opt.outDir = argv[++i];
     else if (a === '--command') opt.command = argv[++i];
+    else if (a === '--probe') opt.probe = argv[++i];
+    else if (a === '--probe-ports') opt.probePorts = argv[++i];
+    else if (a === '--allow-private') opt.allowPrivate = true;
     else if (a === '--dry-run') opt.dryRun = true;
     else if (a === '--help' || a === '-h') { console.log(USAGE); return; }
     else { console.error(`gen-fleet console: unknown argument ${a}\n${USAGE}`); process.exit(2); }
@@ -150,6 +163,38 @@ async function main() {
   if (!Number.isFinite(opt.timeout) || opt.timeout <= 0) { console.error('gen-fleet console: --timeout must be a positive number'); process.exit(2); }
   if (!Number.isInteger(opt.rounds) || opt.rounds < 1) { console.error('gen-fleet console: --rounds must be a positive integer'); process.exit(2); }
   if (opt.model && !/^[A-Za-z0-9._\-/:+#]+$/.test(opt.model)) { console.error('gen-fleet console: --model contains characters outside [A-Za-z0-9._-/:+#]'); process.exit(2); }
+
+  let probePortsList;
+  if (opt.probePorts !== null && opt.probePorts !== undefined) {
+    try { probePortsList = parsePortsList(opt.probePorts); }
+    catch (e) { console.error(`gen-fleet console: --probe-ports ${e.message}`); process.exit(2); }
+  }
+
+  const outAbs = resolve(ROOT, opt.outDir);
+  const fleetAbs = resolve(outAbs, 'fleet.json');
+  const inventoryAbs = resolve(outAbs, 'inventory.json');
+  let refNote = '';
+  let inventoryDone = false;
+  async function runProbe(host) {
+    console.log(`\nProbing ${host} (read-only discovery, authorized target only)...`);
+    let inventory;
+    try {
+      inventory = await probeHost(host, { ports: probePortsList, allowPrivate: opt.allowPrivate });
+    } catch (e) {
+      console.error(`gen-fleet console: probe failed: ${e.message}`);
+      process.exit(1);
+    }
+    mkdirSync(outAbs, { recursive: true });
+    writeFileSync(inventoryAbs, `${JSON.stringify(inventory, null, 2)}\n`);
+    const openTcp = inventory.tcp.filter((x) => x.state === 'open').length;
+    const liveUdp = inventory.udp.filter((x) => x.state === 'open' || x.state === 'responded').length;
+    const relInv = relative(ROOT, inventoryAbs);
+    const invPath = relInv.startsWith('..') ? inventoryAbs : relInv.replace(/\\/g, '/');
+    refNote = `Discovery inventory: read ${invPath} first. Real services are exactly the listening ones listed there; propose real machines/backends from them (banner/TLS facts), assign contested ports to the real service, decoys elsewhere.`;
+    inventoryDone = true;
+    console.log(`Discovery inventory written to ${inventoryAbs}: ${openTcp} open TCP, ${liveUdp} live UDP of ${inventory.tcp.length}/${inventory.udp.length} probed ports.`);
+  }
+  if (opt.probe) await runProbe(opt.probe);
 
   let templates = loadTemplates();
   if (opt.command) {
@@ -176,6 +221,8 @@ async function main() {
     if (!choice || choice.cancelled) { console.log('gen-fleet console: cancelled'); return; }
     harness = choice.harness; model = choice.model; opt.rounds = choice.rounds || opt.rounds;
     opt.brief = choice.brief || opt.brief;
+    opt.probe = choice.probe || opt.probe;
+    if (opt.probe && !inventoryDone) await runProbe(opt.probe);
   } else {
     console.log(USAGE);
     console.log('\nDetected harnesses:');
@@ -186,9 +233,7 @@ async function main() {
   if (opt.brief && !existsSync(resolve(ROOT, opt.brief))) { console.error(`gen-fleet console: brief not found: ${opt.brief}`); process.exit(2); }
   if (model && !modelSupported(harness, model)) console.error(`gen-fleet console: warning: --model is ignored by the "${harness.name}" template (no {model} placeholder)`);
 
-  const outAbs = resolve(ROOT, opt.outDir);
-  const fleetAbs = resolve(outAbs, 'fleet.json');
-  const promptBase = `Read and follow tools/gen-fleet/RUNBOOK-FLEET.md exactly. Write the fleet JSON to ${fleetAbs}. Then run: node tools/gen-fleet/validate-fleet.mjs ${fleetAbs} and fix errors until it prints OK (max 5 rounds). Touch no other file.${opt.brief ? ` Topology brief: read ${opt.brief} first. Inspiration only — invent names and addresses; never copy real ones.` : ''}`;
+  const promptBase = `Read and follow tools/gen-fleet/RUNBOOK-FLEET.md exactly. Write the fleet JSON to ${fleetAbs}. Then run: node tools/gen-fleet/validate-fleet.mjs ${fleetAbs} and fix errors until it prints OK (max 5 rounds). Touch no other file.${opt.brief ? ` Topology brief: read ${opt.brief} first. Inspiration only — invent names and addresses; never copy real ones.` : ''}${refNote ? ` ${refNote}` : ''}`;
   const promptRel = relative(ROOT, PROMPT_FILE).replace(/\\/g, '/');
   console.log(`\nHarness: ${harness.name}${model ? ` (model: ${model})` : ''}`);
   const baselineChanged = await gitChanged();
