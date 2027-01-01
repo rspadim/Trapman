@@ -656,7 +656,10 @@ The house rules are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 - **More kinds of company.** There are five, `freight`, `payments`, `games`, `hospital` and `shop`. How about a school
   or an energy company? A kind is one block of words in [src/profiles.js](src/profiles.js): its teams, systems, records
-  and news. Copy one, rewrite it and add it to `PROFILES`. A good first pull request.
+  and news. Copy one, rewrite it and add it to `PROFILES`. A good first pull request. The fork's
+  [world generator](tools/gen-world/README.md) can draft the texts for a new kind — letters, bait
+  documents and table sketches — and checks them as it goes (invented names only, no real brands
+  or secrets); what it writes still wants a person's eye before it is promoted.
 - **Another language.** A company in Malmö or Lyon would not write all its mail in English. Turkish is there, in
   [src/letters.tr.js](src/letters.tr.js); another one is a file of the same form and a line in
   [src/languages.js](src/languages.js).
