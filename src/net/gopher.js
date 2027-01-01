@@ -242,12 +242,16 @@ export const gopher = {
       }
       // Flag on: legacy docs/ selectors keep their paths but take store
       // titles, and slugs not covered by a legacy file are listed directly.
+      // Two legacy files can map to the same slug (index/notices): list the
+      // document once, under its first selector, like the append loop below.
       const seen = new Set();
-      const items = DOCS.map((d) => {
+      const items = [];
+      for (const d of DOCS) {
         const slug = contentStore.docForPath('gopher', `docs/${d.file}`);
+        if (seen.has(slug)) continue;
         seen.add(slug);
-        return item('0', contentStore.titleOf(slug) || d.title, `docs/${d.file}`);
-      });
+        items.push(item('0', contentStore.titleOf(slug) || d.title, `docs/${d.file}`));
+      }
       for (const d of contentStore.docs()) {
         if (seen.has(d.slug)) continue;
         items.push(item('0', d.title, `docs/${d.slug}.txt`));
