@@ -50,6 +50,7 @@ async function draftWithLlm() {
   const call = (withFormat) => fetch(url, {
     method: 'POST',
     headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
+    redirect: 'manual',
     signal: AbortSignal.timeout(120000),
     body: JSON.stringify({
       model,

@@ -393,6 +393,28 @@ test('the dashboard opens with the token only', async () => {
   } finally { await own.close(); }
 });
 
+test('dashboard login is throttled after repeated failures and resets on success', async () => {
+  const d = await mkdtemp(join(tmpdir(), 'trapman-')), p = await freePort();
+  const own = await startApp({ ...cfg, port: p, publicPort: p, dataDir: d }, SECRET);
+  const at = `http://localhost:${own.dashPort}`;
+  const login = (token) => request(`${at}/login`, { port: own.dashPort, headers: { origin: at, 'content-type': 'application/json' }, method: 'POST', body: JSON.stringify({ token }) });
+  try {
+    const token = own.access.issue();
+    const timed = async (tok) => { const t0 = Date.now(); const r = await login(tok); return { status: r.status, ms: Date.now() - t0 }; };
+    const first = await timed('wrong-1');
+    assert.equal(first.status, 401);
+    assert.ok(first.ms < 800, `first failure is immediate (${first.ms}ms)`);
+    await timed('wrong-2');
+    const third = await timed('wrong-3');
+    assert.equal(third.status, 401);
+    assert.ok(third.ms >= 800, `third failure is delayed by the throttle (${third.ms}ms)`);
+    assert.equal((await login(token)).status, 204);
+    const afterReset = await timed('wrong-again');
+    assert.equal(afterReset.status, 401);
+    assert.ok(afterReset.ms < 800, `success resets the throttle (${afterReset.ms}ms)`);
+  } finally { await own.close(); }
+});
+
 test('the service makes no outgoing connections', () => {
   for (const f of readdirSync(new URL('../src/', import.meta.url)).filter((n) => n.endsWith('.js') && !n.endsWith('.client.js'))) {
     const src = readFileSync(new URL(`../src/${f}`, import.meta.url), 'utf8');

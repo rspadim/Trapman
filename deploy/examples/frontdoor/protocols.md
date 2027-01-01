@@ -12,7 +12,12 @@ protocol, not a preference:
 
 Source-IP note for stream mode: without PROXY protocol (not enabled by
 these examples), the honeypot sees the frontend's IP for every TCP
-connection. HTTP routes keep the real IP via `X-Forwarded-For`.
+connection. HTTP routes keep the real IP via `X-Forwarded-For`. To get
+real IPs on streams too, add `proxy_protocol on;` to the stream server
+blocks, set `HP_PROXY_PROTOCOL=1` on the honeypot and pin
+`HP_PROXY_TRUST` to the frontend's subnet — claimed IPs are honoured
+only from trusted peers, and this must never be combined with directly
+published decoy ports on the same listeners.
 
 ---
 

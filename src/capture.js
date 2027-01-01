@@ -1,4 +1,4 @@
-import { mkdir, open, readdir, stat } from 'node:fs/promises';
+import { chmod, mkdir, open, readdir, stat } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { makeCookie } from './cookie.js';
@@ -32,6 +32,7 @@ export class Capture {
     if (!this.dir) return;
     try {
       await mkdir(this.dir, { recursive: true, mode: 0o700 });
+      await chmod(this.dir, 0o700).catch(() => {});
       const files = (await readdir(this.dir)).filter((f) => f.endsWith('.jsonl')).sort();
       for (const f of files) this.bytes += (await stat(join(this.dir, f))).size;
       // Only the latest file is written to again, and the repair also needs space.

@@ -9,11 +9,20 @@ iptables -w -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
 iptables -w -A OUTPUT -j DROP
 
 # IPv6 is optional on Docker networks; continue without it if unsupported.
-ip6tables -w -A OUTPUT -o lo -j ACCEPT 2>/dev/null || true
-ip6tables -w -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || true
-ip6tables -w -A OUTPUT -j DROP 2>/dev/null || true
+# When it exists, a failed rule (above all the final DROP) must fail closed.
+if command -v ip6tables >/dev/null 2>&1; then
+  ip6tables -w -A OUTPUT -o lo -j ACCEPT
+  ip6tables -w -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+  ip6tables -w -A OUTPUT -j DROP
+fi
 
 DATA="${TRAP_DATA_DIR:-/data}"
+case "$DATA" in
+  /app|/app/*)
+    echo "TRAP_DATA_DIR must not be /app or inside it: $DATA" >&2
+    exit 1
+    ;;
+esac
 mkdir -p "$DATA"
 chown -R node:node "$DATA"
 

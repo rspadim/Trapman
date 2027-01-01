@@ -1,7 +1,7 @@
 # Real-client smoke matrix
 
-Boots the honeypot in-process (`startApp`, all 20 net listeners on ephemeral
-ports, fixed smoke secret, no persistence) and drives every protocol with the
+Boots the honeypot in-process (`startApp`, all 24 net listeners on ephemeral
+ports, fixed smoke secret, no persistence) and drives 21 protocols with the
 **real client binary** an operator/attacker would use — `ssh`, `dig`, `curl`,
 `smbclient`, `mysql` (MariaDB client), `psql`, `redis-cli`, `tsql` (FreeTDS),
 `ldapsearch`, `whois`, `tftp`, `nc`, `nmap` — instead of hand-written raw
@@ -59,11 +59,17 @@ commented in `run.mjs`; if a module's pool changes, update the mirror.
 | tftp | `curl tftp://…/config.txt`, `tftp-hpa` fallback | file bytes |
 | ldap | `ldapsearch -x -H ldap://…` rootDSE + subtree | `namingContexts` / `dn:` |
 | proxy-decoy | `curl --proxy socks5h://…` and `-x http://… http://example.com/` | both **fail** (never dials out) |
+| wireguard | `wg-quick up` with a planted `wg0.conf`, then `ping` + `dig @<tunnel DNS>` | handshake completes; fake peer + inner DNS answer |
+
+(Memcached, MQTT and SNMP have no real-client probe here; they are covered
+by the raw wire-level checks in `scripts/suspect-net.mjs`.)
 
 ## Latest results
 
-18 pass, 2 fail, 0 skip (exit 1). Failures are genuine protocol findings, not
-script bugs — see `docs/audits/smoke-matrix.md`:
+21 pass, 0 fail, 0 skip on the last full matrix run. The historical
+findings F1 (SMB negotiate) and F2 (MySQL auth) in
+`docs/audits/smoke-matrix.md` predate their fixes; F3 (POP3 curl SASL
+stall) is the remaining known partial (see pop3 row):
 
 | proto | result | note |
 |---|---|---|
@@ -73,8 +79,8 @@ script bugs — see `docs/audits/smoke-matrix.md`:
 | smtp | PASS | local RCPT unauth; STARTTLS+AUTH also works |
 | pop3 | PASS* | *via `nc` USER/PASS only — curl SASL stalls (finding F3) |
 | imap | PASS | curl LOGIN + LIST |
-| smb | **FAIL** | smbclient rejects negotiate/session-setup (finding F1) |
-| mysql | **FAIL** | MariaDB client cannot authenticate (finding F2) |
+| smb | PASS | smbclient negotiates SMB2/3.x (incl. 3.1.1 contexts) and sets up sessions |
+| mysql | PASS | MariaDB client authenticates with decoy credentials |
 | postgresql | PASS | `psql` + decoy md5/cleartext |
 | redis | PASS | `redis-cli` AUTH + PING |
 | tds | PASS | FreeTDS `tsql` login + `@@version` |
@@ -87,6 +93,7 @@ script bugs — see `docs/audits/smoke-matrix.md`:
 | tftp | PASS | curl fetch `config.txt` |
 | ldap | PASS | `ldapsearch` rootDSE + subtree |
 | proxy-decoy | PASS | both probes correctly fail to fetch |
+| wireguard | PASS | `wg-quick` completes the handshake; peer ping + inner DNS answer |
 
 ## Image / environment notes
 

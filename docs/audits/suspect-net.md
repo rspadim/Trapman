@@ -5,7 +5,7 @@ Result: 95 PASS, 4 WARN, 0 FAIL. Wire-level observations only; fixes are applied
 
 | Status | Check | Observed vs expected | Module |
 |---|---|---|---|
-| WARN | smtp AUTH delay uniform success/fail | successMedian=1282ms failMedian=823ms success=[903ms/235,1282ms/235,1613ms/235] fail=[823ms/535,802ms/535,952ms/535] (expected: same tarpit distribution both verdicts) | src/net/smtp.js:505 |
-| WARN | pop3 AUTH delay uniform success/fail | successMedian=524ms failMedian=324ms success=[685ms/+OK,524ms/+OK,463ms/+OK] fail=[324ms/-ERR,588ms/-ERR,277ms/-ERR] (expected: same tarpit distribution both verdicts) | src/net/pop3.js:470 |
-| WARN | imap LOGIN delay uniform success/fail | successMedian=2432ms failMedian=1846ms success=[2592ms/OK,1950ms/OK,2432ms/OK] fail=[1846ms/NO,1866ms/NO,1658ms/NO] (expected: same tarpit distribution both verdicts) | src/net/imap.js:565 |
-| WARN | snmp wrong-community behaviour recorded | answered len=98 reqId=4661 communityEcho="notpubliczz" errStatus=0 (real snmpd silently drops unknown communities; this agent answers any community, snmp.js has no allowlist) | src/net/snmp.js:498 |
+| WARN | smtp AUTH delay uniform success/fail | successMedian=1330ms failMedian=987ms success=[1174ms/235,1356ms/235,1330ms/235] fail=[987ms/535,887ms/535,1092ms/535] (expected: same tarpit distribution both verdicts) | src/net/smtp.js:505 |
+| WARN | pop3 AUTH delay uniform success/fail | successMedian=623ms failMedian=437ms success=[685ms/+OK,623ms/+OK,344ms/+OK] fail=[437ms/-ERR,294ms/-ERR,560ms/-ERR] (expected: same tarpit distribution both verdicts) | src/net/pop3.js:470 |
+| WARN | imap LOGIN delay uniform success/fail | successMedian=1055ms failMedian=1264ms success=[1055ms/OK,2082ms/OK,964ms/OK] fail=[2420ms/NO,934ms/NO,1264ms/NO] (expected: same tarpit distribution both verdicts) | src/net/imap.js:565 |
+| WARN | snmp wrong-community behaviour recorded | silence afterMs=2506 (unknown community dropped silently) | src/net/snmp.js:498 |

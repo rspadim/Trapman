@@ -3,7 +3,7 @@
 // nginx front-door config. The LLM proposes the spec; this file renders
 // the YAML/conf — generated code is never free-form.
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { dirname, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { summary, validateFleet } from './validate-fleet.mjs';
 
@@ -13,7 +13,7 @@ function bindPrefix(bind) {
   return bind === 'loopback' ? '127.0.0.1' : '${HP_BIND:-127.0.0.1}';
 }
 
-function renderCompose(spec) {
+function renderCompose(spec, nginxPath = './tools/fleet/out/nginx.conf') {
   const byName = new Map(spec.machines.map((m) => [m.name, m]));
   const publishedFor = (name) => (spec.published || []).filter((p) => p.machine === name);
   const netName = spec.network?.name;
@@ -25,7 +25,7 @@ function renderCompose(spec) {
     if (m.role === 'honeypot') {
       const pubs = publishedFor(m.name);
       const envLines = [];
-      if (m.protocols && m.protocols !== 'all') envLines.push(`      HP_PROTOCOLS: "${m.protocols}"`);
+      if (m.protocols && m.protocols !== 'all') envLines.push(`      HP_PROTOCOLS: ${JSON.stringify(m.protocols)}`);
       if (spec.machines.some((x) => x.role === 'frontend')) envLines.push('      TRAP_TRUST_PROXY: "1"');
       if (envLines.length) lines.push('    environment:', ...envLines);
       if (pubs.length) {
@@ -34,13 +34,14 @@ function renderCompose(spec) {
       }
     } else if (m.role === 'frontend') {
       lines.push('    image: nginx:alpine', '    depends_on:', ...spec.machines.filter((x) => x.name !== m.name).map((x) => `      - ${x.name}`));
-      lines.push('    volumes:', '      - ./tools/fleet/out/nginx.conf:/etc/nginx/nginx.conf:ro');
+      lines.push('    volumes:', `      - ${nginxPath}:/etc/nginx/nginx.conf:ro`);
       const pubs = publishedFor(m.name);
       if (pubs.length) {
         lines.push('    ports:');
         for (const p of pubs) lines.push(`      - "${bindPrefix(p.bind)}:${p.hostPort}:${p.containerPort}${p.proto === 'udp' ? '/udp' : ''}"`);
       }
     } else {
+      // Raw interpolation is safe only because validateFleet anchors image to a docker-ref (see validate-fleet.mjs).
       lines.push(`    image: ${m.image}`);
       const pubs = publishedFor(m.name);
       if (pubs.length) {
@@ -87,11 +88,11 @@ function renderNginx(spec) {
   return `${lines.join('\n')}\n`;
 }
 
-export function renderFleet(spec) {
+export function renderFleet(spec, { nginxPath } = {}) {
   const errors = validateFleet(spec);
   if (errors.length) throw new Error(`invalid fleet spec:\n${errors.map((e) => `  - ${e}`).join('\n')}`);
   return {
-    compose: renderCompose(spec),
+    compose: renderCompose(spec, nginxPath),
     nginx: renderNginx(spec),
   };
 }
@@ -117,7 +118,9 @@ if (process.argv[1] && import.meta.url === new URL(`file://${process.argv[1].rep
       for (const e of errors) console.error(`  - ${e}`);
       process.exit(1);
     }
-    const { compose, nginx } = renderFleet(spec);
+    let nginxPath = relative(process.cwd(), resolve(outDir, 'nginx.conf')).split(sep).join('/');
+    if (!nginxPath.startsWith('.') && !/^[A-Za-z]:\//.test(nginxPath) && !nginxPath.startsWith('/')) nginxPath = `./${nginxPath}`;
+    const { compose, nginx } = renderFleet(spec, { nginxPath });
     mkdirSync(outDir, { recursive: true });
     writeFileSync(resolve(outDir, 'compose.override.yml'), compose);
     writeFileSync(resolve(outDir, 'nginx.conf'), nginx);

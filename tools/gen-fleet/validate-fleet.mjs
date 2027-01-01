@@ -9,6 +9,16 @@ import { pathToFileURL } from 'node:url';
 const SLUG = /^[a-z0-9-]+$/;
 const DOMAIN = /^[a-z0-9-]+(\.[a-z0-9-]+)+$/;
 const ROLES = ['real', 'honeypot', 'frontend'];
+const IMAGE = /^[A-Za-z0-9][A-Za-z0-9._-]*(\/[A-Za-z0-9._-]+)*(:[A-Za-z0-9._-]+)?(@sha256:[a-f0-9]{64})?$/;
+const IFACE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const CONTROL = /[\u0000-\u001f\u007f]/;
+const KNOWN_PROTOCOLS = new Set(['ssh', 'telnet', 'dns', 'smtp', 'pop3', 'imap', 'smb', 'mysql', 'postgresql', 'redis', 'tds', 'ftp', 'nntp', 'whois', 'finger', 'gopher', 'ident', 'tftp', 'ldap', 'proxy-decoy', 'memcached', 'mqtt', 'snmp', 'wireguard']);
+
+function rejectControl(errors, obj, at) {
+  for (const [k, v] of Object.entries(obj)) {
+    if (typeof v === 'string' && CONTROL.test(v)) errors.push(`${at}.${k}: control characters not allowed`);
+  }
+}
 
 export function validateFleet(spec) {
   const errors = [];
@@ -25,7 +35,15 @@ export function validateFleet(spec) {
     else if (byName.has(m.name)) errors.push(`${at}.name: duplicate ${m.name}`);
     byName.set(m.name, m);
     if (!ROLES.includes(m.role)) errors.push(`${at}.role: must be real, honeypot or frontend`);
-    if (m.role === 'real' && (typeof m.image !== 'string' || !m.image)) errors.push(`${at}.image: real machines need an image`);
+    rejectControl(errors, m, at);
+    if (m.role === 'real') {
+      if (typeof m.image !== 'string' || !m.image) errors.push(`${at}.image: real machines need an image`);
+      else if (m.image.length > 200 || !IMAGE.test(m.image)) errors.push(`${at}.image: must be a valid docker image reference (<=200 chars)`);
+    }
+    if (m.role === 'honeypot' && m.protocols !== undefined) {
+      if (typeof m.protocols !== 'string' || !m.protocols || CONTROL.test(m.protocols)) errors.push(`${at}.protocols: must be "all" or a comma list of known protocols`);
+      else if (m.protocols !== 'all' && m.protocols.split(',').some((t) => !KNOWN_PROTOCOLS.has(t))) errors.push(`${at}.protocols: unknown protocol (must be "all" or a comma list of known protocols)`);
+    }
     if (m.role === 'honeypot' && m.name !== 'honeypot') errors.push(`${at}.name: the honeypot machine must be named "honeypot" in v1 (single-node fleet)`);
   }
   const honeypots = machines.filter((m) => m?.role === 'honeypot');
@@ -34,8 +52,12 @@ export function validateFleet(spec) {
   if (frontends.length > 1) errors.push('machines: at most one frontend machine');
 
   const network = spec.network || {};
+  if (typeof network === 'object') rejectControl(errors, network, 'network');
   if (network.driver !== undefined && !['bridge', 'macvlan'].includes(network.driver)) errors.push('network.driver: must be bridge or macvlan');
-  if (network.driver === 'macvlan' && !network.parent) errors.push('network.parent: required for macvlan');
+  if (network.driver === 'macvlan') {
+    if (!network.parent) errors.push('network.parent: required for macvlan');
+    else if (typeof network.parent !== 'string' || network.parent.length > 64 || !IFACE.test(network.parent)) errors.push('network.parent: must be an interface token (<=64 chars)');
+  }
   if (network.name !== undefined && !SLUG.test(network.name)) errors.push('network.name: must be a slug');
 
   const published = Array.isArray(spec.published) ? spec.published : [];
@@ -43,6 +65,7 @@ export function validateFleet(spec) {
   for (const [i, p] of published.entries()) {
     const at = `published[${i}]`;
     if (!p || typeof p !== 'object') { errors.push(`${at}: not an object`); continue; }
+    rejectControl(errors, p, at);
     if (!byName.has(p.machine)) errors.push(`${at}.machine: unknown machine ${p.machine}`);
     if (!['external', 'loopback'].includes(p.bind)) errors.push(`${at}.bind: must be external or loopback`);
     for (const k of ['hostPort', 'containerPort']) {
@@ -60,6 +83,7 @@ export function validateFleet(spec) {
   for (const [i, v] of vhosts.entries()) {
     const at = `vhosts[${i}]`;
     if (!v || typeof v !== 'object') { errors.push(`${at}: not an object`); continue; }
+    rejectControl(errors, v, at);
     if (!DOMAIN.test(v.serverName || '')) errors.push(`${at}.serverName: must be a domain name`);
     if (seenNames.has(v.serverName)) errors.push(`${at}.serverName: duplicate ${v.serverName}`);
     seenNames.add(v.serverName);
@@ -81,6 +105,7 @@ export function validateFleet(spec) {
   for (const [i, s] of streams.entries()) {
     const at = `streams[${i}]`;
     if (!s || typeof s !== 'object') { errors.push(`${at}: not an object`); continue; }
+    rejectControl(errors, s, at);
     if (!Number.isInteger(s.listen) || s.listen < 1 || s.listen > 65535) errors.push(`${at}.listen: must be an integer 1-65535`);
     const m = /^([a-z0-9-]+):(\d+)$/.exec(s.to || '');
     if (!m) errors.push(`${at}.to: must be <machine>:<port>`);

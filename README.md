@@ -286,7 +286,7 @@ is one extra line in it. A visitor keeps its depth, since that is its place in t
 | `TRAP_MAX_ACTIVE` | `300` | Requests at once, all clients |
 | `TRAP_DELAY_MS` | `250` | Upper bound of the random delay |
 | `TRAP_MAX_LOG_MB` | `200` | At this size logging to disk stops; the dashboard says so |
-| `TRAP_CAPTURE` | | `1` turns on the full capture |
+| `TRAP_CAPTURE` | | `1` turns on the full capture (files are `0600` and can hold crackable auth material such as scrambles/salts — treat the capture dir as sensitive) |
 | `TRAP_ADAPT` | | `1` lets the maze follow its visitors |
 | `TRAP_COMPACT` | | `1` makes the company the size of a real one, see [above](#a-company-of-real-size) |
 | `TRAP_FIREWALL` | | `1` blocks an obvious attack now and then |
@@ -301,6 +301,12 @@ is one extra line in it. A visitor keeps its depth, since that is its place in t
 | `TRAP_LANGUAGE` | | Languages next to English, for `TRAP_COMPACT=1`: `tr` puts some parts of the group in Turkey. It changes people and mail, so set it before the first start |
 | `TRAP_PORTAL` | | Name of the maze's website, such as `app`, when a separate landing page is at the root of the domain |
 | `TRAP_TOKEN_PREFIX` | `twk` | Start of every token; the first two letters also name the cookie and the buckets. Changing it ends the hunts in progress |
+| `TRAP_CONTENTSTORE` | | `1` serves one shared document catalogue over HTTP `/docs/<slug>.txt`, FTP, SMB and Gopher (same bytes per session) |
+| `HP_PROTOCOLS` | | Native-protocol listeners to start: comma list (`ssh`, …) or `all`. Empty (default) starts none; the Docker image sets `all` |
+| `HP_<PROTO>_PORT` | native port | Per-listener bind port, e.g. `HP_SSH_PORT`, `HP_DNS_PORT` (`HP_PGSQL_PORT` is the PostgreSQL alias) |
+| `HP_PROXY_PROTOCOL` | | `1` accepts HAProxy PROXY v1/v2 headers on the TCP listeners, honouring the claimed source IP **only** from trusted peers. Enable only behind a front door that sends the header (`proxy_protocol on;`) and never on ports also published directly |
+| `HP_PROXY_TRUST` | loopback + private ranges | CIDRs/IPs allowed to claim a source IP via PROXY header; `''` trusts nobody. Set it to your frontend's exact subnet |
+| `HP_NET_DRAIN_MS`, `HP_NET_IDLE_MS` | `5000`, `60000` | Shutdown drain deadline for net listeners; idle-session timeout |
 
 ## Halfway honeypot: fronting a real service
 
@@ -310,7 +316,7 @@ With one external IP and a real service that must keep working, put a reverse pr
 
 The front door and the honeypot decide "who gets in" two different ways, depending on what the protocol can express:
 
-**Protocols with credentials** (SSH, FTP, SMTP/POP3/IMAP, SMB, MySQL/PostgreSQL/TDS, Redis, LDAP, MQTT, and SNMP communities): the wrong credential is the signal. A planted decoy credential opens the maze; anything else is rejected slowly, in the protocol's own error shape, and captured as a keyed mark. The proxy never sees this decision — it passes the bytes through and the honeypot behind the decoy route plays gatekeeper.
+**Protocols with credentials** (SSH, FTP, SMTP/POP3/IMAP, SMB, MySQL/PostgreSQL/TDS, Redis, LDAP, MQTT, and SNMP communities): the wrong credential is the signal. A planted decoy credential opens the maze; anything else is rejected slowly, in the protocol's own error shape, and captured as a keyed mark — with three documented accept-any decoys where the bait is enumeration/traffic rather than the login itself (LDAP binds, MQTT CONNECT, NNTP AUTHINFO v1; see the table). The proxy never sees this decision — it passes the bytes through and the honeypot behind the decoy route plays gatekeeper.
 
 **Protocols without credentials** (public HTTP, DNS, Whois, Finger, Gopher, TFTP, Ident): there is no wrong password to capture, so knowing the exact name is the credential. The correct vhost/path/port reaches the real service; everything else lands on the decoy or a plain 404. The answers themselves are the fiction (a coherent invented zone, registry records, finger plans), and the routing table is the only secret.
 
@@ -325,14 +331,14 @@ Per protocol, concretely:
 | SMTP | `AUTH PLAIN/LOGIN` after STARTTLS | Decoy/token accepted; pre-TLS AUTH is captured then refused `538`; relay to outside denied like Postfix |
 | POP3 | `USER/PASS`, `APOP`, `AUTH` | Decoy/token accepted with uniform delay; 3 failures close |
 | IMAP | `LOGIN`, `AUTHENTICATE` | Same mailbox as POP3/HTTP; wrong → tagged `NO`, slow |
-| FTP | `USER/PASS`, anonymous | Anonymous and seeded decoys accepted (25% deny subset); wrong → `530`×3 then `421`; some downloads abort mid-transfer (`451`) |
+| FTP | `USER/PASS`, anonymous | Anonymous and seeded decoys accepted (25% deny subset); wrong → `530`×3 then `421`; some downloads abort mid-transfer (`451`); uploads over 1 MiB refused (`552`) |
 | NNTP | `AUTHINFO USER/PASS` | v1 accepts any non-empty password after `USER` (events classify decoy/token/other); empty/missing still refused |
 | SMB | NTLMSSP user/password | Seeded weak passwords verify cryptographically; guest reaches `IPC$` only; wrong → `LOGON_FAILURE`; `Restricted` always denied |
 | MySQL | `caching_sha2_password` / native scramble | Decoy passwords verify; `dummy_fallback_auth` clients are switched to native; wrong → `1045` directly |
 | PostgreSQL | cleartext or MD5 (one method per world) | Decoy/common/world-token accepted; wrong → `FATAL 28P01` |
 | SQL Server (TDS) | Login7 user/password | World `db` credentials accept, seeded deny-set rejects (`18456`); inside TLS when the client insists on encryption |
 | Redis | `AUTH` user/password | Planted default/ACL/world-token credentials open; wrong → `WRONGPASS`; pre-auth commands get `NOAUTH` |
-| LDAP | bind DN + simple password | Any bind accepted anonymously or named (enumeration is the bait); the password is captured as a mark only |
+| LDAP | bind DN + simple password | Any simple bind accepted anonymously or named (enumeration is the bait; SASL binds are refused); the password is captured as a mark only |
 | MQTT | CONNECT username/password | Accepted (password kept as mark only); the bait is the topic traffic that follows, not the login |
 | SNMP | community string | Only `public` is answered; anything else is dropped silently, like real `snmpd` |
 | Memcached | none | Route only: anyone who reaches it gets the fake seeded dataset; the connection itself is the event |
@@ -343,7 +349,7 @@ Per protocol, concretely:
 | Gopher | none | Route only: menus of the same documents other protocols serve; `restricted` selector only errors |
 | TFTP | none | Route only: fictional files by name, `ERROR 1` for unknown names |
 | Ident | none (the query is a port pair) | Route only: deterministic login per pair; garbage gets `ERROR : INVALID-PORT` |
-| WireGuard | X25519 private key possession | Planted client keys (A/B) complete a real handshake into a black-hole tunnel with a fake peer; unknown keys get silence |
+| WireGuard | X25519 private key possession | Planted client keys (A/B) complete a real handshake into a black-hole tunnel with a fake peer (answers ICMP echo and inner DNS to the tunnel server); unknown keys get silence |
 
 ## Trying it on your LAN
 

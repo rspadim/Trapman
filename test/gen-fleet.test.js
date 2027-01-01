@@ -19,6 +19,25 @@ test('validator accepts the example fleet', () => {
   assert.deepEqual(validateFleet(example()), []);
 });
 
+test('validator rejects YAML-injection in image, protocols and network.parent', () => {
+  const badImage = clone();
+  badImage.machines.find((m) => m.role === 'real').image = 'nginx:alpine\n    privileged: true';
+  assert.ok(validateFleet(badImage).some((e) => e.includes('.image:')), validateFleet(badImage).join('; '));
+
+  const badProto = clone();
+  badProto.machines.find((m) => m.role === 'honeypot').protocols = 'bogus';
+  assert.ok(validateFleet(badProto).some((e) => e.includes('.protocols:')), validateFleet(badProto).join('; '));
+
+  const badParent = clone();
+  badParent.network = { name: 'fleet', driver: 'macvlan', parent: 'eth 0' };
+  assert.ok(validateFleet(badParent).some((e) => e.includes('network.parent:')), validateFleet(badParent).join('; '));
+});
+
+test('renderFleet threads nginxPath into frontend volume, default keeps legacy path', () => {
+  assert.match(renderFleet(example()).compose, /- \.\/tools\/fleet\/out\/nginx\.conf:\/etc\/nginx\/nginx\.conf:ro/);
+  assert.match(renderFleet(example(), { nginxPath: './custom/out/nginx.conf' }).compose, /- \.\/custom\/out\/nginx\.conf:\/etc\/nginx\/nginx\.conf:ro/);
+});
+
 test('validator enforces port collisions, dashboard loopback, single honeypot', () => {
   const dup = clone();
   dup.published.push({ machine: 'honeypot', bind: 'external', hostPort: 6379, containerPort: 6380, proto: 'tcp' });

@@ -149,7 +149,7 @@ async function assertProbeAllowed(host, allowPrivate) {
     if (!allowPrivate && isPrivateOrReservedAddress(host)) {
       throw refusal('literal private/loopback/link-local/reserved IP');
     }
-    return version;
+    return { address: host, family: version };
   }
   if (!allowPrivate && isBlockedName(lower)) throw refusal('localhost/.local names are private by definition');
   let addrs;
@@ -165,7 +165,8 @@ async function assertProbeAllowed(host, allowPrivate) {
       }
     }
   }
-  return addrs[0]?.family || 4;
+  const first = addrs[0];
+  return first ? { address: first.address, family: first.family || 4 } : { address: host, family: 4 };
 }
 
 // ---- small text helpers ----------------------------------------------------
@@ -181,10 +182,15 @@ function bannerFromBuffer(buf) {
   return clean || undefined;
 }
 
+function safeFromCodePoint(cp) {
+  if (!Number.isFinite(cp) || cp < 0 || cp > 0x10ffff) return '?';
+  try { return String.fromCodePoint(cp); } catch { return '?'; }
+}
+
 function decodeEntities(s) {
   return s
-    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
-    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(Number(dec)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => safeFromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, dec) => safeFromCodePoint(Number(dec)))
     .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&nbsp;/g, ' ');
 }
@@ -237,10 +243,10 @@ function kindOfError(e) {
   return 'error';
 }
 
-function connectTcp(host, port, timeoutMs) {
+function connectTcp(address, port, timeoutMs, family) {
   return new Promise((resolvePromise, rejectPromise) => {
     let settled = false;
-    const socket = tcpConnect({ host, port });
+    const socket = tcpConnect({ host: address, port, ...(family ? { family } : {}) });
     const finish = (fn, v) => {
       if (settled) return;
       settled = true;
@@ -262,12 +268,13 @@ function connectTcp(host, port, timeoutMs) {
   });
 }
 
-function connectTls(host, port, timeoutMs) {
+function connectTls(address, port, timeoutMs, servername, family) {
   return new Promise((resolvePromise, rejectPromise) => {
     let settled = false;
     const socket = tlsConnect({
-      host, port, rejectUnauthorized: false, timeout: timeoutMs,
-      servername: isIP(host) ? undefined : host,
+      host: address, port, rejectUnauthorized: false, timeout: timeoutMs,
+      ...(family ? { family } : {}),
+      servername: servername && !isIP(servername) ? servername : undefined,
     });
     const finish = (fn, v) => {
       if (settled) return;
@@ -323,10 +330,10 @@ function waitForData(socket, waitMs, shouldStop) {
 
 const hasNewline = (buf) => buf.includes(0x0a);
 
-async function probePlainTcp(host, port, timeoutMs) {
+async function probePlainTcp(target, port, timeoutMs) {
   let socket;
   try {
-    socket = await connectTcp(host, port, timeoutMs);
+    socket = await connectTcp(target.address, port, timeoutMs, target.family);
   } catch (e) {
     return { port, state: e.probeKind === 'refused' ? 'closed' : 'filtered' };
   }
@@ -337,14 +344,14 @@ async function probePlainTcp(host, port, timeoutMs) {
   let banner;
   try {
     if (HTTP_PORTS.has(port)) {
-      socket.write(httpRequest(host, port, 80));
+      socket.write(httpRequest(target.name, port, 80));
       buf = await waitForData(socket, timeoutMs, httpLooksComplete);
       http = parseHttp(buf);
     } else if (SPEAK_FIRST_PORTS.has(port)) {
       buf = await waitForData(socket, timeoutMs, hasNewline);
       if (!buf.length) {
         // Greeting never came: maybe a web service on this port; one GET.
-        try { socket.write(httpRequest(host, port, 80)); } catch { /* closed */ }
+        try { socket.write(httpRequest(target.name, port, 80)); } catch { /* closed */ }
         buf = await waitForData(socket, Math.min(timeoutMs, 1000), httpLooksComplete);
         http = parseHttp(buf);
       }
@@ -354,7 +361,7 @@ async function probePlainTcp(host, port, timeoutMs) {
       const grace = Math.min(timeoutMs, 600);
       buf = await waitForData(socket, grace, hasNewline);
       if (!buf.length) {
-        try { socket.write(httpRequest(host, port, 80)); } catch { /* closed */ }
+        try { socket.write(httpRequest(target.name, port, 80)); } catch { /* closed */ }
         buf = await waitForData(socket, timeoutMs, httpLooksComplete);
         http = parseHttp(buf);
       }
@@ -373,16 +380,16 @@ function formatCertName(name) {
   return Object.entries(name).map(([k, v]) => `${k}=${v}`).join(', ');
 }
 
-async function probeTlsTcp(host, port, timeoutMs) {
+async function probeTlsTcp(target, port, timeoutMs) {
   let socket;
   try {
-    socket = await connectTls(host, port, timeoutMs);
+    socket = await connectTls(target.address, port, timeoutMs, target.name, target.family);
   } catch (e) {
     if (e.probeKind === 'refused') return { port, state: 'closed' };
     if (e.probeKind === 'timeout') return { port, state: 'filtered' };
     // Not TLS (plain service on a TLS port, reset, alert...): fall back to a
     // plain read so the port is still inventoried as what it actually is.
-    return probePlainTcp(host, port, timeoutMs);
+    return probePlainTcp(target, port, timeoutMs);
   }
   socket.on('error', () => { /* waitForData handles its own reads */ });
   socket.setTimeout(0);
@@ -404,7 +411,7 @@ async function probeTlsTcp(host, port, timeoutMs) {
   tls.authorized = socket.authorized;
   try {
     if (TLS_HTTP_PORTS.has(port)) {
-      socket.write(httpRequest(host, port, 443));
+      socket.write(httpRequest(target.name, port, 443));
       buf = await waitForData(socket, timeoutMs, httpLooksComplete);
       http = parseHttp(buf);
     } else if (TLS_BANNER_PORTS.has(port)) {
@@ -486,7 +493,8 @@ function describeUdpReply(port, buf, dnsId) {
   return { state: 'open', detail: `bytes=${buf.length}` };
 }
 
-function probeUdp(host, port, timeoutMs, family) {
+function probeUdp(target, port, timeoutMs) {
+  const { address, family } = target;
   const dnsId = randomInt(0, 65536);
   let payload;
   if (port === 53) payload = buildDnsQuery(dnsId);
@@ -510,7 +518,7 @@ function probeUdp(host, port, timeoutMs, family) {
     socket.once('error', (e) => finish({ port, state: 'filtered', detail: sanitizeLine(`${e.code || 'error'} ${e.message}`, 120) }));
     socket.once('message', (msg) => finish({ port, ...describeUdpReply(port, msg, dnsId) }));
     try {
-      socket.send(payload, port, host, (e) => {
+      socket.send(payload, port, address, (e) => {
         if (e) finish({ port, state: 'filtered', detail: sanitizeLine(`${e.code || 'error'} ${e.message}`, 120) });
       });
     } catch (e) {
@@ -547,18 +555,19 @@ async function mapLimit(items, limit, fn) {
 export async function probeHost(host, { ports, timeoutMs = 2000, allowPrivate = false, udpPorts } = {}) {
   if (typeof host !== 'string' || !host.trim()) throw new Error('probe: host is required');
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new Error('probe: timeoutMs must be a positive number');
-  const target = normalizeHost(host);
+  const hostName = normalizeHost(host);
   const tcpPorts = ports === undefined ? [...DEFAULT_TCP_PORTS] : parsePortsList(ports);
   const knownUdp = (p) => DEFAULT_UDP_PORTS.includes(p);
   const udpPortList = udpPorts !== undefined
     ? parsePortsList(udpPorts).filter(knownUdp)
     : ports === undefined ? [...DEFAULT_UDP_PORTS] : DEFAULT_UDP_PORTS.filter((p) => tcpPorts.includes(p));
-  const family = await assertProbeAllowed(target, allowPrivate);
+  const resolved = await assertProbeAllowed(hostName, allowPrivate);
+  const target = { name: hostName, address: resolved.address, family: resolved.family };
   const tcp = await mapLimit(tcpPorts, CONCURRENCY, (port) =>
     (TLS_PORTS.has(port) ? probeTlsTcp(target, port, timeoutMs) : probePlainTcp(target, port, timeoutMs)));
   const udp = await mapLimit(udpPortList, Math.max(1, udpPortList.length), (port) =>
-    probeUdp(target, port, timeoutMs, family));
-  return { host: target, probedAt: new Date().toISOString(), tcp, udp };
+    probeUdp(target, port, timeoutMs));
+  return { host: hostName, probedAt: new Date().toISOString(), tcp, udp };
 }
 
 // ---- CLI --------------------------------------------------------------------

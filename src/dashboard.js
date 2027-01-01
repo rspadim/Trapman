@@ -9,6 +9,20 @@ const loginJs = readFileSync(new URL('./login.client.js', import.meta.url));
 const mapJs = readFileSync(new URL('./map.client.js', import.meta.url));
 
 export function createDashboard({ access, telemetry, capture, adapt, firewall, domain = '', company = '', netStats = null }) {
+  // Failed logins per address: the first two answer at once, later ones wait.
+  const loginFails = new Map();
+  const failedLogin = (key) => {
+    const e = loginFails.get(key);
+    if (e) { loginFails.delete(key); clearTimeout(e.timer); } else if (loginFails.size >= 1000) {
+      const [old, dropped] = loginFails.entries().next().value;
+      clearTimeout(dropped.timer); loginFails.delete(old);
+    }
+    const entry = { count: (e?.count || 0) + 1 };
+    entry.timer = setTimeout(() => { if (loginFails.get(key) === entry) loginFails.delete(key); }, 60000);
+    entry.timer.unref?.();
+    loginFails.set(key, entry);
+    return entry.count;
+  };
   // Per-protocol counters are since-boot and optional: absent or broken stats
   // must not take the overview down, so the client gets an empty shape.
   const netState = () => {
@@ -35,11 +49,18 @@ export function createDashboard({ access, telemetry, capture, adapt, firewall, d
       req.setEncoding('utf8').on('data', (c) => { text += c; if (text.length > 2000) req.destroy(); }).on('end', async () => { try { await done(text); } catch (e) { failed(res, e); } });
     };
     if (post && path === '/login') {
-      body((text) => {
+      body(async (text) => {
         let cookie = null;
         try { cookie = access.login(JSON.parse(text)?.token); } catch { /* not JSON */ }
-        if (cookie) send(204, 'text/plain', undefined, { 'Set-Cookie': cookie });
-        else send(401, 'text/plain', access.hash ? 'This token is not valid.' : 'No token has been made yet.');
+        if (cookie) {
+          const dropped = loginFails.get(req.socket.remoteAddress);
+          if (dropped) { clearTimeout(dropped.timer); loginFails.delete(req.socket.remoteAddress); }
+          send(204, 'text/plain', undefined, { 'Set-Cookie': cookie });
+        } else {
+          const count = failedLogin(req.socket.remoteAddress);
+          if (count > 2) await new Promise((done) => setTimeout(done, Math.min(5000, (count - 2) * 1000)));
+          send(401, 'text/plain', access.hash ? 'This token is not valid.' : 'No token has been made yet.');
+        }
       });
       return undefined;
     }
