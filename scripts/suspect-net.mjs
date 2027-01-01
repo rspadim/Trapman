@@ -8,7 +8,7 @@
 // notes in docs/audits/suspect-net.md; nobody is called. Exit 1 on any FAIL.
 //   node scripts/suspect-net.mjs [secret]
 import { execFile, spawnSync } from 'node:child_process';
-import { createCipheriv, createDecipheriv, createHash, createHmac, createPublicKey, diffieHellman, generateKeyPairSync, verify as cryptoVerify, X509Certificate } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, createHmac, createPrivateKey, createPublicKey, diffieHellman, generateKeyPairSync, verify as cryptoVerify, X509Certificate } from 'node:crypto';
 import { createSocket } from 'node:dgram';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { connect as tcpConnect, createServer } from 'node:net';
@@ -20,6 +20,7 @@ import { startApp } from '../src/app.js';
 import { decoyPw as mailDecoyPw } from '../src/net/imap.js';
 import { WEAK_PASSWORDS as REDIS_WEAK } from '../src/net/redis.js';
 import { decoyOf as sshDecoyOf } from '../src/net/ssh.js';
+import { wireguardKeys } from '../src/net/wireguard.js';
 
 const SECRET = process.argv[2] && !process.argv[2].startsWith('-')
   ? process.argv[2] : 'suspect-net-fixed-secret-0123456789abcdef';
@@ -155,14 +156,15 @@ const HAS_OPENSSL = opensslAvailable();
 
 // ------------------------------------------------------------------- boot ---
 const NET_PORT_ENVS = ['SSH', 'TELNET', 'DNS', 'SMTP', 'POP3', 'IMAP', 'SMB', 'MYSQL', 'POSTGRESQL', 'PGSQL',
-  'REDIS', 'TDS', 'FTP', 'NNTP', 'WHOIS', 'FINGER', 'GOPHER', 'IDENT', 'TFTP', 'LDAP', 'SOCKS', 'HTTP_PROXY'];
+  'REDIS', 'TDS', 'FTP', 'NNTP', 'WHOIS', 'FINGER', 'GOPHER', 'IDENT', 'TFTP', 'LDAP', 'SOCKS', 'HTTP_PROXY',
+  'MEMCACHED', 'MQTT', 'SNMP', 'WIREGUARD'];
 async function boot(delayMs) {
   const env = { ...process.env, TRAP_PORT: '0', DASH_PORT: '0', TRAP_DELAY_MS: String(delayMs),
     TRAP_RATE: '10000', TRAP_BURST: '100000', TRAP_TRUST_PROXY: '1', TRAP_ALLOW: '', TRAP_CAPTURE: '',
     TRAP_HOST: HOST,
     // Explicit list (not 'all') so protocols added later cannot silently
     // bind their default ports in this ephemeral-port audit.
-    HP_PROTOCOLS: 'ssh,telnet,dns,smtp,pop3,imap,smb,mysql,postgresql,redis,tds,ftp,nntp,whois,finger,gopher,ident,tftp,ldap,proxy-decoy',
+    HP_PROTOCOLS: 'ssh,telnet,dns,smtp,pop3,imap,smb,mysql,postgresql,redis,tds,ftp,nntp,whois,finger,gopher,ident,tftp,ldap,proxy-decoy,memcached,mqtt,snmp,wireguard',
     HP_NET_DRAIN_MS: '1500' };
   for (const p of NET_PORT_ENVS) env[`HP_${p}_PORT`] = '0';
   const cfg = loadConfig(env);
@@ -1361,6 +1363,300 @@ await section('tds', async () => {
   c.destroy();
 });
 
+// --- memcached / mqtt / snmp / wireguard (listeners added after this audit) ---
+function udpOnce(port, payload, timeoutMs = 3000) {
+  return new Promise((resolve) => {
+    const s = createSocket('udp4'); const t0 = Date.now(); let done = false;
+    const finish = (msg) => {
+      if (done) return; done = true;
+      try { s.close(); } catch { /* already closed */ }
+      resolve({ msg, ms: Date.now() - t0 });
+    };
+    const timer = setTimeout(() => finish(null), timeoutMs);
+    s.on('message', (m) => { clearTimeout(timer); finish(Buffer.from(m)); });
+    s.on('error', () => { clearTimeout(timer); finish(null); });
+    try { s.send(payload, port, HOST, () => {}); } catch { clearTimeout(timer); finish(null); }
+  });
+}
+
+await section('memcached', async () => {
+  const c = await connectConn(ports.memcached);
+  await c.send('version\r\n');
+  const verLine = await c.readLine();
+  const ver = /^VERSION (\d+\.\d+\.\d+)$/.exec(verLine)?.[1] || '';
+  V.memcachedVersion = ver;
+  check(/^VERSION 1\.[456]\.\d+$/.test(verLine), 'memcached version reply shape sane (VERSION x.y.z)',
+    `reply="${verLine}"`, 'src/net/memcached.js:358');
+  await c.send('stats\r\n');
+  const stats = {};
+  for (;;) { const line = await c.readLine(); if (line === 'END') break; const m = /^STAT (\S+) (.+)$/.exec(line); if (m) stats[m[1]] = m[2]; }
+  const pid = Number(stats.pid), uptime = Number(stats.uptime);
+  check(Number.isInteger(pid) && pid > 0 && pid < 4194304 && Number.isInteger(uptime) && uptime >= 0 && uptime < 86400
+    && stats.version === ver,
+  'memcached stats pid/uptime plausible and version agrees with version cmd',
+    `pid=${stats.pid} uptime=${stats.uptime}s statsVersion=${stats.version} time=${stats.time} curr_items=${stats.curr_items} cmd_get=${stats.cmd_get}`, 'src/net/memcached.js:306');
+  const key = 'suspectprobe1', value = 'probe-value-1';
+  await c.send(`set ${key} 0 0 ${value.length}\r\n${value}\r\n`);
+  const stored = await c.readLine();
+  await c.send(`get ${key}\r\n`);
+  const valueLine = await c.readLine();
+  const dataLine = await c.readLine();
+  const endLine = await c.readLine();
+  check(stored === 'STORED' && valueLine === `VALUE ${key} 0 ${value.length}` && dataLine === value && endLine === 'END',
+    'memcached set/get roundtrip via raw client',
+    `setReply="${stored}" valueLine="${valueLine}" data="${dataLine}" end="${endLine}"`, 'src/net/memcached.js:447');
+  await c.send('nosuchcmdzz\r\n');
+  const errLine = await c.readLine();
+  check(/^ERROR(\r\n)?$/.test(errLine) || errLine === 'ERROR', 'memcached unknown command gets ERROR line (not hang)',
+    `reply="${errLine}" closed=${c.closed}`, 'src/net/memcached.js:477');
+  c.destroy();
+});
+
+await section('mqtt', async () => {
+  const mqttRemLen = (n) => { const out = []; let v = n; do { let b = v % 128; v = Math.floor(v / 128); if (v > 0) b |= 0x80; out.push(b); } while (v > 0); return Buffer.from(out); };
+  const mqttStr = (s) => { const b = Buffer.from(s); const h = Buffer.alloc(2); h.writeUInt16BE(b.length, 0); return Buffer.concat([h, b]); };
+  const mqttPkt = (tf, body) => Buffer.concat([Buffer.from([tf]), mqttRemLen(body.length), body]);
+  const keepalive = Buffer.alloc(2); keepalive.writeUInt16BE(60, 0);
+  const connectBody = Buffer.concat([mqttStr('MQTT'), Buffer.from([4, 0x02]), keepalive, mqttStr('suspect-net-probe')]);
+  const c = await connectConn(ports.mqtt);
+  await c.send(mqttPkt(0x10, connectBody));
+  const { buf: connack } = await c.readBytes(4);
+  check(connack.toString('hex') === '20020000', 'mqtt CONNECT (3.1.1) gets CONNACK 0x20 0x02 0x00 0x00',
+    `connack=0x${connack.toString('hex')} (expected 20020000)`, 'src/net/mqtt.js:304');
+  await c.send(mqttPkt(0xc0, Buffer.alloc(0)));
+  const { buf: pingresp } = await c.readBytes(2);
+  check(pingresp.toString('hex') === 'd000', 'mqtt PINGREQ gets PINGRESP 0xD0 0x00',
+    `pingresp=0x${pingresp.toString('hex')} (expected d000)`, 'src/net/mqtt.js:418');
+  c.destroy();
+  const g = await connectConn(ports.mqtt);
+  await g.send(Buffer.from([0xf0, 0x00])); // reserved packet type 15, empty body
+  const closed = await g.waitClose(4000);
+  check(closed && g.text.length === 0, 'mqtt garbage packet: connection closed, no CONNACK',
+    `closed=${closed} bytesReceived=${g.text.length} bufLen=${g.buf.length}`, 'src/net/mqtt.js:430');
+  g.destroy();
+});
+
+// SNMP BER helpers reuse berTlv/berSeq/berInt/berOctet/berParse from the LDAP section.
+const snmpOidContent = (arcs) => {
+  const subs = [40 * arcs[0] + arcs[1], ...arcs.slice(2)]; const out = [];
+  for (const sub of subs) { const st = [sub & 0x7f]; let v = sub >> 7; while (v > 0) { st.unshift((v & 0x7f) | 0x80); v >>= 7; } out.push(...st); }
+  return Buffer.from(out);
+};
+const snmpOidDecode = (content) => {
+  const subs = []; let v = 0;
+  for (const b of content) { v = v * 128 + (b & 0x7f); if (!(b & 0x80)) { subs.push(v); v = 0; } }
+  const f = subs[0];
+  return [...(f < 40 ? [0, f] : f < 80 ? [1, f - 40] : [2, f - 80]), ...subs.slice(1)];
+};
+const snmpGetPkt = (community, reqId, arcs) => berSeq(berInt(1), berOctet(community),
+  berTlv(0xa0, Buffer.concat([berInt(reqId), berInt(0), berInt(0),
+    berSeq(berSeq(berTlv(0x06, snmpOidContent(arcs)), Buffer.from([5, 0])))])));
+function snmpParseResp(buf) {
+  const root = berParse(buf); const pdu = root.children[2];
+  const vb = pdu.children[3]?.children[0];
+  return {
+    version: berIntVal(root.children[0]), community: root.children[1].value.toString('utf8'),
+    pduTag: pdu.tag, reqId: berIntVal(pdu.children[0]), errStatus: berIntVal(pdu.children[1]),
+    oid: vb ? snmpOidDecode(vb.children[0].value) : [],
+    valueNode: vb ? vb.children[1] : null,
+  };
+}
+await section('snmp', async () => {
+  const oid = [1, 3, 6, 1, 2, 1, 1, 1, 0]; const reqId = 4660;
+  const r = await udpOnce(ports.snmp, snmpGetPkt('public', reqId, oid), 4000);
+  let parsed = null, parseErr = '';
+  if (r.msg) { try { parsed = snmpParseResp(r.msg); } catch (e) { parseErr = e.message; } }
+  const valStr = parsed?.valueNode?.tag === 0x04 ? parsed.valueNode.value.toString('utf8') : '';
+  V.snmpSysDescr = valStr;
+  check(!!parsed && parsed.pduTag === 0xa2 && parsed.reqId === reqId && parsed.errStatus === 0
+    && parsed.oid.join('.') === oid.join('.') && parsed.valueNode?.tag === 0x04 && valStr.length > 0,
+  'snmp GET sysDescr.0 (public, v2c) parses, request-id echoes, non-empty string value',
+    `len=${r.msg?.length || 0} ms=${r.ms} reqId=${parsed?.reqId} errStatus=${parsed?.errStatus} oid=${parsed?.oid.join('.')} value="${oneLine(valStr, 80)}" ${parseErr}`, 'src/net/snmp.js:528');
+  const wrong = await udpOnce(ports.snmp, snmpGetPkt('notpubliczz', 4661, oid), 2500);
+  let wParsed = null;
+  if (wrong.msg) { try { wParsed = snmpParseResp(wrong.msg); } catch { /* recorded below */ } }
+  report('WARN', 'snmp wrong-community behaviour recorded',
+    wrong.msg
+      ? `answered len=${wrong.msg.length} reqId=${wParsed?.reqId} communityEcho="${wParsed?.community}" errStatus=${wParsed?.errStatus} (real snmpd silently drops unknown communities; this agent answers any community, snmp.js has no allowlist)`
+      : `silence afterMs=${wrong.ms} (unknown community dropped silently)`,
+    'src/net/snmp.js:498');
+  const bad = await udpOnce(ports.snmp, Buffer.from([0x30, 0x03, 0x02, 0x01, 0x05]), 1800);
+  check(bad.msg === null, 'snmp malformed packet gets silence (no response within timeout)',
+    `bytes=${bad.msg?.length || 0} afterMs=${bad.ms}`, 'src/net/snmp.js:483');
+});
+
+// WireGuard initiator (minimal; construction pattern follows
+// test/wireguard.test.js, which is not imported: ephemeral X25519, es/ss DH,
+// AEAD(static)+AEAD(timestamp), MAC1/MAC2 per the WireGuard protocol page).
+const WG_CONSTRUCTION = Buffer.from('Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s');
+const WG_IDENTIFIER = Buffer.from('WireGuard v1 zx2c4 Jason@zx2c4.com');
+const wgHash = (d) => createHash('blake2s256').update(Buffer.from(d)).digest();
+const wgHmac = (k, d) => createHmac('blake2s256', Buffer.from(k)).update(Buffer.from(d)).digest();
+const B2_IV = [0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19];
+const B2_SIGMA = [
+  [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+  [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
+  [11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4],
+  [7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8],
+  [9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13],
+  [2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9],
+  [12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11],
+  [13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10],
+  [6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5],
+  [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0],
+];
+const ror32 = (x, n) => ((x >>> n) | (x << (32 - n))) >>> 0;
+function wgBlake2s(data, outLen, key) {
+  const msg = Buffer.from(data ?? []); const keyBuf = key ? Buffer.from(key) : Buffer.alloc(0);
+  const blocks = [];
+  const addData = (base) => {
+    if (!msg.length) { blocks.push({ buf: Buffer.alloc(64), t: base, last: true }); return; }
+    for (let off = 0; off < msg.length; off += 64) {
+      const chunk = msg.subarray(off, Math.min(off + 64, msg.length));
+      const b = Buffer.alloc(64); chunk.copy(b);
+      blocks.push({ buf: b, t: base + off + chunk.length, last: off + 64 >= msg.length });
+    }
+  };
+  if (keyBuf.length) {
+    const kb = Buffer.alloc(64); keyBuf.copy(kb);
+    if (!msg.length) blocks.push({ buf: kb, t: 64, last: true });
+    else { blocks.push({ buf: kb, t: 64, last: false }); addData(64); }
+  } else addData(0);
+  const h = new Uint32Array(B2_IV);
+  h[0] = (h[0] ^ 0x01010000 ^ (keyBuf.length << 8) ^ outLen) >>> 0;
+  for (const { buf, t, last } of blocks) {
+    const v = new Uint32Array(16); const m = new Uint32Array(16);
+    for (let i = 0; i < 16; i++) m[i] = buf.readUInt32LE(i * 4) >>> 0;
+    for (let i = 0; i < 8; i++) { v[i] = h[i]; v[i + 8] = B2_IV[i]; }
+    v[12] ^= t >>> 0;
+    if (last) v[14] = (~v[14]) >>> 0;
+    const G = (a, b, c, d, x, y) => {
+      v[a] = (v[a] + v[b] + x) >>> 0; v[d] = ror32(v[d] ^ v[a], 16);
+      v[c] = (v[c] + v[d]) >>> 0; v[b] = ror32(v[b] ^ v[c], 12);
+      v[a] = (v[a] + v[b] + y) >>> 0; v[d] = ror32(v[d] ^ v[a], 8);
+      v[c] = (v[c] + v[d]) >>> 0; v[b] = ror32(v[b] ^ v[c], 7);
+    };
+    for (let r = 0; r < 10; r++) {
+      const s = B2_SIGMA[r];
+      G(0, 4, 8, 12, m[s[0]], m[s[1]]); G(1, 5, 9, 13, m[s[2]], m[s[3]]);
+      G(2, 6, 10, 14, m[s[4]], m[s[5]]); G(3, 7, 11, 15, m[s[6]], m[s[7]]);
+      G(0, 5, 10, 15, m[s[8]], m[s[9]]); G(1, 6, 11, 12, m[s[10]], m[s[11]]);
+      G(2, 7, 8, 13, m[s[12]], m[s[13]]); G(3, 4, 9, 14, m[s[14]], m[s[15]]);
+    }
+    for (let i = 0; i < 8; i++) h[i] = (h[i] ^ v[i] ^ v[i + 8]) >>> 0;
+  }
+  const full = Buffer.alloc(32);
+  for (let i = 0; i < 8; i++) full.writeUInt32LE(h[i] >>> 0, i * 4);
+  return Buffer.from(full.subarray(0, outLen));
+}
+const wgMac = (k, d) => wgBlake2s(d, 16, k);
+const rol32 = (x, n) => (((x << n) | (x >>> (32 - n)))) >>> 0;
+function wgHchacha(key, nonce16) {
+  const st = new Uint32Array(16);
+  [0x61707865, 0x3320646e, 0x79622d32, 0x6b206574].forEach((v, i) => { st[i] = v; });
+  for (let i = 0; i < 8; i++) st[4 + i] = key.readUInt32LE(i * 4) >>> 0;
+  for (let i = 0; i < 4; i++) st[12 + i] = nonce16.readUInt32LE(i * 4) >>> 0;
+  const qr = (a, b, c, d) => {
+    st[a] = (st[a] + st[b]) >>> 0; st[d] = rol32(st[d] ^ st[a], 16);
+    st[c] = (st[c] + st[d]) >>> 0; st[b] = rol32(st[b] ^ st[c], 12);
+    st[a] = (st[a] + st[b]) >>> 0; st[d] = rol32(st[d] ^ st[a], 8);
+    st[c] = (st[c] + st[d]) >>> 0; st[b] = rol32(st[b] ^ st[c], 7);
+  };
+  for (let r = 0; r < 10; r++) {
+    qr(0, 4, 8, 12); qr(1, 5, 9, 13); qr(2, 6, 10, 14); qr(3, 7, 11, 15);
+    qr(0, 5, 10, 15); qr(1, 6, 11, 12); qr(2, 7, 8, 13); qr(3, 4, 9, 14);
+  }
+  const out = Buffer.alloc(32);
+  [0, 1, 2, 3, 12, 13, 14, 15].forEach((idx, i) => out.writeUInt32LE(st[idx] >>> 0, i * 4));
+  return out;
+}
+function wgAeadEnc(key, plain, aad) {
+  const c = createCipheriv('chacha20-poly1305', key, Buffer.alloc(12), { authTagLength: 16 });
+  c.setAAD(Buffer.from(aad ?? []));
+  return Buffer.concat([c.update(Buffer.from(plain ?? [])), c.final(), c.getAuthTag()]);
+}
+function wgXaeadDec(key, nonce24, sealed, aad) {
+  const sub = wgHchacha(key, Buffer.from(nonce24).subarray(0, 16));
+  const n12 = Buffer.concat([Buffer.alloc(4), Buffer.from(nonce24).subarray(16, 24)]);
+  const s = Buffer.from(sealed);
+  const d = createDecipheriv('chacha20-poly1305', sub, n12, { authTagLength: 16 });
+  d.setAAD(Buffer.from(aad ?? []));
+  d.setAuthTag(s.subarray(s.length - 16));
+  return Buffer.concat([d.update(s.subarray(0, s.length - 16)), d.final()]);
+}
+const wgPubObj = (raw) => createPublicKey({ key: { kty: 'OKP', crv: 'X25519', x: Buffer.from(raw).toString('base64url') }, format: 'jwk' });
+const wgDh = (privObj, rawPeer) => diffieHellman({ privateKey: privObj, publicKey: wgPubObj(rawPeer) });
+const wgMix = (ck, ikm) => { const temp = wgHmac(ck, ikm); return { temp, ck: wgHmac(temp, Buffer.from([1])) }; };
+let wgTsTick = 0;
+function wgTai64n() {
+  const now = Date.now();
+  let sec = Math.floor(now / 1000);
+  let nanos = (now % 1000) * 1e6 + wgTsTick * 1000003; wgTsTick++;
+  if (nanos >= 1e9) { sec += Math.floor(nanos / 1e9); nanos %= 1e9; }
+  const out = Buffer.alloc(12);
+  out.writeBigUInt64BE(4611686018427387914n + BigInt(sec), 0);
+  out.writeUInt32BE(nanos >>> 0, 8);
+  return out;
+}
+function wgBuildInitiation(wgKeys, { cookie = null, senderIndex = 0x243f6a88 } = {}) {
+  const serverPub = Buffer.from(wgKeys.serverPubB64, 'base64');
+  const clientPrivRaw = Buffer.from(wgKeys.clientPrivB64, 'base64');
+  const clientPub = Buffer.from(wgKeys.clientPubB64, 'base64');
+  const clientPriv = createPrivateKey({
+    key: { kty: 'OKP', crv: 'X25519', d: clientPrivRaw.toString('base64url'), x: clientPub.toString('base64url') }, format: 'jwk',
+  });
+  const eph = generateKeyPairSync('x25519');
+  const ephPub = Buffer.from(eph.publicKey.export({ format: 'jwk' }).x, 'base64url');
+  let ck = wgHash(WG_CONSTRUCTION);
+  let h = wgHash(Buffer.concat([wgHash(Buffer.concat([ck, WG_IDENTIFIER])), serverPub]));
+  h = wgHash(Buffer.concat([h, ephPub]));
+  let step = wgMix(ck, ephPub); ck = step.ck;
+  step = wgMix(ck, wgDh(eph.privateKey, serverPub)); ck = step.ck;
+  const key1 = wgHmac(step.temp, Buffer.concat([ck, Buffer.from([2])]));
+  const encStatic = wgAeadEnc(key1, clientPub, h);
+  h = wgHash(Buffer.concat([h, encStatic]));
+  step = wgMix(ck, wgDh(clientPriv, serverPub)); ck = step.ck;
+  const key2 = wgHmac(step.temp, Buffer.concat([ck, Buffer.from([2])]));
+  const encTs = wgAeadEnc(key2, wgTai64n(), h);
+  const out = Buffer.alloc(148);
+  out[0] = 1; out.writeUInt32LE(senderIndex >>> 0, 4);
+  ephPub.copy(out, 8); encStatic.copy(out, 40); encTs.copy(out, 88);
+  const mac1 = wgMac(wgHash(Buffer.concat([Buffer.from('mac1----'), serverPub])), out.subarray(0, 116));
+  mac1.copy(out, 116);
+  if (cookie) wgMac(cookie, out.subarray(0, 132)).copy(out, 132);
+  return { packet: Buffer.from(out), mac1, senderIndex };
+}
+await section('wireguard', async () => {
+  const keys = wireguardKeys(world);
+  V.wgServerPub = keys.serverPubB64; V.wgClientPub = keys.clientPubB64;
+  const fmt = (b64) => /^[A-Za-z0-9+/]{43}=$/.test(b64 || '') && Buffer.from(b64, 'base64').length === 32;
+  check(fmt(keys.serverPubB64) && fmt(keys.clientPubB64) && fmt(keys.client2PubB64),
+    'wireguardKeys pubkeys are 44-char b64 / 32 bytes',
+    `serverPub=${keys.serverPubB64} clientPub=${keys.clientPubB64}`, 'src/net/wireguard.js:485');
+  const garbage = Buffer.alloc(148, 0xaa); garbage[0] = 1;
+  const g = await udpOnce(ports.wireguard, garbage, 1800);
+  check(g.msg === null, 'wireguard garbage 148B datagram gets silence',
+    `bytes=${g.msg?.length || 0} afterMs=${g.ms} (expected no reply; MAC1 gate)`, 'src/net/wireguard.js:1203');
+  const senderIndex = 0x243f6a88;
+  let built = wgBuildInitiation(keys, { senderIndex });
+  let r = await udpOnce(ports.wireguard, built.packet, 4000);
+  let via = 'direct';
+  if (r.msg && r.msg[0] === 3) {
+    via = 'cookie';
+    const serverPub = Buffer.from(keys.serverPubB64, 'base64');
+    const cookieKey = wgHash(Buffer.concat([Buffer.from('cookie--'), serverPub]));
+    let cookie = null;
+    try { cookie = wgXaeadDec(cookieKey, r.msg.subarray(8, 32), r.msg.subarray(32, 64), built.mac1); } catch { cookie = null; }
+    if (cookie) {
+      built = wgBuildInitiation(keys, { cookie, senderIndex });
+      r = await udpOnce(ports.wireguard, built.packet, 4000);
+    }
+  }
+  const okResp = r.msg && r.msg[0] === 2 && r.msg.length === 92 && r.msg.readUInt32LE(8) === senderIndex;
+  check(!!okResp, 'wireguard planted-key initiation gets HandshakeResponse type 2 (or CookieReply type 3 then type 2)',
+    `via=${via} replyType=${r.msg ? r.msg[0] : 'none'} len=${r.msg?.length || 0} receiverIndex=${r.msg && r.msg.length >= 12 ? `0x${r.msg.readUInt32LE(8).toString(16)}` : 'none'} senderIndex=0x${senderIndex.toString(16)} ms=${r.ms}`, 'src/net/wireguard.js:1196');
+});
+
 // --- proxy-decoy (canary must see nothing) ---
 await section('proxy-decoy', async () => {
   const canary = await new Promise((resolve) => {
@@ -1477,6 +1773,12 @@ await section('restart-identities', async () => {
       boot2Values.mysqlSalt = mysqlParseHandshake(hsPkt.payload).salt.toString('hex');
       cc.destroy();
     }
+    // wireguard keys after restart (same world derivation as boot 1)
+    try {
+      const k2 = wireguardKeys(b2.world);
+      boot2Values.wgServerPub = k2.serverPubB64;
+      boot2Values.wgClientPub = k2.clientPubB64;
+    } catch (e) { boot2Values.wgErr = e.message; }
   } finally {
     await b2.app.close();
   }
@@ -1494,6 +1796,9 @@ await section('restart-identities', async () => {
   }
   check(boot2Values.mysqlSalt !== V.mysqlSalt1, 'mysql salt changes across restarts (recorded; per-connection random is real-server behaviour)',
     `boot1=${(V.mysqlSalt1 || '').slice(0, 16)}... boot2=${(boot2Values.mysqlSalt || '').slice(0, 16)}... boot1conn2=${(V.mysqlSalt1b || '').slice(0, 16)}...`, 'src/net/mysql.js');
+  check(!!V.wgServerPub && boot2Values.wgServerPub === V.wgServerPub && boot2Values.wgClientPub === V.wgClientPub,
+    'same secret -> same wireguardKeys across restarts',
+    `boot1Server=${V.wgServerPub || '(none)'} boot2Server=${boot2Values.wgServerPub || boot2Values.wgErr || '(none)'} boot1Client=${V.wgClientPub || '(none)'} boot2Client=${boot2Values.wgClientPub || '(none)'}`, 'src/net/wireguard.js:485');
 });
 
 // ------------------------------------------------------------------- audit --
