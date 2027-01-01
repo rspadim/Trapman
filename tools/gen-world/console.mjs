@@ -22,7 +22,7 @@ const USAGE = `usage:
   node tools/gen-world/console.mjs                 interactive menu (TTY only)
   node tools/gen-world/console.mjs --list          show detected harnesses
   node tools/gen-world/console.mjs --harness <name> [--model <m>] [--dry-run]
-      [--candidates <path>] [--out <path>] [--timeout <seconds>]
+      [--candidates <path>] [--out <path>] [--timeout <seconds>] [--rounds <n>]
       [--command "<template>"]                     run one harness non-interactively`;
 
 function loadTemplates() {
@@ -82,15 +82,18 @@ async function interactive(detected) {
     const harness = detected[idx];
     if (!harness?.found) throw new Error('invalid selection');
     const model = (await rl.question('Model (blank = harness default): ')).trim() || null;
+    const roundsRaw = (await rl.question('Generate/audit/fix rounds [3]: ')).trim();
+    const rounds = roundsRaw ? Number(roundsRaw) : 3;
+    if (!Number.isInteger(rounds) || rounds < 1) throw new Error('rounds must be a positive integer');
     const confirm = (await rl.question('Run it now? [Y/n]: ')).trim().toLowerCase();
     if (confirm === 'n' || confirm === 'no') return { cancelled: true };
-    return { harness, model };
+    return { harness, model, rounds };
   } finally { rl.close(); }
 }
 
 async function main() {
   const argv = process.argv.slice(2);
-  const opt = { list: false, harness: null, model: null, dryRun: false, command: null, timeout: 600,
+  const opt = { list: false, harness: null, model: null, dryRun: false, command: null, timeout: 600, rounds: 3,
     candidates: 'tools/gen-world/candidates.json', out: 'tools/gen-world/world-corpus.json' };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -100,12 +103,14 @@ async function main() {
     else if (a === '--candidates') opt.candidates = argv[++i];
     else if (a === '--out') opt.out = argv[++i];
     else if (a === '--timeout') opt.timeout = Number(argv[++i]);
+    else if (a === '--rounds') opt.rounds = Number(argv[++i]);
     else if (a === '--command') opt.command = argv[++i];
     else if (a === '--dry-run') opt.dryRun = true;
     else if (a === '--help' || a === '-h') { console.log(USAGE); return; }
     else { console.error(`gen-world console: unknown argument ${a}\n${USAGE}`); process.exit(2); }
   }
   if (!Number.isFinite(opt.timeout) || opt.timeout <= 0) { console.error('gen-world console: --timeout must be a positive number'); process.exit(2); }
+  if (!Number.isInteger(opt.rounds) || opt.rounds < 1) { console.error('gen-world console: --rounds must be a positive integer'); process.exit(2); }
 
   let templates = loadTemplates();
   if (opt.command) {
@@ -127,7 +132,7 @@ async function main() {
   } else if (process.stdin.isTTY) {
     const choice = await interactive(detected);
     if (!choice || choice.cancelled) { console.log('gen-world console: cancelled'); return; }
-    harness = choice.harness; model = choice.model;
+    harness = choice.harness; model = choice.model; opt.rounds = choice.rounds || opt.rounds;
   } else {
     console.log(USAGE);
     console.log('\nDetected harnesses:');
@@ -137,25 +142,38 @@ async function main() {
 
   const candidatesAbs = resolve(ROOT, opt.candidates);
   const prompt = `Read and follow tools/gen-world/RUNBOOK.md exactly. Write the JSON candidates to ${opt.candidates} (relative paths are fine). Then run: node tools/gen-world/validate.mjs ${opt.candidates} and fix errors until it prints OK (max 5 rounds). Touch no other file.`;
-  const runArgv = buildArgv(harness, model, prompt);
   console.log(`\nHarness: ${harness.name}${model ? ` (model: ${model})` : ''}`);
-  console.log(`Command: ${runArgv.join(' ')}`);
-  if (opt.dryRun) { console.log('\nDry run: nothing executed.'); return; }
-
-  const code = await runArgv(runArgv, opt.timeout * 1000);
-  if (code !== 0) { console.error(`gen-world console: harness exited with code ${code}`); process.exit(1); }
-  if (!existsSync(candidatesAbs)) { console.error(`gen-world console: harness finished but ${opt.candidates} does not exist`); process.exit(1); }
-
-  let bundle;
-  try { bundle = JSON.parse(readFileSync(candidatesAbs, 'utf8')); }
-  catch (e) { console.error(`gen-world console: candidates are not valid JSON: ${e.message}`); process.exit(1); }
-  const errors = validate(bundle);
-  if (errors.length) {
-    console.error(`gen-world console: INVALID candidates (${errors.length} errors) — fix ${opt.candidates} and re-run generate`);
-    for (const e of errors) console.error(`  - ${e}`);
-    process.exit(1);
+  // Generate -> audit -> fix loop: each round the harness (re)writes the
+  // candidates, this console audits them with validate(), and failures are
+  // sent back to the harness with the exact errors until valid or rounds run out.
+  let bundle = null, lastErrors = [];
+  for (let round = 1; round <= opt.rounds; round++) {
+    const roundPrompt = round === 1 ? prompt
+      : `${prompt} Round ${round} of ${opt.rounds}: the previous candidates failed the audit. Errors: ${lastErrors.join('; ')}. Fix the candidates file (keep everything valid unchanged), re-run the validator until it prints OK. Touch no other file.`;
+    const cmdArgv = buildArgv(harness, model, roundPrompt);
+    console.log(`\n--- generate/audit/fix round ${round}/${opt.rounds} ---`);
+    console.log(`Command: ${cmdArgv.join(' ')}`);
+    if (opt.dryRun) { console.log('\nDry run: nothing executed.'); return; }
+    const code = await runArgv(cmdArgv, opt.timeout * 1000);
+    if (code !== 0) {
+      lastErrors = [`harness exited with code ${code}`];
+      console.error(`gen-world console: round ${round} harness failed (${code})`);
+      continue;
+    }
+    if (!existsSync(candidatesAbs)) {
+      lastErrors = [`candidates file ${opt.candidates} was not created`];
+      console.error(`gen-world console: round ${round} produced no candidates file`);
+      continue;
+    }
+    try { bundle = JSON.parse(readFileSync(candidatesAbs, 'utf8')); }
+    catch (e) { lastErrors = [`candidates are not valid JSON: ${e.message}`]; bundle = null; }
+    if (bundle) lastErrors = validate(bundle);
+    if (!lastErrors.length) { console.log(`Candidates valid (round ${round}/${opt.rounds}): ${summary(bundle)}`); break; }
+    if (round < opt.rounds) console.error(`gen-world console: round ${round} audit failed (${lastErrors.length} errors), sending back for fixes...`);
+    for (const e of lastErrors) console.error(`  - ${e}`);
+    bundle = null;
   }
-  console.log(`\nCandidates valid: ${summary(bundle)}`);
+  if (!bundle) { console.error(`gen-world console: no valid candidates after ${opt.rounds} rounds`); process.exit(1); }
   const gen = spawn(process.execPath, [resolve(HERE, 'generate.mjs'), '--input', candidatesAbs, '--out', resolve(ROOT, opt.out)],
     { cwd: ROOT, shell: false, stdio: 'inherit' });
   const genCode = await new Promise((r) => { gen.on('close', (c) => r(c ?? 1)); gen.on('error', () => r(1)); });

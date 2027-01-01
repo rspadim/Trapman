@@ -44,6 +44,9 @@ Rules (the validator enforces all of them):
 4. If it prints errors, fix the JSON and repeat. Maximum 5 rounds.
 5. Stop when it prints `OK`. Reply with a one-line summary (company name,
    counts). Do not print the whole JSON.
+6. The console audits again after your round. If your prompt says you are in
+   round 2+, it lists the exact audit errors: fix only those, keep everything
+   valid unchanged, re-run the validator, and stop at `OK`.
 
 ## Constraints
 

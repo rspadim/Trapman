@@ -60,9 +60,11 @@ node tools/gen-world/console.mjs --harness claude --dry-run       # print the co
 node tools/gen-world/console.mjs --command "myagent run"          # custom template
 ```
 
-Flow: harness writes `candidates.json` following the runbook and iterates
-`validate.mjs` itself; the console re-validates, then runs `generate.mjs`
-into the corpus. Review the corpus by hand before promoting it.
+Flow: the console runs a generate -> audit -> fix loop for up to `--rounds`
+rounds (default 3): the harness writes `candidates.json` following the
+runbook, the console audits it with `validate.mjs`, and failures go back to
+the harness with the exact errors. On success it runs `generate.mjs` into
+the corpus. Review the corpus by hand before promoting it.
 
 ## Why not generate at runtime?
 
