@@ -769,7 +769,13 @@ const descriptor = {
       try { if (typeof ctx.mark === 'function') return ctx.mark(v); } catch { /* below */ }
       try { return `[hidden:${W.hex(10, 'censor', String(v))}]`; } catch { return '[hidden:tds]'; }
     };
-    const censorText = (s) => { try { return typeof ctx.censor?.text === 'function' ? ctx.censor.text(s) : String(s); } catch { return String(s); } };
+    const censorText = (s, login = false) => {
+      let hasCensor = false;
+      try {
+        if (typeof ctx.censor?.text === 'function') { hasCensor = true; return ctx.censor.text(s, login); }
+      } catch { if (hasCensor) return markOf(s); }
+      return String(s);
+    };
     function emitTo(ev) {
       try {
         if (typeof ctx.emit === 'function') return void ctx.emit(ev);
@@ -1025,7 +1031,7 @@ const descriptor = {
       const accepted = result === 'accept';
       emitTo(baseEvent(session, 'tds_login', {
         method: 'AUTH', path: '/tds/login', status: accepted ? 200 : 401, auth: accepted,
-        user: session.user, rawUser: session.rawUser, domain: session.domain,
+        user: censorText(session.user, true), rawUser: censorText(session.rawUser, true), domain: session.domain,
         credMark: passwordMark, passwordLen: password.length, passwordMark,
         app: cleanText(login.appName), cltInt: cleanText(login.cltIntName),
         host: cleanText(login.hostName), database: requestedDb,
@@ -1039,7 +1045,7 @@ const descriptor = {
       captureTo({
         ts: Date.now(), rid: (() => { try { return W.hex(12, 'tds-rid', session.sid, session.counter); } catch { return session.sid; } })(),
         sid: session.sid, ip: session.clientKey, port, conn: session.counter, proto: 'tds', kind: 'tds_login',
-        user: session.rawUser, credMark: passwordMark, authMode, result,
+        user: censorText(session.rawUser, true), credMark: passwordMark, authMode, result,
       });
 
       if (!accepted) {
@@ -1070,14 +1076,14 @@ const descriptor = {
       const sql500 = trunc(String(sqlText ?? ''), 500);
       emitTo(baseEvent(session, 'tds_query', {
         method: 'QUERY', path: '/tds/query',
-        user: session.rawUser, database: session.sessionDb,
+        user: censorText(session.rawUser, true), database: session.sessionDb,
         sql: sql500, sqlTruncated500: sql500, source, answer: info.answer,
         ...(info.error ? { errorNumber: info.error.number } : {}),
       }));
       captureTo({
         ts: Date.now(), rid: (() => { try { return W.hex(12, 'tds-rid', session.sid, session.counter); } catch { return session.sid; } })(),
         sid: session.sid, ip: session.clientKey, port, conn: session.counter, proto: 'tds', kind: 'tds_query',
-        user: session.rawUser, database: session.sessionDb,
+        user: censorText(session.rawUser, true), database: session.sessionDb,
         sql: censorText(sql500), source, answer: info.answer,
       });
     }
