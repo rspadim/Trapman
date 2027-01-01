@@ -49,6 +49,16 @@ services:
       - "${HP_BIND:-127.0.0.1}:${HP_PORT_PGSQL:-15432}:5432"
       - "${HP_BIND:-127.0.0.1}:${HP_PORT_TDS:-11433}:1433"
       - "${HP_BIND:-127.0.0.1}:${HP_PORT_REDIS:-16379}:6379"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_FTP:-21021}:21"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_NNTP:-1119}:119"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_WHOIS:-1043}:43"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_FINGER:-1079}:79"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_GOPHER:-1070}:70"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_IDENT:-1113}:113"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_TFTP:-6969}:69/udp"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_LDAP:-1389}:389"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_SOCKS:-11080}:1080"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_HTTP_PROXY:-13128}:3128"
 
   # Tests/commands without installing Node on the host:
   #   docker compose run --rm dev npm test
