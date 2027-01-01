@@ -188,6 +188,14 @@ test('security regressions: cert injection, stream-to-app, upstream port pin, up
   assert.ok(errors.length > 0);
 });
 
+test('gen-proxy refuses to write into the repo root (non-interference with the main stack)', () => {
+  const before = readFileSync(join(ROOT, 'compose.yml'), 'utf8');
+  const res = spawnSync(process.execPath, [GEN, '--input', EXAMPLE, '--out-dir', ROOT, '--force'], { encoding: 'utf8', cwd: ROOT });
+  assert.notEqual(res.status, 0);
+  assert.match(res.stderr, /repo root|main stack/);
+  assert.equal(readFileSync(join(ROOT, 'compose.yml'), 'utf8'), before);
+});
+
 test('correctness regressions: default-80 collision and long server names', () => {
   const empty = clone();
   empty.routes = [];

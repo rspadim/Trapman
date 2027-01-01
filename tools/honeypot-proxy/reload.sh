@@ -39,6 +39,11 @@ if [[ -n "${SVC}" && "${SVC}" != "frontend" ]]; then
   echo "reload.sh: container ${CID} is service '${SVC}', not 'frontend' — refusing" >&2
   exit 1
 fi
+PROJ="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "${CID}" 2>/dev/null || true)"
+if [[ -n "${PROJ}" && "${PROJ}" != "honeypot-proxy" ]]; then
+  echo "reload.sh: container ${CID} belongs to compose project '${PROJ}', not 'honeypot-proxy' — refusing" >&2
+  exit 1
+fi
 
 SHA_BEFORE="$(docker exec "${CID}" sha256sum /etc/nginx/nginx.conf | awk '{print $1}')"
 if ! docker exec "${CID}" nginx -t; then

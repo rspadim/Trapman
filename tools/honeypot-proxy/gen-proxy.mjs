@@ -311,6 +311,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     }
   }
   if (!input) { console.error(`gen-proxy: ${USAGE_G}`); process.exit(2); }
+  // Non-interference guard: never write into the honeypot-machine root
+  // (its compose.yml belongs to the main stack, not to this bundle).
+  if (resolve(outDir) === resolve(HERE, '../..')) {
+    console.error('gen-proxy: refusing --out-dir at the honeypot-machine repo root (would clobber the main stack compose.yml); pick a subdirectory');
+    process.exit(2);
+  }
   try {
     const spec = JSON.parse(readFileSync(input, 'utf8'));
     const opts = {};
