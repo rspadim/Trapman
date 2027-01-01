@@ -156,6 +156,7 @@ export function validateRoutes(spec, opts) {
   if (spec.decoyPorts !== undefined && !Array.isArray(spec.decoyPorts)) errors.push('decoyPorts: must be an array');
   if (decoyPorts.length > 500) errors.push('decoyPorts: at most 500 entries');
   const frontendPorts = new Set([...httpListens, ...seenStreams.keys()]);
+  if (!frontendPorts.size) frontendPorts.add(80); // renderer publishes a default 80 even with no routes/streams
   const seenDecoy = new Map();
   for (const [i, p] of decoyPorts.entries()) {
     const at = `decoyPorts[${i}]`;

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { validateRoutes } from '../tools/honeypot-proxy/validate-routes.mjs';
 import { renderProxy } from '../tools/honeypot-proxy/gen-proxy.mjs';
@@ -92,6 +92,9 @@ test('renderProxy is deterministic and contains real, decoy, stream and default 
   // stream block
   assert.match(a.nginx, /stream \{[\s\S]*upstream v_stream_22 \{[\s\S]*?server honeypot:22 resolve;/);
   assert.match(a.nginx, /stream \{[\s\S]*listen 22;[\s\S]*proxy_pass v_stream_22;/);
+  assert.match(a.nginx, /proxy_set_header Host www\.example\.com;/);
+  assert.match(a.nginx, /server_tokens off;/);
+  assert.match(a.compose, /TRAP_TRUST_PROXY: "1"/);
   // explicit default server first on port 80, defaulting to the decoy
   assert.match(a.nginx, /listen 80 default_server;/);
   assert.match(a.nginx, /server_name _;/);
@@ -124,7 +127,7 @@ test('gen-proxy CLI renders both files and writes nothing on an invalid spec', (
   assert.equal(ok.status, 0, ok.stderr);
   assert.ok(existsSync(join(dir, 'out', 'compose.yml')));
   assert.ok(existsSync(join(dir, 'out', 'nginx.conf')));
-  const expected = renderProxy(example());
+  const expected = renderProxy(example(), { buildContext: relative(join(dir, 'out'), ROOT).replace(/[\\/]+$/, '').replace(/\\/g, '/') || '.' });
   assert.equal(readFileSync(join(dir, 'out', 'compose.yml'), 'utf8'), expected.compose);
   assert.equal(readFileSync(join(dir, 'out', 'nginx.conf'), 'utf8'), expected.nginx);
 
@@ -183,4 +186,17 @@ test('security regressions: cert injection, stream-to-app, upstream port pin, up
   let errors;
   assert.doesNotThrow(() => { errors = validateRoutes(wrongTypes); });
   assert.ok(errors.length > 0);
+});
+
+test('correctness regressions: default-80 collision and long server names', () => {
+  const empty = clone();
+  empty.routes = [];
+  empty.streams = [];
+  empty.decoyPorts = [{ hostPort: 80, containerPort: 8080, proto: 'tcp' }];
+  assert.ok(validateRoutes(empty).some((e) => e.includes('collides with a frontend published port')), validateRoutes(empty).join('; '));
+
+  const long = clone();
+  long.routes = [{ serverName: `${'a'.repeat(70)}.example.com`, kind: 'decoy', listen: 80, upstream: 'honeypot:8088' }];
+  const { nginx } = renderProxy(long);
+  assert.match(nginx, /server_names_hash_bucket_size 128;/);
 });

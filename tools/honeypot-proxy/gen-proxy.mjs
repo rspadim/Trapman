@@ -3,8 +3,8 @@
 // compose.yml (frontend + placeholder app + honeypot). The operator (or
 // an LLM) proposes routes.json; this file renders the conf/YAML —
 // generated deployment files are never free-form. See README.md.
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { dirname, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { effectiveListen, summary, validateRoutes } from './validate-routes.mjs';
 
@@ -33,9 +33,11 @@ function upstreamName(route) {
   return `v_${clean}_${effectiveListen(route)}`;
 }
 
-function headerLines(kind, tls) {
+function headerLines(kind, tls, mazeHost) {
   const lines = [
-    'proxy_set_header Host $host;',
+    // Decoy vhosts rewrite Host to the maze's www name: arbitrary decoy
+    // subdomains (old.*) are not valid maze hosts and would 404.
+    `proxy_set_header Host ${kind === 'decoy' && mazeHost ? mazeHost : '$host'};`,
     'proxy_set_header X-Real-IP $remote_addr;',
     'proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;',
   ];
@@ -47,10 +49,10 @@ function tuningLines(kind) {
   return kind === 'real' ? REAL_TUNING : DECOY_TUNING;
 }
 
-function proxyLocation(kind, tls, upstream, indent) {
+function proxyLocation(kind, tls, upstream, indent, mazeHost) {
   return [
     `${indent}proxy_pass http://${upstream};`,
-    ...headerLines(kind, tls).map((l) => `${indent}${l}`),
+    ...headerLines(kind, tls, mazeHost).map((l) => `${indent}${l}`),
     ...tuningLines(kind).map((l) => `${indent}${l}`),
   ];
 }
@@ -96,6 +98,8 @@ function renderNginx(spec) {
     'http {',
     '    access_log /var/log/nginx/access.log;',
     '    error_log /var/log/nginx/error.log warn;',
+    '    server_tokens off;',
+    '    server_names_hash_bucket_size 128;',
     '    resolver 127.0.0.11 valid=30s ipv6=off;',
     '    resolver_timeout 5s;',
     '    limit_conn_zone $binary_remote_addr zone=real_conn:10m;',
@@ -113,6 +117,12 @@ function renderNginx(spec) {
       lines.push(`    upstream v_default_${port} {`, `        zone v_default_${port} 64k;`, '        server honeypot:8088 resolve;', '    }', '');
     }
   }
+  const defaultMazeHost = (() => {
+    const anyName = routes.find((r) => r.serverName)?.serverName;
+    if (!anyName) return 'www.example.com';
+    const parts = anyName.split('.');
+    return parts.length > 1 ? `www.${parts.slice(1).join('.')}` : anyName;
+  })();
 
   // Explicit default server per http listen port, rendered first so that
   // unknown hosts can never fall through to the first real vhost.
@@ -127,7 +137,7 @@ function renderNginx(spec) {
     if (defaultAction === '404') {
       lines.push('            return 404;');
     } else {
-      lines.push(...proxyLocation('decoy', false, `v_default_${port}`, '            '));
+      lines.push(...proxyLocation('decoy', false, `v_default_${port}`, '            ', defaultMazeHost));
     }
     lines.push('        }', '    }', '');
   }
@@ -138,7 +148,9 @@ function renderNginx(spec) {
     lines.push(`        server_name ${r.serverName};`);
     if (r.tls) lines.push(`        ssl_certificate     ${r.cert};`, `        ssl_certificate_key ${r.key};`);
     lines.push(`        limit_conn ${r.kind === 'real' ? 'real_conn 50' : 'decoy_conn 5'};`, '');
-    lines.push('        location / {', ...proxyLocation(r.kind, Boolean(r.tls), upstreamName(r), '            '), '        }', '    }', '');
+    const parts = String(r.serverName).split('.');
+    const mazeHost = r.kind === 'decoy' ? (parts.length > 1 ? `www.${parts.slice(1).join('.')}` : r.serverName) : null;
+    lines.push('        location / {', ...proxyLocation(r.kind, Boolean(r.tls), upstreamName(r), '            ', mazeHost), '        }', '    }', '');
   }
 
   lines.push('}');
@@ -149,7 +161,7 @@ function bindPrefix(entry) {
   return entry?.bind === 'loopback' ? '127.0.0.1' : '${HP_BIND:-127.0.0.1}';
 }
 
-function renderCompose(spec) {
+function renderCompose(spec, buildContext = '../../..') {
   const routes = Array.isArray(spec.routes) ? spec.routes : [];
   const streams = Array.isArray(spec.streams) ? spec.streams : [];
   const decoyPorts = Array.isArray(spec.decoyPorts) ? spec.decoyPorts : [];
@@ -192,9 +204,8 @@ function renderCompose(spec) {
     '',
     '  honeypot:',
     '    build:',
-    '      # Repo root from the default out dir (tools/honeypot-proxy/out);',
-    '      # use ../.. when this file sits in tools/honeypot-proxy/ instead.',
-    '      context: ../../..',
+    '      # Repo root, relative to this compose file (computed by the generator).',
+    `      context: ${buildContext}`,
     '    image: honeypot-machine:local',
     '    init: true',
     '    restart: unless-stopped',
@@ -216,6 +227,9 @@ function renderCompose(spec) {
     '    environment:',
     '      TRAP_DATA_DIR: /data',
     '      HP_PROTOCOLS: "all"',
+    '      # The frontend is the only ingress in this bundle and sets XFF;',
+    '      # trusting it keeps real client IPs in honeypot telemetry.',
+    '      TRAP_TRUST_PROXY: "1"',
     '    env_file:',
     '      - path: .env',
     '        required: false',
@@ -248,13 +262,13 @@ export function renderProxy(spec, opts) {
   const errors = validateRoutes(spec, opts);
   if (errors.length) throw new Error(`invalid routing spec:\n${errors.map((e) => `  - ${e}`).join('\n')}`);
   return {
-    compose: renderCompose(spec),
+    compose: renderCompose(spec, opts?.buildContext || '../../..'),
     nginx: renderNginx(spec),
   };
 }
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const USAGE_G = 'usage: node tools/honeypot-proxy/gen-proxy.mjs --input <routes.json> [--out-dir <dir>] [--allowlist a,b,c] [--stream-allow svc:port,...] [--upstream-ports svc:port,...]';
+const USAGE_G = 'usage: node tools/honeypot-proxy/gen-proxy.mjs --input <routes.json> [--out-dir <dir>] [--force] [--allowlist a,b,c] [--stream-allow svc:port,...] [--upstream-ports svc:port,...]';
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const argv = process.argv.slice(2);
@@ -264,6 +278,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   let allowlist = null;
   let streamAllow = null;
   let upstreamPorts = null;
+  let force = false;
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--input') {
       input = argv[++i];
@@ -285,6 +300,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       const value = argv[++i];
       if (!value) { console.error(`gen-proxy: --upstream-ports needs a value\n${USAGE_G}`); process.exit(2); }
       upstreamPorts = value.split(',').map((s) => s.trim()).filter(Boolean);
+    } else if (argv[i] === '--force') {
+      force = true;
     } else if (argv[i].startsWith('-')) {
       console.error(`gen-proxy: unknown flag ${argv[i]}\n${USAGE_G}`); process.exit(2);
     } else if (!input) {
@@ -300,7 +317,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     if (allowlist) opts.allowlist = allowlist;
     if (streamAllow) opts.streamAllow = streamAllow;
     if (upstreamPorts) opts.upstreamPorts = upstreamPorts;
-    const finalOpts = Object.keys(opts).length ? opts : undefined;
+    opts.buildContext = relative(outDir, resolve(HERE, '../..')).replace(/\\/g, '/') || '.';
+    const finalOpts = opts;
     const errors = validateRoutes(spec, finalOpts);
     if (errors.length) {
       console.error(`gen-proxy: INVALID (${errors.length} errors), nothing written:`);
@@ -309,8 +327,18 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     }
     const { compose, nginx } = renderProxy(spec, finalOpts);
     mkdirSync(outDir, { recursive: true });
-    writeFileSync(resolve(outDir, 'compose.yml'), compose);
-    writeFileSync(resolve(outDir, 'nginx.conf'), nginx);
+    const composePath = resolve(outDir, 'compose.yml');
+    const nginxPath = resolve(outDir, 'nginx.conf');
+    if (!force && (existsSync(composePath) || existsSync(nginxPath))) {
+      console.error('gen-proxy: compose.yml/nginx.conf already exist in the out-dir; refusing to overwrite hand edits (pass --force to regenerate)');
+      process.exit(1);
+    }
+    // Write both to temp files first, then rename: a failed render/write
+    // never leaves a half-updated (inconsistent) pair behind.
+    writeFileSync(`${composePath}.tmp`, compose);
+    writeFileSync(`${nginxPath}.tmp`, nginx);
+    renameSync(`${composePath}.tmp`, composePath);
+    renameSync(`${nginxPath}.tmp`, nginxPath);
     console.log(`Wrote ${resolve(outDir, 'compose.yml')} and nginx.conf: ${summary(spec)}`);
     console.log(`Review both files, set HP_BIND in ${resolve(outDir, '.env')}, then: docker compose -f ${resolve(outDir, 'compose.yml')} up -d --build`);
   } catch (e) { console.error(`gen-proxy: ${e.message}`); process.exit(1); }
