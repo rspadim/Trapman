@@ -56,7 +56,11 @@ export async function startApp(cfg, secret, { persist = true } = {}) {
   const censor = makeCensor(world);
   const tarpit = {
     delay: async () => { if (cfg.delayMs > 0) await new Promise((r) => setTimeout(r, 15 + Math.random() * cfg.delayMs)); },
-    after: (ms, fn) => new Promise((r) => setTimeout(() => { fn?.(); r(); }, ms)),
+    // Dual signature: listeners probe after(ms, fn) or after(fn, ms); accept both.
+    after: (a, b) => new Promise((r) => {
+      const [ms, fn] = typeof a === 'function' ? [b, a] : [a, b];
+      setTimeout(() => { if (typeof fn === 'function') fn(); r(); }, Number(ms) || 0);
+    }),
   };
   const emitFor = (name) => (ev) => {
     const e = { ts: Date.now(), proto: name, ...ev };
@@ -66,10 +70,10 @@ export async function startApp(cfg, secret, { persist = true } = {}) {
   };
   const ctxFor = (name) => ({
     cfg, config: cfg, name, world, seed: makeSeed(secret), censor, telemetry, capture,
+    delayMs: cfg.delayMs, idleMs: cfg.net?.idleMs,
     events: { emit: emitFor(name), record: emitFor(name) }, emit: emitFor(name),
     sidFor: (ip) => world.hex(8, 'sid', clientKey(plainIp(ip))),
     clientKey, plainIp,
-    allow: (ip) => cfg.allow.has(plainIp(ip)),
     tarpit, registerInflight: () => {},
     listen: (server, p, host) => listen(server, p ?? 0, host ?? cfg.host),
   });
