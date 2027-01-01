@@ -218,6 +218,10 @@ const ftp = {
     excelEntry.bytes = excelBaitFor({ world: W, entryPath: '/docs/budget-2024.xlsx', filename: 'budget-2024.xlsx', rows: excelRows });
     excelEntry.size = excelEntry.bytes.length;
     files.set('/docs/budget-2024.xlsx', excelEntry);
+    addDir('/hr', 300).restricted = true;
+    addDir('/finance', 300).restricted = true;
+    addFile('/hr/payroll-2024.txt', 'Payroll export - restricted area.\n', 30).restricted = true;
+    addFile('/finance/budget-2024.xlsx', 'restricted', 30).restricted = true;
     addFile('/docs/contacts.txt', contactsText, 30);
     addFile('/docs/notes.txt', notesText, 60);
     for (const d of dirs.keys()) children.set(d, []);
@@ -230,6 +234,15 @@ const ftp = {
     }
     for (const list of children.values()) list.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     const lookup = (path) => dirs.get(path) || files.get(path) || null;
+    const isRestricted = (e) => {
+      if (!e) return false;
+      const parts = e.path.split('/').filter(Boolean);
+      for (let i = 1; i <= parts.length; i++) {
+        const cur = dirs.get('/' + parts.slice(0, i).join('/')) || files.get('/' + parts.slice(0, i).join('/'));
+        if (cur?.restricted) return true;
+      }
+      return false;
+    };
 
     // ---- auth policy ----
     // Precedence: host-supplied authenticate()/credentials/decoy wins, then a
@@ -707,6 +720,11 @@ const ftp = {
           reply(verb, 550, '550 Failed to open directory.\r\n', { arg: eventArg(targetRaw), path: '/ftp', outcome: 'denied' });
           return;
         }
+        if (isRestricted(entry)) {
+          cleanupPasv(true);
+          reply(verb, 550, '550 Permission denied.\r\n', { arg: eventArg(targetRaw), path: '/ftp', outcome: 'denied' });
+          return;
+        }
         let entries;
         if (entry.type === 'dir') {
           entries = [...(children.get(targetPath) || [])];
@@ -746,6 +764,11 @@ const ftp = {
         if (!entry || entry.type !== 'file') {
           cleanupPasv(true);
           reply('RETR', 550, '550 Failed to open file.\r\n', { arg: eventArg(targetRaw), path: '/ftp', outcome: 'denied' });
+          return;
+        }
+        if (isRestricted(entry)) {
+          cleanupPasv(true);
+          reply('RETR', 550, '550 Permission denied.\r\n', { arg: eventArg(targetRaw), path: '/ftp', outcome: 'denied' });
           return;
         }
         const sourceText = (contentStore && entry.docSlug)
@@ -962,6 +985,10 @@ const ftp = {
             reply(verb, 550, '550 Failed to change directory.\r\n', { ...myUser, arg: eventArg(arg), outcome: 'denied' });
             return;
           }
+          if (isRestricted(e)) {
+            reply(verb, 550, '550 Permission denied.\r\n', { ...myUser, arg: eventArg(arg), outcome: 'denied' });
+            return;
+          }
           s.cwd = target;
           reply(verb, 250, '250 Directory successfully changed.\r\n', { ...myUser, arg: eventArg(arg), path: `/ftp${target === '/' ? '' : target}`, outcome: 'ok' });
           return;
@@ -1019,7 +1046,7 @@ const ftp = {
         if (verb === 'MLST') {
           const targetPath = resolvePath(arg || '.');
           const e = lookup(targetPath);
-          if (!e) { reply('MLST', 550, '550 Failed to open file.\r\n', { ...myUser, arg: eventArg(arg), outcome: 'denied' }); return; }
+          if (!e || isRestricted(e)) { reply('MLST', 550, '550 Permission denied.\r\n', { ...myUser, arg: eventArg(arg), outcome: 'denied' }); return; }
           const text = `250-Listing ${targetPath}\r\n ${mlsdLine(e)}\r\n250 End\r\n`;
           reply('MLST', 250, text, { ...myUser, arg: eventArg(arg), path: `/ftp${targetPath}`, outcome: 'ok' });
           return;
@@ -1029,14 +1056,14 @@ const ftp = {
         if (verb === 'SIZE') {
           if (!arg) { reply('SIZE', 501, '501 SIZE requires an argument.\r\n', { ...myUser, outcome: 'malformed' }); return; }
           const e = lookup(resolvePath(arg));
-          if (!e || e.type !== 'file') reply('SIZE', 550, '550 Could not get file size.\r\n', { ...myUser, arg: eventArg(arg), outcome: 'denied' });
+          if (!e || e.type !== 'file' || isRestricted(e)) reply('SIZE', 550, '550 Could not get file size.\r\n', { ...myUser, arg: eventArg(arg), outcome: 'denied' });
           else reply('SIZE', 213, `213 ${effectiveSize(e, s.sid)}\r\n`, { ...myUser, arg: eventArg(arg), path: `/ftp${e.path}`, outcome: 'ok' });
           return;
         }
         if (verb === 'MDTM') {
           if (!arg) { reply('MDTM', 501, '501 MDTM requires an argument.\r\n', { ...myUser, outcome: 'malformed' }); return; }
           const e = lookup(resolvePath(arg));
-          if (!e) reply('MDTM', 550, '550 Could not get modification time.\r\n', { ...myUser, arg: eventArg(arg), outcome: 'denied' });
+          if (!e || isRestricted(e)) reply('MDTM', 550, '550 Could not get modification time.\r\n', { ...myUser, arg: eventArg(arg), outcome: 'denied' });
           else reply('MDTM', 213, `213 ${fmtMdtm(e.mtimeMs)}\r\n`, { ...myUser, arg: eventArg(arg), path: `/ftp${e.path}`, outcome: 'ok' });
           return;
         }

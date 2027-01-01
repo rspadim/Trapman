@@ -191,6 +191,7 @@ export const gopher = {
         info(`Public web entry: ${webEntry(base)}`),
         item('1', 'Company sites', 'sites'),
         item('1', 'Documents', 'docs'),
+        item('3', 'HR records (restricted)', 'restricted'),
         item('1', 'Host directory', 'hosts'),
         item('7', 'Search the archive', 'search'),
         item('0', 'About this server', 'about.txt'),

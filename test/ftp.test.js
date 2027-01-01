@@ -568,3 +568,19 @@ test('TRAP_CONTENTSTORE=1: RETR of a docs file is the store rendering for this s
   assert.equal((await c.reply()).code, 226);
   assert.ok((await data2.text()).includes('vsFTPd 3.0.3'));
 });
+
+test('restricted dirs deny CWD/RETR/LIST/SIZE/MLST with 550', async (t) => {
+  const c = await connectClient();
+  t.after(() => c.destroy());
+  await loginAnon(c);
+  assert.equal((await c.cmd('CWD /hr')).code, 550);
+  assert.equal((await c.cmd('CWD /finance')).code, 550);
+  assert.equal((await c.cmd('SIZE /hr/payroll-2024.txt')).code, 550);
+  assert.equal((await c.cmd('MLST /finance/budget-2024.xlsx')).code, 550);
+  const data = await pasvData(c);
+  t.after(() => data.destroy());
+  assert.equal((await c.cmd('RETR /hr/payroll-2024.txt')).code, 550);
+  const data2 = await pasvData(c);
+  t.after(() => data2.destroy());
+  assert.equal((await c.cmd('LIST /finance')).code, 550);
+});

@@ -513,6 +513,15 @@ function buildShare(W, name, type) {
     }
     const bait = W.pick(BAIT_NAMES, 'smb', 'bait', name);
     add(mkEntry(W, name, '', bait, 'text'));
+    const restrictedDir = mkEntry(W, name, '', 'Restricted', 'dir');
+    restrictedDir.restricted = true;
+    add(restrictedDir);
+    const restrictedFile = mkEntry(W, name, 'Restricted', 'payroll-2024.txt', 'text');
+    restrictedFile.restricted = true;
+    add(restrictedFile);
+    const restrictedExcel = mkEntry(W, name, 'Restricted', 'budget-2024.xlsx', 'excel');
+    restrictedExcel.restricted = true;
+    add(restrictedExcel);
     if (W.chance(0.6, 'smb', 'wg-share', name)) {
       add(mkEntry(W, name, '', 'wg0.conf', 'text'));
       add(mkEntry(W, name, '', 'wg-noc-b.conf', 'text'));
@@ -564,6 +573,15 @@ function listDir(share, dirPath) {
 // WireGuard client configs planted as bait: keys derive from the same
 // secret as the wireguard listener, so importing either file completes a
 // real handshake against it (keys A and B are the two authorized peers).
+function isRestricted(share, entry) {
+  let cur = entry;
+  while (cur) {
+    if (cur.restricted) return true;
+    if (!cur.parent) return false;
+    cur = share.byPath.get(cur.parent.toLowerCase());
+  }
+  return false;
+}
 function wireguardConf(W, which) {
   const k = wireguardKeys(W);
   const priv = which === 'a' ? k.clientPrivB64 : k.client2PrivB64;
@@ -1278,6 +1296,7 @@ const smb = {
       if (!entry) {
         return done((disposition === 1 || disposition === 3) ? ST.OBJECT_NAME_NOT_FOUND : ST.ACCESS_DENIED, null);
       }
+      if (isRestricted(tree.share, entry)) return done(ST.ACCESS_DENIED, null);
       if (disposition === 0x00000000 || disposition === 2 || disposition === 4 || disposition === 5) {
         return done(ST.ACCESS_DENIED, null);
       }
@@ -1632,6 +1651,7 @@ const smb = {
       };
       if (!file) return done(ST.INVALID_HANDLE, null, 0);
       if (!file.entry.isDir) return done(ST.ACCESS_DENIED, null, 0);
+      if (isRestricted(file.tree.share, file.entry)) return done(ST.ACCESS_DENIED, null, 0);
       if (!supported) return done(ST.NOT_SUPPORTED, null, 0);
       let start = 0;
       if (qflags & 0x01) { start = 0; file.scanPos = 0; }

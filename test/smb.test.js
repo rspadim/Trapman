@@ -1492,6 +1492,22 @@ test('drain destroys idle sessions instead of waiting out drainMs', async () => 
   await h.close();
 });
 
+test('restricted dir and files deny CREATE with ACCESS_DENIED', async () => {
+  const share = __internals.shareNames(world)[0];
+  const { c, session } = await authedConn();
+  try {
+    const tree = await treeConnect(c, session, `\\\\${persona.hostShort}\\${share}`, 70);
+    assert.equal(tree.hdr.status, 0);
+    const treeId = tree.hdr.tree;
+    let r = await c.request(msg2(0x0005, createBody('Restricted', { disposition: 1 }), { mid: 71, session, tree: treeId }));
+    assert.equal(parseHdr2(r).status, 0xc0000022, 'restricted dir open denied');
+    r = await c.request(msg2(0x0005, createBody('Restricted\\payroll-2024.txt', { disposition: 1 }), { mid: 72, session, tree: treeId }));
+    assert.equal(parseHdr2(r).status, 0xc0000022, 'restricted file open denied');
+    r = await c.request(msg2(0x0005, createBody('Restricted\\budget-2024.xlsx', { disposition: 1 }), { mid: 73, session, tree: treeId }));
+    assert.equal(parseHdr2(r).status, 0xc0000022, 'restricted excel open denied');
+  } finally { c.destroy(); }
+});
+
 test('TRAP_CONTENTSTORE=1: text entries render from the shared content store', async () => {
   const close1 = await smb.start(ctxFor({ contentStore: true }));
   const c = await Raw.open(close1.port);
