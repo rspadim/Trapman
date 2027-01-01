@@ -121,3 +121,9 @@ $C "printf 'get demo:only-honeypot\r\n' | nc -w 3 memcached 11211"
 ```bash
 docker compose -f deploy/examples/protocols/memcached/compose.yml down -v
 ```
+
+## Evidence (verified live)
+
+- Real: `VERSION 1.6.29`; `set greeting` on connection A → `STORED`, `get greeting` on connection B → `hello` (persists across connections).
+- Honeypot: `VERSION 1.6.22` (fixed example secret), `stats` shows the seeded set (`curr_items 6`), seeded key `deploy:notes` readable, `config:feature:beta-ui` → `off`; SET/GET work and are shared across connections, not disk-persistent.
+- Cross-talk: a key set only on the real side misses (`END`) on the honeypot, and vice versa.

@@ -169,3 +169,11 @@ router in this example; for protocols where one exists, see
 ```bash
 docker compose -f deploy/examples/protocols/mail/compose.yml down -v
 ```
+
+## Evidence (verified live)
+
+- Real roundtrip: user created via API, mail sent over SMTP+AUTH (STARTTLS, `235 OK`), read back verbatim via POP3 `RETR` and IMAP `FETCH` (subject `roundtrip-proof-001`); wrong password refused on SMTP/POP3.
+- Honeypot: EHLO pre-TLS advertises STARTTLS, post-TLS `AUTH PLAIN LOGIN`; POP3 `CAPA` includes `STLS`; IMAP greeting `STARTTLS LOGINDISABLED` pre-TLS; wrong auth → `535 5.7.8` / `-ERR [AUTH]` / `NO [AUTHENTICATIONFAILED]`.
+- Decoy login derived in-process from the fixed example secret (`pia_bergman` / generated password) accepted on all three protocols (POP3 `STAT +OK 438 …`, IMAP `MESSAGES 438`).
+- Certificate: SMTP STARTTLS fingerprint == IMAP STARTTLS fingerprint (`CN=mail.tarnwick.localhost`).
+- Cross-talk: mail submitted to the honeypot never appears in the real mailbox (still exactly 1 message) and vice versa.

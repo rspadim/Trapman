@@ -123,3 +123,10 @@ gets routed where*, not what the real server says.
 ```bash
 docker compose -f deploy/examples/protocols/postgresql-proxy/compose.yml down -v
 ```
+
+## Evidence (verified live)
+
+- `appuser/example-app-pw` @ `appdb` via PgBouncer → real `PostgreSQL 16.8 … x86_64-pc-linux-musl`; `CREATE`/`INSERT`/`SELECT` roundtrip (`1|via-pooler`).
+- `root/password` @ `postgres` via PgBouncer → honeypot `PostgreSQL 17.2 … gcc (Ubuntu 13.3.0…)`; invented `pg_database` rows (`customs_relay`, `pricing_export`).
+- `appuser` wrong password → single `FATAL: password authentication failed`; unknown user → pooler-side refusal (`no such user` in pooler log).
+- Honeypot auth method for the example's fixed secret: MD5 (R code 5), which the MD5-forced real user matches.

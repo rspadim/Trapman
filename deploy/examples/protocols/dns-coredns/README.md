@@ -135,3 +135,12 @@ example's fixed `TRAP_SECRET`; another secret, another address), the
 ```bash
 docker compose -f deploy/examples/protocols/dns-coredns/compose.yml down -v
 ```
+
+## Evidence (verified live)
+
+Through the CoreDNS front on `127.0.0.1:15355` (host client):
+
+1. `www.example.test A` → `192.0.2.10`, NOERROR `aa` (real zone via BIND; `mail` → `192.0.2.20`).
+2. `www.decoy.test A` → honeypot CNAME `decoy.test` + invented A; apex likewise.
+3. `outside.test A` → REFUSED (BIND authoritative-only via root block).
+4. `AXFR decoy.test` (TCP) → REFUSED.

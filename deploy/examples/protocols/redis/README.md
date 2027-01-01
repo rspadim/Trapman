@@ -97,3 +97,10 @@ Detailed in [`tools/mitm/redis/README.md`](../../../../tools/mitm/redis/README.m
 ```bash
 docker compose -f deploy/examples/protocols/redis/compose.yml down -v
 ```
+
+## Evidence (verified live)
+
+- `AUTH` correct (default form and `AUTH appuser …`) via router → real Redis 7.4.2: `PONG`, `SET`/`GET` roundtrip (`real-value` / `app-value`).
+- Wrong AUTH → honeypot: `WRONGPASS`/`NOAUTH`; no-AUTH `PING` → decoy (`reason=no-auth` in router log).
+- Decoy credential for the example's fixed secret: `redis123` accepted by the honeypot leg (`redis_version:7.2.4` vs real `7.4.2`).
+- Router unit tests: 7/7 (pipelined AUTH, HELLO-first RESP3, inline AUTH, garbage, non-AUTH first).

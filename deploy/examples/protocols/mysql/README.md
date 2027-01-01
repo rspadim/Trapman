@@ -51,3 +51,10 @@ and the decoy teaches you nothing.
 ```bash
 docker compose -f deploy/examples/protocols/mysql/compose.yml down -v
 ```
+
+## Evidence (verified live)
+
+- Real (`appuser` correct): `VERSION()` → `8.0.46`, `appdb` present.
+- Honeypot (wrong password): `ERROR 1045 (28000): Access denied` — native shape.
+- Honeypot (seeded weak password, e.g. `root`/`admin123` class): login succeeds into invented databases (`sales`, `appdb`, …), never the real ones.
+- Differential vs MySQL 8.0.46: greeting version differs cosmetically (world-derived); authed bad SQL is byte-identical (`1064 … near 'SELEC BADSQL'`).

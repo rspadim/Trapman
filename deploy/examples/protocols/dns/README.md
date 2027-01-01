@@ -124,3 +124,14 @@ $C @honeypot www.example.test A +edns=1 +noednsnegotiation   # status: BADVERS, 
 ```bash
 docker compose -f deploy/examples/protocols/dns/compose.yml down -v
 ```
+
+## Evidence (verified live)
+
+Same `dig` queries against @real (BIND 9.20.32, `:15354`) and @honeypot (`:15353`):
+
+- `www A`: real `192.0.2.10` (single A) vs honeypot CNAME→apex + invented A (fingerprint, documented).
+- `nope.example.test`: NXDOMAIN + SOA on both.
+- `outside.test`: REFUSED on both.
+- AXFR: refused on both (`Transfer failed`); flags differ in `aa` (cosmetic).
+- ANY over UDP: real answers its 4 records; honeypot truncates post-fix (TC, small answer) — TCP returns its fabricated set.
+- EDNS version 1: BADVERS on both (honeypot fixed this round).

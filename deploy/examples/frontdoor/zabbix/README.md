@@ -114,3 +114,14 @@ by the honeypot image itself, and there is no route in your VLAN
 either. Verify after the split with the same three curls as above,
 plus one negative check: from B, `curl http://192.168.10.50:8080/`
 must time out.
+
+## Evidence (verified live)
+
+The same shape was exercised ad-hoc with a disposable Zabbix stack
+behind a generated front door before this example was versioned:
+
+- `zabbix.example.test` → real Zabbix web: `status=200 hasZabbix=true` through the front door.
+- `old.example.test` and an unmapped host → decoy marker responses; unmapped falls to the default (decoy) server.
+- The generic segmented shape is also covered continuously by
+  `test/frontdoor-integration.test.js` (real/decoy/default routing
+  through generated nginx, Docker-gated).

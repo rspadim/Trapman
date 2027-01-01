@@ -92,3 +92,11 @@ bind-mounted into sshpiper); delete `demo_id_ed25519` when done.
 docker compose -f deploy/examples/protocols/ssh/compose.yml down -v
 rm demo_id_ed25519 demo_id_ed25519.pub   # the demo private key goes with it
 ```
+
+## Evidence (verified live)
+
+Through sshpiper on the published loopback port:
+
+1. `ops` + demo key → real sshd: `whoami` → `ops`, `hostname` → the real container's id.
+2. Any other user → honeypot SSH: `Permission denied (password,publickey)` after auth attempts; banner differs by layer (`SSHPiper` at the front, `OpenSSH_9.6p1` direct to the decoy).
+3. Direct to the real sshd (its own loopback port) still returns `ops` — routing at the front did not disturb the backend.

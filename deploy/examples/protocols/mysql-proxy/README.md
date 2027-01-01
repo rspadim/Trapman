@@ -116,3 +116,10 @@ different front door (e.g. the port-based stream passthrough in
 ```bash
 docker compose -f deploy/examples/protocols/mysql-proxy/compose.yml down -v
 ```
+
+## Evidence (verified live)
+
+- `appuser` + correct password via ProxySQL → real `8.0.46`, `SHOW DATABASES` includes `appdb`.
+- `root` + the instance's seeded decoy password (`letmein` on the verification instance; world-derived, varies by secret) via ProxySQL → honeypot `8.0.40`, invented databases (`metrics`, `billing`, …).
+- `appuser` + wrong password and unknown users → `ERROR 1045` from ProxySQL itself, no backend reached.
+- Images: `mysql:8.0.46@sha256:7dcddc01…`, `proxysql/proxysql:2.7.1@sha256:cd866337…`.

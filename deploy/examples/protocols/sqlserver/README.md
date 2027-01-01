@@ -95,3 +95,10 @@ input never reaches a backend.
 ```bash
 docker compose -f deploy/examples/protocols/sqlserver/compose.yml down -v
 ```
+
+## Evidence (verified live)
+
+- Correct `sa` login through the router → real SQL Server 2022 (RTM-CU16): `Microsoft SQL Server 2022 (RTM-CU16) (KB5048033) - 16.0.4165.4 (X64)`.
+- Wrong `sa` password → honeypot fake: `Microsoft SQL Server 2019 (RTM) - 15.0.2000.5 (X64)` Enterprise (some wrong combinations hit the honeypot's seeded deny instead).
+- Router logs: `decision=real reason=match` / `decision=decoy reason=no-match`; passwords never logged.
+- Unit tests: 5/5 (match→real with verbatim replay, wrong→decoy, SSPI→decoy since the unification fix, garbage→close, encryption-required→close).

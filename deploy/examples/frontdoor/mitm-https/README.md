@@ -87,3 +87,9 @@ docker compose -f deploy/examples/frontdoor/mitm-https/compose.yml down -v
   shows as a handshake failure).
 - Not for naming a real service: the CA minted here must never sign
   names your users actually visit. Decoy names only.
+
+## Evidence (verified live)
+
+- `curl -k https://127.0.0.1:8443/` through mitmproxy → maze response (404 for names outside the fiction, the maze home for its own names).
+- mitmdump log shows the decrypted session: `GET http://honeypot:8088/` with the maze's response status — termination + decryption + forwarding all exercised.
+- Dashboard reachable loopback-only on the example's mapped port while the stack was up; stack removed with `down -v` after verification.

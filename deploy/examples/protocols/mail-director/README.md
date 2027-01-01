@@ -115,3 +115,12 @@ Change the secret and both this password and the seed mailbox change.
 ```sh
 docker compose -f deploy/examples/protocols/mail-director/compose.yml down -v
 ```
+
+## Evidence (verified live)
+
+Via the Dovecot front (`:11443`):
+
+1. `alice` (routed to GreenMail) → `LIST INBOX/Sent/Trash`, `FETCH` returns the seeded message (`Seeded GreenMail mail (alice)`).
+2. `milan.novak` (routed to the honeypot, credentials derived in-process from the fixed secret) → honeypot folders, `FETCH` returns a honeypot letter (`Restart on Sunday`), seed subject absent.
+3. `alice` wrong password → `NO [AUTHENTICATIONFAILED]`.
+4. Direct to GreenMail (`greenmail:3143`) still returns the same seed — fronting did not disturb the real backend.
