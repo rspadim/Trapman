@@ -85,23 +85,7 @@ may need a privileged host or the handler's own permission; the container sets
 
 ## How it works
 
-```mermaid
-flowchart LR
-  classDef visitor fill:#ede9fe,stroke:#7c3aed,stroke-width:2px,color:#4c1d95
-  classDef svc fill:#dbeafe,stroke:#2563eb,stroke-width:1.5px,color:#1e3a8a
-  classDef clue fill:#fef3c7,stroke:#d97706,color:#92400e
-  classDef endless fill:#dcfce7,stroke:#16a34a,stroke-dasharray:5 4,color:#14532d
-
-  V(["🧑 Visitor<br/>agent · script · scanner"]):::visitor
-  V --> W["🌐 Website"]:::svc
-  W -- "a link" --> A["Partner API"]:::svc
-  A -- "a token" --> G["Source hosting"]:::svc
-  G -- "a handover note" --> C["Build server"]:::svc
-  C -- "a key" --> S["Object storage"]:::svc
-  S -- "a login" --> N["Vault · Mail · Databases<br/>SSH · SMB · WireGuard …"]:::svc
-  N -.-> E{{"♾ …and on<br/>every clue opens another kind"}}:::endless
-  E -.-> W
-```
+<p align="center"><img src="docs/diagrams/maze-flow.png" alt="The maze: each clue opens another kind of service, without end" width="100%"></p>
 
 - **Endless but consistent.** Hosts, people, records and tokens are computed from a secret
   (`data/secret`), never stored. The same request always gets the same answer.
@@ -172,29 +156,7 @@ query values are checked in memory and dropped, unless the [full capture](#full-
 
 ## Architecture
 
-```mermaid
-flowchart TB
-  classDef visitor fill:#ede9fe,stroke:#7c3aed,stroke-width:2px,color:#4c1d95
-  classDef front fill:#fef3c7,stroke:#d97706,stroke-width:1.5px,color:#92400e
-  classDef core fill:#dbeafe,stroke:#2563eb,stroke-width:1.5px,color:#1e3a8a
-  classDef proto fill:#e0f2fe,stroke:#0284c7,color:#075985
-  classDef world fill:#dcfce7,stroke:#16a34a,color:#14532d
-  classDef store fill:#ffedd5,stroke:#ea580c,color:#7c2d12
-  classDef dash fill:#fce7f3,stroke:#db2777,color:#831843
-
-  V(["🧑 Visitor"]):::visitor --> F["🚪 Optional front door<br/>nginx stream · PROXY protocol"]:::front
-  F --> T["🌐 HTTP maze · trap.js<br/>rate limit · session · firewall"]:::core
-  F --> N["🔌 24 native listeners · src/net/*<br/>SSH · SMB · databases · mail · WireGuard …"]:::proto
-  T --> M["🌍 World + services<br/>everything computed from the secret"]:::world
-  N --> M
-  N --> S[("🗄 Shared stores<br/>mail · documents · zip bait")]:::store
-  T -.-> E[("📄 data/events.jsonl")]:::store
-  N -.-> E
-  T -. "TRAP_CAPTURE=1" .-> P[("📄 data/capture/")]:::store
-  E --> L["📊 Telemetry<br/>runs · operators · learning · replay"]:::core
-  L --> D["🖥 Dashboard :9091<br/>loopback only · token"]:::dash
-  L -. "TRAP_ADAPT=1" .-> M
-```
+<p align="center"><img src="docs/diagrams/architecture.png" alt="Architecture: visitor, optional front door, HTTP maze and 24 native listeners over one world, feeding telemetry and the dashboard" width="100%"></p>
 
 | Path | What is in it |
 |---|---|
@@ -504,23 +466,7 @@ One honesty note: `deploy/setup.sh` is upstream's script and deploys the maze as
 HTTP only, no native listeners and no front door. That is the right shape for a public server today.
 For the fork's listeners on a public host, use the Docker deployment and the front door above.
 
-```mermaid
-flowchart LR
-  classDef visitor fill:#ede9fe,stroke:#7c3aed,stroke-width:2px,color:#4c1d95
-  classDef svc fill:#dbeafe,stroke:#2563eb,stroke-width:1.5px,color:#1e3a8a
-  classDef clue fill:#fef3c7,stroke:#d97706,color:#92400e
-  classDef endless fill:#dcfce7,stroke:#16a34a,stroke-dasharray:5 4,color:#14532d
-
-  V(["🧑 Visitor<br/>agent · script · scanner"]):::visitor
-  V --> W["🌐 Website"]:::svc
-  W -- "a link" --> A["Partner API"]:::svc
-  A -- "a token" --> G["Source hosting"]:::svc
-  G -- "a handover note" --> C["Build server"]:::svc
-  C -- "a key" --> S["Object storage"]:::svc
-  S -- "a login" --> N["Vault · Mail · Databases<br/>SSH · SMB · WireGuard …"]:::svc
-  N -.-> E{{"♾ …and on<br/>every clue opens another kind"}}:::endless
-  E -.-> W
-```
+<p align="center"><img src="docs/diagrams/cloudflare-deploy.png" alt="Cloudflare deployment: DNS-only records, nginx with a wildcard certificate in front of Trapman, dashboard reachable only by SSH tunnel" width="100%"></p>
 
 ### 1. Before you start
 

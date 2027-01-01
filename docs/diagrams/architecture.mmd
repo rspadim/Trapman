@@ -1,0 +1,21 @@
+flowchart TB
+  classDef visitor fill:#ede9fe,stroke:#7c3aed,stroke-width:2px,color:#4c1d95
+  classDef front fill:#fef3c7,stroke:#d97706,stroke-width:1.5px,color:#92400e
+  classDef core fill:#dbeafe,stroke:#2563eb,stroke-width:1.5px,color:#1e3a8a
+  classDef proto fill:#e0f2fe,stroke:#0284c7,color:#075985
+  classDef world fill:#dcfce7,stroke:#16a34a,color:#14532d
+  classDef store fill:#ffedd5,stroke:#ea580c,color:#7c2d12
+  classDef dash fill:#fce7f3,stroke:#db2777,color:#831843
+
+  V(["🧑 Visitor"]):::visitor --> F["🚪 Optional front door<br/>nginx stream · PROXY protocol"]:::front
+  F --> T["🌐 HTTP maze · trap.js<br/>rate limit · session · firewall"]:::core
+  F --> N["🔌 24 native listeners · src/net/*<br/>SSH · SMB · databases · mail · WireGuard …"]:::proto
+  T --> M["🌍 World + services<br/>everything computed from the secret"]:::world
+  N --> M
+  N --> S[("🗄 Shared stores<br/>mail · documents · zip bait")]:::store
+  T -.-> E[("📄 data/events.jsonl")]:::store
+  N -.-> E
+  T -. "TRAP_CAPTURE=1" .-> P[("📄 data/capture/")]:::store
+  E --> L["📊 Telemetry<br/>runs · operators · learning · replay"]:::core
+  L --> D["🖥 Dashboard :9091<br/>loopback only · token"]:::dash
+  L -. "TRAP_ADAPT=1" .-> M

@@ -1,0 +1,15 @@
+flowchart LR
+  classDef visitor fill:#ede9fe,stroke:#7c3aed,stroke-width:2px,color:#4c1d95
+  classDef cloud fill:#ffedd5,stroke:#ea580c,stroke-width:1.5px,color:#7c2d12
+  classDef edge fill:#fef3c7,stroke:#d97706,stroke-width:1.5px,color:#92400e
+  classDef core fill:#dbeafe,stroke:#2563eb,stroke-width:1.5px,color:#1e3a8a
+  classDef dash fill:#fce7f3,stroke:#db2777,color:#831843
+
+  V(["🧑 Visitor"]):::visitor -. "1 · look up name" .-> CF["☁ Cloudflare DNS<br/>DNS only — grey cloud"]:::cloud
+  V -- "2 · HTTPS *.example.com" --> N
+  subgraph S["🖥 Your server"]
+    direction TB
+    N["nginx :443<br/>wildcard certificate"]:::edge --> T["Trapman<br/>127.0.0.1:8088"]:::core
+    T --- D["Dashboard<br/>127.0.0.1:9091"]:::dash
+  end
+  You(["🧑 You"]):::visitor -- "SSH tunnel" --> D

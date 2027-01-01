@@ -1,0 +1,15 @@
+flowchart LR
+  classDef visitor fill:#ede9fe,stroke:#7c3aed,stroke-width:2px,color:#4c1d95
+  classDef svc fill:#dbeafe,stroke:#2563eb,stroke-width:1.5px,color:#1e3a8a
+  classDef clue fill:#fef3c7,stroke:#d97706,color:#92400e
+  classDef endless fill:#dcfce7,stroke:#16a34a,stroke-dasharray:5 4,color:#14532d
+
+  V(["🧑 Visitor<br/>agent · script · scanner"]):::visitor
+  V --> W["🌐 Website"]:::svc
+  W -- "a link" --> A["Partner API"]:::svc
+  A -- "a token" --> G["Source hosting"]:::svc
+  G -- "a handover note" --> C["Build server"]:::svc
+  C -- "a key" --> S["Object storage"]:::svc
+  S -- "a login" --> N["Vault · Mail · Databases<br/>SSH · SMB · WireGuard …"]:::svc
+  N -.-> E{{"♾ …and on<br/>every clue opens another kind"}}:::endless
+  E -.-> W
