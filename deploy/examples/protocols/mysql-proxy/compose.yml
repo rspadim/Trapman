@@ -1,0 +1,52 @@
+# MySQL auth routing: one public port, two backends decided by ProxySQL user.
+#   docker compose -f deploy/examples/protocols/mysql-proxy/compose.yml up -d --build
+#
+# ProxySQL is the only container on both networks. It terminates client
+# auth against its mysql_users table (proxysql.cnf) and routes by the
+# authenticated frontend user: appuser -> hostgroup 0 (real db),
+# root/admin -> hostgroup 1 (honeypot). The real db and the honeypot
+# publish no ports; only ProxySQL's client port is on loopback.
+
+services:
+  db:
+    image: mysql:8.0.46
+    command: --default-authentication-plugin=mysql_native_password
+    environment:
+      # Placeholder credentials for the local demo — change them.
+      MYSQL_ROOT_PASSWORD: example-root-pw
+      MYSQL_DATABASE: appdb
+      MYSQL_USER: appuser
+      MYSQL_PASSWORD: example-app-pw
+    volumes:
+      - db-data:/var/lib/mysql
+    networks:
+      appnet:
+        aliases: [db]
+
+  honeypot:
+    build:
+      context: ../../../..
+    environment:
+      HP_PROTOCOLS: mysql
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN, CHOWN, SETUID, SETGID]
+    security_opt: ["no-new-privileges:true"]
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: "0"
+    networks: [decoynet]
+
+  proxysql:
+    image: proxysql/proxysql:2.7.1
+    depends_on: [db, honeypot]
+    volumes:
+      - ./proxysql.cnf:/etc/proxysql.cnf:ro
+    networks: [appnet, decoynet]
+    ports:
+      - "127.0.0.1:16033:6033"   # ProxySQL client port; admin 6032 stays unpublished
+
+networks:
+  appnet:
+  decoynet:
+
+volumes:
+  db-data:

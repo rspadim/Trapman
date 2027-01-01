@@ -1,0 +1,71 @@
+# MSSQL (TDS): real SQL Server + honeypot TDS listener behind an
+# auth-based login router (tools/mitm/sqlserver/router.mjs).
+#   docker compose -f deploy/examples/protocols/sqlserver/compose.yml up -d --build
+#
+# Neither backend publishes a port. The only published port is the router's,
+# on loopback. Clients that present a listed credential are spliced to the
+# real server; everyone else lands on the honeypot. See README.md here.
+
+name: mitm-sqlserver-example
+
+services:
+  mssql:
+    # Pinned exact tag; digest verified with docker buildx imagetools inspect:
+    # sha256:45a1a9d13ca5574cf8e0fe4ae73ab77248b66d9c3132ac9658fb6c16dd72a8af
+    image: mcr.microsoft.com/mssql/server:2022-CU16-ubuntu-22.04
+    environment:
+      ACCEPT_EULA: "Y"
+      # Placeholder for the local demo only — meets SQL Server complexity
+      # rules (length, upper/lower/digit/symbol). Matches users.example.json.
+      # Change it (and the users file) before anything leaves your machine.
+      MSSQL_SA_PASSWORD: "Example!S3cretPass"
+      MSSQL_PID: "Developer"
+    volumes:
+      - mssql-data:/var/opt/mssql
+    networks:
+      appnet:
+        aliases: [mssql]
+
+  honeypot:
+    build:
+      context: ../../../..
+    environment:
+      HP_PROTOCOLS: tds
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN, CHOWN, SETUID, SETGID]
+    security_opt: ["no-new-privileges:true"]
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: "0"
+    networks:
+      decoynet:
+        aliases: [honeypot]
+
+  router:
+    # Pinned exact tag; digest verified with docker buildx imagetools inspect:
+    # sha256:9bef0ef1e268f60627da9ba7d7605e8831d5b56ad07487d24d1aa386336d1944
+    image: node:22.14-alpine
+    volumes:
+      - ../../../../tools/mitm/sqlserver:/app:ro
+    command:
+      - node
+      - /app/router.mjs
+      - --listen
+      - 0.0.0.0:1433
+      - --real
+      - mssql:1433
+      - --decoy
+      - honeypot:1433
+      - --users
+      - /app/users.example.json
+    networks: [appnet, decoynet]
+    ports:
+      # Default exactly 127.0.0.1:11433. Override with SQLSERVER_ROUTER_PORT
+      # if 11433 is already taken on the host (e.g. by a root-compose honeypot).
+      - "127.0.0.1:${SQLSERVER_ROUTER_PORT:-11433}:1433"
+
+networks:
+  appnet:
+  decoynet:
+
+volumes:
+  mssql-data:

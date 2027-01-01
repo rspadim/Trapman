@@ -1,0 +1,345 @@
+#!/usr/bin/env node
+// RESP (Redis) AUTH router: reads the client's initial RESP stream verbatim,
+// decides on the FIRST command, then splices the client to the real server
+// (first AUTH matches the users list) or to the decoy (no match, or the first
+// command is not AUTH). No bytes are altered and nothing is terminated: the
+// AUTH itself is replayed to whichever backend was chosen, so the backend
+// still validates it. Pipelined commands in the same write as AUTH are part
+// of the buffered replay. Self-contained: Node stdlib only, no repo imports.
+// Mirrors the shape of tools/mitm/sqlserver/router.mjs. See README.md here.
+import net from 'node:net';
+import { readFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+
+const MAX_PRE_DECISION_BYTES = 256 * 1024;
+const DEFAULT_DECISION_TIMEOUT_MS = 10000;
+const MAX_INLINE_BYTES = 64 * 1024;
+
+function cleanUserForLog(u) {
+  return String(u ?? '').replace(/[\s\u0000-\u001f\u007f]/g, '_').slice(0, 128);
+}
+
+function parseHostPort(value, name) {
+  if (value && typeof value === 'object') {
+    const host = String(value.host ?? value.hostname ?? '');
+    const port = Number(value.port);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new TypeError(`${name} needs a valid port`);
+    return { host, port };
+  }
+  const s = String(value ?? '');
+  let host = '', portStr = s;
+  if (s.startsWith('[')) {
+    const end = s.indexOf(']');
+    if (end > 0 && s[end + 1] === ':') { host = s.slice(1, end); portStr = s.slice(end + 2); }
+  } else {
+    const i = s.lastIndexOf(':');
+    if (i >= 0) { host = s.slice(0, i); portStr = s.slice(i + 1); }
+  }
+  const port = Number(portStr);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new TypeError(`${name} must be host:port`);
+  return { host, port };
+}
+
+function normalizeUsers(users) {
+  // Redis usernames are case-sensitive; keep the user exactly as listed.
+  const add = (user, password) => ({ user: String(user ?? ''), password: String(password ?? '') });
+  if (Array.isArray(users)) {
+    return users.filter((e) => e && typeof e === 'object')
+      .map((e) => add(e.user ?? e.username ?? e.userName ?? e.name, e.password ?? e.pw));
+  }
+  if (users instanceof Map) return [...users.entries()].map(([u, p]) => add(u, p && typeof p === 'object' ? (p.password ?? '') : p));
+  if (users && typeof users === 'object') {
+    if (Array.isArray(users.users)) return normalizeUsers(users.users);
+    if ('user' in users || 'password' in users) return [add(users.user ?? users.username, users.password)];
+    return Object.entries(users).map(([u, p]) => add(u, p));
+  }
+  return [];
+}
+
+// ---- minimal RESP request parsing -----------------------------------------
+// tryParseCommand(buf) -> { args: Buffer[], bytes } for one complete command,
+// null when buf holds an incomplete command, throws Error('malformed_resp').
+// Commands are RESP arrays of bulk strings, or inline lines ending at '\n'.
+function readRespLine(buf, pos) {
+  const end = buf.indexOf(0x0a, pos); // '\n'
+  if (end < 0) return null;
+  let lineEnd = end;
+  if (lineEnd > pos && buf[lineEnd - 1] === 0x0d) lineEnd--; // strip '\r'
+  return { line: buf.subarray(pos, lineEnd), bytes: end + 1 - pos };
+}
+
+function parseRespInt(line) {
+  const s = line.toString('latin1');
+  if (!/^-?\d+$/.test(s)) throw new Error('malformed_resp');
+  return Number(s);
+}
+
+function splitInline(line) {
+  // Minimal inline tokeniser (Redis-style): whitespace separates, single and
+  // double quotes group (double quotes honour \" and \\). Enough for AUTH.
+  const args = [];
+  let cur = '', inSingle = false, inDouble = false, has = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (inDouble) {
+      if (ch === '\\' && i + 1 < line.length && (line[i + 1] === '"' || line[i + 1] === '\\')) { cur += line[++i]; }
+      else if (ch === '"') inDouble = false;
+      else cur += ch;
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      else cur += ch;
+      continue;
+    }
+    if (ch === ' ' || ch === '\t') {
+      if (has) { args.push(cur); cur = ''; has = false; }
+    } else if (ch === '"') { inDouble = true; has = true; }
+    else if (ch === "'") { inSingle = true; has = true; }
+    else { cur += ch; has = true; }
+  }
+  if (has) args.push(cur);
+  return args;
+}
+
+function tryParseCommand(buf) {
+  if (buf.length === 0) return null;
+  const first = buf[0];
+  if (first === 0x2a) { // '*': RESP array of bulk strings
+    const head = readRespLine(buf, 1);
+    if (!head) return null;
+    const argc = parseRespInt(head.line);
+    if (argc < 0 || argc > 1024) throw new Error('malformed_resp');
+    let pos = 1 + head.bytes; // head.bytes is relative to the '*' at offset 0
+    const args = [];
+    for (let i = 0; i < argc; i++) {
+      if (pos >= buf.length) return null;
+      if (buf[pos] !== 0x24) throw new Error('malformed_resp'); // expect '$'
+      const lenLine = readRespLine(buf, pos + 1);
+      if (!lenLine) return null;
+      const len = parseRespInt(lenLine.line);
+      if (len < -1 || len > MAX_PRE_DECISION_BYTES) throw new Error('malformed_resp');
+      pos += 1 + lenLine.bytes;
+      if (len === -1) { args.push(Buffer.alloc(0)); continue; }
+      if (buf.length - pos < len + 2) return null; // data + CRLF not all here yet
+      if (buf[pos + len] !== 0x0d || buf[pos + len + 1] !== 0x0a) throw new Error('malformed_resp');
+      args.push(Buffer.from(buf.subarray(pos, pos + len)));
+      pos += len + 2;
+    }
+    return { args, bytes: pos };
+  }
+  if (first === 0x24 || first === 0x2b || first === 0x2d || first === 0x3a || first === 0x5f) {
+    // A bare bulk/simple/error/int reply is not a client command.
+    throw new Error('malformed_resp');
+  }
+  // Inline command: one line ending '\n'. Control bytes other than \t\r are
+  // malformed — this closes binary garbage instead of buffering it forever.
+  for (let i = 0; i < buf.length; i++) {
+    const b = buf[i];
+    if (b === 0x0a) break;
+    if ((b < 0x20 && b !== 0x09 && b !== 0x0d) || b === 0x7f) throw new Error('malformed_resp');
+    if (i > MAX_INLINE_BYTES) throw new Error('malformed_resp');
+  }
+  const line = readRespLine(buf, 0);
+  if (!line) return null;
+  const text = line.line.toString('utf8');
+  if (text.trim() === '') return { args: [], bytes: line.bytes }; // blank inline line: skip
+  return { args: splitInline(text).map((a) => Buffer.from(a, 'utf8')), bytes: line.bytes };
+}
+
+// Decide routing from the first parsed command.
+// Returns { target, decision, reason, user }.
+function decideFirstCommand(first, users, real, decoy) {
+  const cmd = first.args.length ? first.args[0].toString('utf8') : '';
+  if (cmd.toUpperCase() !== 'AUTH') {
+    return { target: decoy, decision: 'decoy', reason: 'no-auth', user: '' };
+  }
+  let user = 'default', pass = '';
+  if (first.args.length === 2) {
+    pass = first.args[1].toString('utf8');
+  } else if (first.args.length === 3) {
+    user = first.args[1].toString('utf8');
+    pass = first.args[2].toString('utf8');
+  } else {
+    // AUTH with wrong arity: let a backend answer the error — decoy side.
+    if (first.args.length > 3) user = first.args[1].toString('utf8');
+    return { target: decoy, decision: 'decoy', reason: 'no-match', user };
+  }
+  const matched = users.some((u) => u.user === user && u.password === pass);
+  return matched
+    ? { target: real, decision: 'real', reason: 'match', user }
+    : { target: decoy, decision: 'decoy', reason: 'no-match', user };
+}
+
+export function createRouter(opts = {}) {
+  const users = normalizeUsers(opts.users ?? []);
+  const real = parseHostPort(opts.real, 'real');
+  const decoy = parseHostPort(opts.decoy, 'decoy');
+  const decisionTimeoutMs = opts.decisionTimeoutMs ?? opts.timeoutMs ?? DEFAULT_DECISION_TIMEOUT_MS;
+  const logger = opts.logger ?? opts.log ?? null;
+  const log = (line) => {
+    try {
+      if (typeof opts.onLog === 'function') { opts.onLog(line); return; }
+      if (typeof logger === 'function') { logger(line); return; }
+      if (Array.isArray(logger)) { logger.push(line); return; }
+      if (logger && typeof logger.log === 'function') { logger.log(line); return; }
+      console.log(line);
+    } catch { /* logging must never break routing */ }
+  };
+
+  const server = net.createServer((client) => {
+    try { client.setNoDelay(true); } catch { /* ignore */ }
+    let state = 'deciding'; // deciding -> connecting -> spliced | done
+    let parseBuf = Buffer.alloc(0);
+    let rawChunks = [];
+    let rawBytes = 0;
+    let backend = null;
+    let timer = null;
+
+    const clearTimer = () => { if (timer) { clearTimeout(timer); timer = null; } };
+    if (decisionTimeoutMs > 0) {
+      timer = setTimeout(() => {
+        if (state === 'deciding') {
+          log('route decision=close reason=decision-timeout');
+          destroyAll();
+        }
+      }, decisionTimeoutMs);
+      timer.unref?.();
+    }
+
+    function destroyAll() {
+      clearTimer();
+      state = 'done';
+      try { backend?.destroy(); } catch { /* ignore */ }
+      try { client.destroy(); } catch { /* ignore */ }
+    }
+    function fail(reason, logLine) {
+      if (state === 'done') return;
+      if (logLine) log(logLine);
+      else log(`route decision=close reason=${reason}`);
+      destroyAll();
+    }
+    function writeTo(sock, peer, data) {
+      if (!data.length || sock.destroyed) return;
+      try {
+        if (sock.write(data) === false) {
+          sock.once('drain', () => { try { peer.resume(); } catch { /* ignore */ } });
+          peer.pause();
+        }
+      } catch { destroyAll(); }
+    }
+
+    function pumpParse() {
+      while (state === 'deciding') {
+        let first;
+        try { first = tryParseCommand(parseBuf); }
+        catch (e) { fail(e.message || 'malformed_resp'); return; }
+        if (!first) return; // incomplete command: wait for more bytes
+        parseBuf = parseBuf.subarray(first.bytes);
+        if (first.args.length === 0) continue; // blank inline line: skip, keep deciding
+        const d = decideFirstCommand(first, users, real, decoy);
+        // Never log the password.
+        log(`route user=${cleanUserForLog(d.user)} decision=${d.decision} reason=${d.reason}`);
+        clearTimer();
+        state = 'connecting';
+        connectBackend(d.target);
+      }
+    }
+
+    function connectBackend(target) {
+      backend = net.connect(target.port, target.host || undefined);
+      try { backend.setNoDelay(true); } catch { /* ignore */ }
+      backend.on('connect', () => {
+        if (state !== 'connecting') { try { backend.destroy(); } catch { /* ignore */ } return; }
+        const buffered = Buffer.concat(rawChunks);
+        rawChunks = [];
+        rawBytes = 0;
+        parseBuf = Buffer.alloc(0);
+        state = 'spliced';
+        try { backend.write(buffered); } catch { destroyAll(); }
+      });
+      backend.on('data', (chunk) => writeTo(client, backend, chunk));
+      backend.on('error', () => {
+        if (state === 'connecting') log('route decision=close reason=backend-connect-failed');
+        destroyAll();
+      });
+      backend.on('end', () => destroyAll());
+      backend.on('close', () => { if (state === 'spliced' || state === 'connecting') destroyAll(); });
+    }
+
+    client.on('data', (chunk) => {
+      if (state === 'done') return;
+      if (state === 'spliced') { writeTo(backend, client, chunk); return; }
+      rawChunks.push(chunk);
+      rawBytes += chunk.length;
+      if (rawBytes > MAX_PRE_DECISION_BYTES) {
+        fail('oversize', 'route decision=close reason=oversize');
+        return;
+      }
+      if (state === 'connecting') return; // buffered in rawChunks until connect
+      parseBuf = parseBuf.length ? Buffer.concat([parseBuf, chunk]) : chunk;
+      try { pumpParse(); } catch { destroyAll(); }
+    });
+    client.on('error', () => destroyAll());
+    client.on('end', () => destroyAll());
+    client.on('close', () => { clearTimer(); try { backend?.destroy(); } catch { /* ignore */ } });
+  });
+  return server;
+}
+
+function parseArgs(argv) {
+  const out = {};
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (!arg.startsWith('--')) continue;
+    const eq = arg.indexOf('=');
+    const key = eq >= 0 ? arg.slice(2, eq) : arg.slice(2);
+    const value = eq >= 0 ? arg.slice(eq + 1) : argv[++i];
+    if (value === undefined) throw new TypeError(`--${key} needs a value`);
+    out[key] = value;
+  }
+  return out;
+}
+
+function loadUsers(file) {
+  const parsed = JSON.parse(readFileSync(file, 'utf8'));
+  if (Array.isArray(parsed)) return parsed;
+  if (parsed && Array.isArray(parsed.users)) return parsed.users;
+  throw new TypeError('users file must be a JSON array of {user,password}');
+}
+
+function main(argv = process.argv.slice(2)) {
+  let args;
+  try { args = parseArgs(argv); } catch (e) { console.error(`redis-router: ${e.message}`); process.exitCode = 1; return; }
+  const listen = args.listen, real = args.real, decoy = args.decoy, usersFile = args.users;
+  if (!listen || !real || !decoy || !usersFile) {
+    console.error('usage: router.mjs --listen host:port --real host:port --decoy host:port --users users.json [--decision-timeout-ms N]');
+    process.exitCode = 1;
+    return;
+  }
+  let server;
+  try {
+    const listenAddr = parseHostPort(listen, 'listen');
+    server = createRouter({
+      users: loadUsers(usersFile),
+      real,
+      decoy,
+      decisionTimeoutMs: args['decision-timeout-ms'] !== undefined ? Number(args['decision-timeout-ms']) : undefined,
+    });
+    server.once('error', (e) => { console.error(`redis-router: ${e.message}`); process.exitCode = 1; });
+    server.listen(listenAddr.port, listenAddr.host || undefined, () => {
+      console.log(`redis-router listening ${listenAddr.host || '0.0.0.0'}:${listenAddr.port} real=${real} decoy=${decoy}`);
+    });
+  } catch (e) {
+    console.error(`redis-router: ${e.message}`);
+    process.exitCode = 1;
+  }
+}
+
+const isMain = (() => {
+  try { return Boolean(process.argv[1]) && import.meta.url === pathToFileURL(process.argv[1]).href; }
+  catch { return false; }
+})();
+if (isMain) main();
+
+export default createRouter;

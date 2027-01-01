@@ -1,0 +1,4 @@
+[
+  { "user": "default", "password": "example-redis-pw" },
+  { "user": "appuser", "password": "example-app-pw" }
+]

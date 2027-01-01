@@ -1,0 +1,78 @@
+# Memcached: real server and honeypot listener side by side.
+#   docker compose -f deploy/examples/protocols/memcached/compose.yml up -d --build
+#
+# No proxy in the middle here, deliberately, and there cannot be an
+# auth-based one: memcached has no authentication at all (classic text
+# protocol, nothing to route on — no user, no password, no TLS SNI).
+# The split is therefore by port/network only:
+#   real memcached 1.6.29-alpine -> appnet only, NOT published; internal
+#       clients reach it as `memcached:11211` on appnet.
+#   honeypot listener            -> decoynet, published on loopback
+#       127.0.0.1:21112 as the decoy surface.
+# A `client` (profile `checks`, not started by a plain `up`) joins both
+# networks purely so the proof checks in README.md can talk to each side
+# from inside Docker. All demo traffic stays on these Docker networks /
+# loopback; nothing external is contacted by the services themselves.
+# See README.md in this folder for the honest model and the checks.
+
+name: memcached-example
+
+services:
+  memcached:
+    image: memcached:1.6.29-alpine
+    command: ["-m", "64"]
+    networks: [appnet]
+    # No published port, ever, in this example: an unauthenticated cache
+    # must never be reachable beyond the networks that already trust it.
+
+  honeypot:
+    build:
+      context: ../../../..
+    environment:
+      HP_PROTOCOLS: memcached
+      # Fixed example secret: pins the honeypot world (fabricated
+      # version 1.6.x, seeded keys/values) deterministically for this
+      # demo. Anyone can rebuild the same decoy from it — that is the
+      # point of the example; a real deployment uses a private,
+      # high-entropy secret.
+      TRAP_SECRET: example-memcached-fixed-secret-0000001
+      TRAP_DATA_DIR: /data
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    # Entry point only (iptables, /data ownership, su-exec); node runs without caps.
+    cap_add: [NET_ADMIN, CHOWN, SETUID, SETGID]
+    security_opt: ["no-new-privileges:true"]
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: "0"
+    # No embedded Docker DNS: it would leave through the daemon and punch the block.
+    dns: ["127.0.0.1"]
+    mem_limit: 512m
+    pids_limit: 256
+    tmpfs:
+      - /tmp
+      - /run
+    volumes:
+      - hp-data:/data
+    networks: [decoynet]
+    ports:
+      - "127.0.0.1:21112:11211"  # the decoy surface (loopback only)
+
+  # Text-protocol client for the proof checks (BusyBox nc in alpine):
+  # not started by a plain `up`.
+  #   docker compose -f deploy/examples/protocols/memcached/compose.yml \
+  #     --profile checks run --rm client sh -c "printf 'version\r\n' | nc -w 2 memcached 11211"
+  client:
+    image: alpine:3.21
+    profiles: ["checks"]
+    command: ["sleep", "infinity"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    networks: [appnet, decoynet]
+
+networks:
+  appnet:
+  decoynet:
+
+volumes:
+  hp-data:

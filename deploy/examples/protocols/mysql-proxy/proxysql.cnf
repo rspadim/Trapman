@@ -1,0 +1,53 @@
+# Hand-written for this example (not generated). Placeholder passwords —
+# change them before anything leaves your machine.
+#
+# Routing model: ProxySQL holds a mysql_users table. A frontend login is
+# verified against this table locally; the row's default_hostgroup then
+# picks the backend, and ProxySQL re-authenticates upstream with the
+# same username/password. Users not in this table are denied at the
+# proxy and never reach either backend.
+
+admin_variables =
+{
+	admin_credentials="admin:admin"
+	# Admin interface (6032) is intentionally not published by compose.yml.
+	mysql_ifaces="0.0.0.0:6032"
+}
+
+mysql_variables =
+{
+	threads=4
+	max_connections=2048
+	default_query_timeout=10000
+	default_schema="information_schema"
+	server_version="8.0.46"
+	interfaces="0.0.0.0:6033"
+	default_hostgroup=0
+	connect_timeout_server=3000
+	# The monitor has one credential pair for all backends; neither the
+	# real nor the decoy backend shares it, so it would only flap both
+	# servers offline. Backend health here is the demo's job, not the
+	# monitor's.
+	monitor_enabled=false
+}
+
+mysql_servers =
+(
+	{ address="db" , port=3306 , hostgroup=0 , max_connections=100 },
+	{ address="honeypot" , port=3306 , hostgroup=1 , max_connections=100 }
+)
+
+mysql_users =
+(
+	# Real backend. Password must match MYSQL_PASSWORD in compose.yml.
+	{ username="appuser" , password="example-app-pw" , default_hostgroup=0 , default_schema="appdb" },
+	# Decoy backend. root's password is the honeypot's seeded weak
+	# password for that login in the default instance (verified live;
+	# it is seed-dependent — see README.md).
+	{ username="root" , password="letmein" , default_hostgroup=1 },
+	# Second decoy frontend user, same routing pattern. Note: the
+	# honeypot build bundled here has no "admin" backend account, so
+	# this row routes to hostgroup 1 but the backend rejects the login
+	# (see README.md). root above is the verified decoy login.
+	{ username="admin" , password="admin123" , default_hostgroup=1 }
+)

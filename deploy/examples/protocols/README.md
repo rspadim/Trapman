@@ -14,11 +14,13 @@ address.
 | HTTPS decoy (MITM) | — (mitmproxy is the tool) | maze via mitmproxy | TLS-terminating MITM, decoy names only | [`../frontdoor/mitm-https/`](../frontdoor/mitm-https/README.md) |
 | MySQL | `mysql:8.0.46` | `mysql` | stream by port (choose backend per port) | [`mysql/`](mysql/README.md) |
 | PostgreSQL | `postgres:16.8-alpine` | `postgresql` | stream by port; PgBouncer is the existing-tool front when wanted | planned |
+| MSSQL (TDS) | `mcr.microsoft.com/mssql/server:2022-CU16-ubuntu-22.04` | `tds` | auth-based login router (`tools/mitm/sqlserver/`) between networks | [`sqlserver/`](sqlserver/README.md) |
 | Samba/SMB | `sambaorg/samba` (pinned) | `smb` | stream by port | planned |
 | DNS | BIND 9 / dnsmasq (pinned) | `dns` | direct publish (resolver split by port/IP) | planned |
 | Mail | GreenMail (pinned) | `smtp`/`pop3`/`imap` | stream by port; STARTTLS stays end-to-end | planned |
 | SSH | OpenSSH | `ssh` | stream by port (one sshd per port) | planned |
-| Redis | `redis` (pinned) | `redis` | stream by port | planned |
+| Redis | `redis:7.4.2-alpine` | `redis` | auth-based RESP router (`tools/mitm/redis/`) between networks | [`redis/`](redis/README.md) |
+| Memcached | `memcached:1.6.29-alpine` | `memcached` | split by port/network only (no auth to route on) | [`memcached/`](memcached/README.md) |
 
 ## End state: one big compose
 

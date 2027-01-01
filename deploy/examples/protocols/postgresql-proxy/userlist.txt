@@ -1,0 +1,13 @@
+; Placeholder demo credentials only — change before anything leaves
+; your machine. Values are PG-style MD5 hashes: md5(password || user).
+;   appuser / example-app-pw   real app login (appdb -> real PostgreSQL)
+;   root    / password         decoy bait (postgres/template1 -> honeypot)
+;   admin   / password         decoy bait (postgres/template1 -> honeypot)
+; root/admin passwords are intentionally weak: "password" is in the
+; honeypot listener's accepted-candidate set for those users, which is
+; what makes the decoy leg reachable through the pooler at all.
+; Note: an MD5 userlist entry is password-equivalent for MD5 auth
+; (anyone holding it can authenticate as that user to both backends).
+"appuser" "md52a51c5e0a5052fb750664583cb159f4e"
+"root" "md51fd185ec2e46a16240b7544dff37aa65"
+"admin" "md580a19f669b02edfbc208a5386ab5036b"

@@ -1,0 +1,86 @@
+# Redis: real server + honeypot Redis behind an AUTH-based RESP router
+# (tools/mitm/redis/router.mjs).
+#   docker compose -f deploy/examples/protocols/redis/compose.yml up -d --build
+#
+# Neither backend publishes a port. The only published port is the router's,
+# on loopback. Clients whose FIRST AUTH matches the router's users file are
+# spliced to the real Redis; everyone else (wrong AUTH, or no AUTH first)
+# lands on the honeypot. See README.md here.
+
+name: mitm-redis-example
+
+services:
+  redis:
+    # Pinned exact tag; amd64 manifest digest verified with
+    # docker manifest inspect before pull:
+    # sha256:519f0189dfdee3bc0bad61fb265fe73d864b5c64020e6579ad48a45c49965635
+    image: redis:7.4.2-alpine
+    # Placeholder passwords for the local demo only — change them (and the
+    # router's users file) before anything leaves your machine.
+    # --requirepass sets the `default` user; --user adds the named appuser
+    # that the AUTH <user> <pass> form needs on the real server.
+    command:
+      - redis-server
+      - --requirepass
+      - example-redis-pw
+      - --user
+      - appuser
+      - "on"
+      - ">example-app-pw"
+      - "~*"
+      - "+@all"
+      - --appendonly
+      - "yes"
+    volumes:
+      - redis-data:/data
+    networks:
+      appnet:
+        aliases: [redis]
+
+  honeypot:
+    build:
+      context: ../../../..
+    environment:
+      HP_PROTOCOLS: redis
+      # Fixed example secret so the honeypot persona (including the weak
+      # password it accepts) is deterministic for this lab demo. In any
+      # real deployment use a random secret from a secret store.
+      TRAP_SECRET: example-redis-trap-secret-0123456789abcdef
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN, CHOWN, SETUID, SETGID]
+    security_opt: ["no-new-privileges:true"]
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: "0"
+    networks:
+      decoynet:
+        aliases: [honeypot]
+
+  router:
+    # Pinned exact tag; digest verified with docker buildx imagetools inspect:
+    # sha256:9bef0ef1e268f60627da9ba7d7605e8831d5b56ad07487d24d1aa386336d1944
+    image: node:22.14-alpine
+    volumes:
+      - ../../../../tools/mitm/redis:/app:ro
+    command:
+      - node
+      - /app/router.mjs
+      - --listen
+      - 0.0.0.0:6379
+      - --real
+      - redis:6379
+      - --decoy
+      - honeypot:6379
+      - --users
+      - /app/users.example.json
+    networks: [appnet, decoynet]
+    ports:
+      # Default exactly 127.0.0.1:16379. Override with REDIS_ROUTER_PORT
+      # if 16379 is already taken on the host (e.g. by a root-compose honeypot).
+      - "127.0.0.1:${REDIS_ROUTER_PORT:-16379}:6379"
+
+networks:
+  appnet:
+  decoynet:
+
+volumes:
+  redis-data:

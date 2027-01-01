@@ -1,0 +1,106 @@
+# PostgreSQL auth routing: PgBouncer in front of a real PostgreSQL and
+# the honeypot's postgresql listener.
+#   docker compose -f deploy/examples/protocols/postgresql-proxy/compose.yml up -d --build
+#
+# Routing is by (user, database) at the pooler, not by password validity:
+#   appuser/appdb        -> real PostgreSQL 16.8 (appnet, alias db)
+#   root|admin/postgres  -> honeypot listener (decoynet, alias honeypot)
+#   template1            -> honeypot listener (decoy leg for admin tools)
+# Users absent from userlist.txt are denied at the pooler and never reach
+# either backend. See README.md in this folder for the honest model and
+# the four proof checks. All demo traffic stays on Docker networks named
+# here; the only published port is the pooler on loopback.
+
+name: pgproxy-example
+
+services:
+  db:
+    image: postgres:16.8-alpine
+    # MD5 password storage is forced so the stored hash matches the
+    # MD5 userlist PgBouncer uses on both legs (see README.md and
+    # init-appuser.sql for why the init script is also needed).
+    command: ["postgres", "-c", "password_encryption=md5"]
+    environment:
+      # Placeholder credentials for the local demo — change them.
+      POSTGRES_USER: appuser
+      POSTGRES_PASSWORD: example-app-pw
+      POSTGRES_DB: appdb
+    volumes:
+      - db-data:/var/lib/postgresql/data
+      - ./init-appuser.sql:/docker-entrypoint-initdb.d/10-appuser-md5.sql:ro
+    networks:
+      appnet:
+        aliases: [db]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U appuser -d appdb"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  honeypot:
+    build:
+      context: ../../../..
+    environment:
+      HP_PROTOCOLS: postgresql
+      # Fixed example secret: pins the honeypot world (fabricated version,
+      # auth method) deterministically for this demo. Anyone can rebuild
+      # the same decoy from it — that is the point of the example; a real
+      # deployment uses a private, high-entropy secret.
+      TRAP_SECRET: example-postgresql-proxy-fixed-secret-0001
+      TRAP_DATA_DIR: /data
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    # Entry point only (iptables, /data ownership, su-exec); node runs without caps.
+    cap_add: [NET_ADMIN, CHOWN, SETUID, SETGID]
+    security_opt: ["no-new-privileges:true"]
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: "0"
+    dns: ["127.0.0.1"]
+    mem_limit: 512m
+    pids_limit: 256
+    tmpfs:
+      - /tmp
+      - /run
+    volumes:
+      - hp-data:/data
+    networks:
+      decoynet:
+        aliases: [honeypot]
+
+  pooler:
+    image: pgbouncer/pgbouncer:1.24.1
+    # The image entrypoint renders pgbouncer.ini from env vars and would
+    # overwrite the mounted file, so run the binary directly on the
+    # committed config in this folder.
+    entrypoint: ["/opt/pgbouncer/pgbouncer"]
+    command: ["/etc/pgbouncer/pgbouncer.ini"]
+    depends_on:
+      db:
+        condition: service_healthy
+      honeypot:
+        condition: service_started
+    volumes:
+      - ./pgbouncer.ini:/etc/pgbouncer/pgbouncer.ini:ro
+      - ./userlist.txt:/etc/pgbouncer/userlist.txt:ro
+    networks: [frontend, appnet, decoynet]
+    ports:
+      - "127.0.0.1:16432:6432"   # demo checks from the host; loopback only
+
+  # psql client for the proof checks: not started by a plain `up`.
+  #   docker compose -f deploy/examples/protocols/postgresql-proxy/compose.yml \
+  #     --profile checks run --rm client psql -h pooler -p 6432 -U appuser -d appdb -c "SELECT 1"
+  client:
+    image: postgres:16.8-alpine
+    profiles: ["checks"]
+    command: ["sleep", "infinity"]
+    networks: [frontend]
+
+networks:
+  frontend:
+  appnet:
+  decoynet:
+
+volumes:
+  db-data:
+  hp-data:
