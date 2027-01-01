@@ -8,7 +8,13 @@ const loginHtml = readFileSync(new URL('./login.html', import.meta.url));
 const loginJs = readFileSync(new URL('./login.client.js', import.meta.url));
 const mapJs = readFileSync(new URL('./map.client.js', import.meta.url));
 
-export function createDashboard({ access, telemetry, capture, adapt, firewall, domain = '', company = '' }) {
+export function createDashboard({ access, telemetry, capture, adapt, firewall, domain = '', company = '', netStats = null }) {
+  // Per-protocol counters are since-boot and optional: absent or broken stats
+  // must not take the overview down, so the client gets an empty shape.
+  const netState = () => {
+    try { return netStats?.snapshot() ?? { since: null, protocols: {}, listeners: [] }; }
+    catch { return { since: null, protocols: {}, listeners: [] }; }
+  };
   const answer = (req, res) => {
     const send = (status, type, body, more = {}) => res.writeHead(status, {
       ...more,
@@ -54,7 +60,7 @@ export function createDashboard({ access, telemetry, capture, adapt, firewall, d
     if (path === '/') return send(200, 'text/html; charset=utf-8', html);
     if (path === '/client.js') return send(200, 'text/javascript; charset=utf-8', js);
     if (path === '/map.js') return send(200, 'text/javascript; charset=utf-8', mapJs);
-    if (path === '/api/overview') { const o = telemetry.overview(run); return json(o && { ...o, company, domain, capture: capture?.state() ?? null, adapt: { ...adapt?.state(), firewall } }); }
+    if (path === '/api/overview') { const o = telemetry.overview(run); return json(o && { ...o, company, domain, capture: capture?.state() ?? null, adapt: { ...adapt?.state(), firewall }, net: netState() }); }
     if (path === '/api/learned') return json(telemetry.view(run || 'all')?.knowledge.report());
     const net = /^\/api\/map\/([0-9a-f]{8})$/.exec(path);
     if (net) { const map = telemetry.map(net[1], run); return json(map && { domain, ...map }); }

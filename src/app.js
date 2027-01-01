@@ -34,6 +34,7 @@ import ldap from './net/ldap.js';
 import proxyDecoy from './net/proxy-decoy.js';
 import { Access } from './access.js';
 import { createDashboard } from './dashboard.js';
+import { makeNetStats } from './net/stats.js';
 
 const VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const listen = (server, port, host) => new Promise((resolve, reject) => {
@@ -59,7 +60,8 @@ export async function startApp(cfg, secret, { persist = true } = {}) {
   await capture.load({ version: VERSION, node: process.version, domain: cfg.domain, epoch: cfg.epoch });
   const trap = createTrap({ cfg, world, handle: makeServices(world, adapt), telemetry, capture, adapt, firewall: new Firewall({ world, on: cfg.firewall }) });
   const access = new Access(persist ? cfg.dataDir : null);
-  const dash = createDashboard({ access, telemetry, capture, adapt, firewall: cfg.firewall, domain: cfg.domain, company: cfg.company });
+  const netStats = makeNetStats();
+  const dash = createDashboard({ access, telemetry, capture, adapt, firewall: cfg.firewall, domain: cfg.domain, company: cfg.company, netStats });
   const port = await listen(trap, cfg.port, cfg.host);
   const dashPort = await listen(dash, cfg.dashPort, cfg.dashHost);
   // Net listeners share the one world/telemetry/capture (sid, censor marks and
@@ -77,6 +79,7 @@ export async function startApp(cfg, secret, { persist = true } = {}) {
     const e = { ts: Date.now(), proto: name, ...ev };
     if (e.ip) e.ip = clientKey(plainIp(String(e.ip)));
     if (!e.sid && e.ip) e.sid = world.hex(8, 'sid', e.ip);
+    try { netStats.observe(e); } catch { /* stats never break a listener */ }
     telemetry.record(e);
   };
   const ctxFor = (name) => ({
@@ -97,6 +100,7 @@ export async function startApp(cfg, secret, { persist = true } = {}) {
       netPorts[d.name] = h?.port || cfg.net.ports[d.name] || 0;
     } catch (e) { console.error(`net listener ${d.name} failed: ${e.message}`); }
   }
+  netStats.setListeners(NET_MODULES.filter((d) => cfg.net?.enabled?.includes(d.name)).map((d) => ({ name: d.name, port: netPorts[d.name] || 0, up: Boolean(listeners[d.name]), error: listeners[d.name] ? null : 'failed to start' })));
   const close = async () => {
     for (const s of [trap, dash]) { s.close(); s.closeAllConnections(); }
     // Let requests that are still reading or waiting finish their log line first.

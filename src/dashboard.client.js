@@ -79,6 +79,18 @@ function renderNetworks(data) {
     num(n.clients), num(n.taken), num(n.requests.toLocaleString('en')), num(range(n.tokens)))));
 }
 
+// Protocol counters since boot. Credential marks are one-way fingerprints:
+// equal marks mean the same password was tried, without revealing it.
+function renderNet(net) {
+  if (!$('netstats')) return; // page section not present yet: skip, never break the rest
+  const list = Object.entries(net?.protocols ?? {}).sort((a, b) => b[1].connections - a[1].connections || (a[0] < b[0] ? -1 : 1));
+  const top = (p, k) => (p[k]?.[0] ? `${p[k][0].name} (${p[k][0].count})` : '-');
+  fill('netstats', list, ([name, p]) => [
+    el('td', { textContent: name }), num(p.connections), num(`${p.authOk}/${p.authAttempts}`),
+    el('td', { textContent: top(p, 'topUsers') }), el('td', { textContent: top(p, 'topCredMarks') })]);
+  if ($('netsince')) $('netsince').textContent = net?.since ? `Counted since boot (${day(net.since)}). These counters reset on restart, unlike the event log.` : 'Protocol counters are not available.';
+}
+
 const THEME = { cards: 'Card data', crypto: 'Crypto wallets', payroll: 'Payroll', signing: 'Signing keys', customers: 'Customer exports', network: 'Network inventory', identity: 'Directory', mail: 'Mail archive', payments: 'Payments', remote: 'Remote access', database: 'Databases' };
 const day = (ts) => new Date(ts).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
 function fill(id, list, cells) {
@@ -214,6 +226,7 @@ async function refresh() {
     renderTiles(data.totals, data.whole);
     renderSessions(data);
     renderNetworks(data);
+    renderNet(data.net);
     renderLearned(data.learned);
     renderAdapt(data.adapt, data.totals.blocked);
     await networkMap.update(data, asked, get, () => asked === run);
