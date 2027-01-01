@@ -592,7 +592,7 @@ function createClassifier(W, id) {
     const describe = !!opts.describe;
     const norm = trimStmt(normalize(rawSql));
     const lower = norm.toLowerCase();
-    const err = (code, message, classification = 'error', dangerous = false) => ({ kind: 'error', error: { code, message }, classification, dangerous, columns: [], rows: [], tag: '' });
+    const err = (code, message, classification = 'error', dangerous = false, position = undefined) => ({ kind: 'error', error: { code, message, ...(position !== undefined && position !== null ? { position: String(position) } : {}) }, classification, dangerous, columns: [], rows: [], tag: '' });
     const rowsRes = (columns, rows, tag, classification) => ({ kind: 'rows', columns, rows, tag, classification });
     const tagRes = (tag, classification = 'tag') => ({ kind: 'tag', columns: [], rows: [], tag, classification });
     if (!norm || norm === ';') return { kind: 'empty', columns: [], rows: [], tag: '', classification: 'empty' };
@@ -727,6 +727,13 @@ function createClassifier(W, id) {
       const tname = (tm?.[2] || fm?.[2] || '').toLowerCase();
       const known = id.tables.includes(tname) || SCHEMAS[tname];
       if (tname) { table = tname; tableOid = known ? fakeOidFor(id, seed, tname) : 0; }
+      if (tname && !known && tname !== 'lateral') {
+        const at = norm.toLowerCase().indexOf(tname, (tm || fm).index);
+        const afterName = at >= 0 ? norm.slice(at + tname.length).trimStart() : '';
+        if (!afterName.startsWith('(')) {
+          return err('42P01', `relation "${tname}" does not exist`, 'error', false, at >= 0 ? at + 1 : undefined);
+        }
+      }
       let cols;
       if (tm) {
         const names = SCHEMAS[tname] || ['id', 'name', 'created_at'];
@@ -860,7 +867,7 @@ function createClassifier(W, id) {
     if (/^security\b/i.test(norm)) return tagRes(lead.toUpperCase(), 'tag');
     if (VERBS.has(lead)) return rowsRes([{ name: '?column?', oid: 25 }], [], 'SELECT 0', 'generic');
     const tok = (/^\S+/.exec(norm)?.[0] || '').slice(0, 40);
-    return err('42601', `syntax error at or near "${tok}"`, 'error');
+    return err('42601', `syntax error at or near "${tok}"`, 'error', false, 1);
   }
   return classify;
 }
@@ -997,6 +1004,8 @@ const descriptor = {
       return true;
     }
     function fatalError(session, code, message, reason = 'error') {
+      if (session.fatalSent) return;
+      session.fatalSent = true;
       const buf = errorMsg(code, message, 'FATAL');
       session.bytesOut += buf.length;
       session.closed = true; session.endReason = reason;
@@ -1031,7 +1040,7 @@ const descriptor = {
         for (const row of result.rows) parts.push(dataRowMsg(row));
         parts.push(tagMsg(result.tag));
       } else if (result.kind === 'tag') parts.push(tagMsg(result.tag));
-      else if (result.kind === 'error') parts.push(errorMsg(result.error.code, result.error.message));
+      else if (result.kind === 'error') parts.push(errorMsg(result.error.code, result.error.message, 'ERROR', { position: result.error.position }));
       return parts;
     }
 
@@ -1066,7 +1075,7 @@ const descriptor = {
         lastClass = result.classification || '';
         if (result.sleepMs) stall += result.sleepMs;
         if (result.kind === 'error') {
-          out.push(errorMsg(result.error.code, result.error.message));
+          out.push(errorMsg(result.error.code, result.error.message, 'ERROR', { position: result.error.position }));
           noteError(session); failed = true; break;
         }
         if (result.kind === 'empty') { out.push(frame('I')); continue; }
@@ -1128,7 +1137,7 @@ const descriptor = {
           const savedTxn = session.txn;
           const result = classify(stmt.sql, params, session, { describe: true });
           session.txn = savedTxn;
-          if (result.kind === 'error') { session.outbox.push(errorMsg(result.error.code, result.error.message)); noteError(session); session.skipToSync = true; return; }
+          if (result.kind === 'error') { session.outbox.push(errorMsg(result.error.code, result.error.message, 'ERROR', { position: result.error.position })); noteError(session); session.skipToSync = true; return; }
           session.outbox.push(result.kind === 'rows' ? rowDescMsg(result.columns) : frame('n'));
           return;
         }
@@ -1137,7 +1146,7 @@ const descriptor = {
         const savedTxn = session.txn;
         const result = classify(portal.sql, portal.params, session, { describe: true });
         session.txn = savedTxn;
-        if (result.kind === 'error') { session.outbox.push(errorMsg(result.error.code, result.error.message)); noteError(session); session.skipToSync = true; return; }
+        if (result.kind === 'error') { session.outbox.push(errorMsg(result.error.code, result.error.message, 'ERROR', { position: result.error.position })); noteError(session); session.skipToSync = true; return; }
         session.outbox.push(result.kind === 'rows' ? rowDescMsg(result.columns) : frame('n'));
         return;
       }
@@ -1190,7 +1199,7 @@ const descriptor = {
           ...(result.dangerous ? { dangerous: true, severity: 'high' } : {}),
         }));
         if (result.kind === 'error') {
-          session.outbox.push(errorMsg(result.error.code, result.error.message));
+          session.outbox.push(errorMsg(result.error.code, result.error.message, 'ERROR', { position: result.error.position }));
           noteError(session); session.skipToSync = true; return;
         }
         if (result.paramStatus) for (const p of result.paramStatus) session.outbox.push(paramStatusMsg(p.name, p.value));
@@ -1444,7 +1453,7 @@ const descriptor = {
       const counter = connCounter++;
       const session = {
         socket, sid: String(sid), ip, clientKey: ckey,
-        buf: Buffer.alloc(0), queue: Promise.resolve(), closed: false, finalized: false,
+        buf: Buffer.alloc(0), queue: Promise.resolve(), closed: false, finalized: false, fatalSent: false,
         state: 'prestart', preCount: 0, sslRequests: 0, gssRequests: 0,
         user: '', database: '', startupParams: {}, gucs: new Map(),
         pid: id.pidBase + counter, counter,

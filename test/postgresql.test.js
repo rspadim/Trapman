@@ -612,6 +612,68 @@ test('determinism: two servers, same secret -> identical salt, version and rows'
   assert.deepEqual(a, b);
 });
 
+test('wrong password sends exactly one FATAL ErrorResponse before close', async () => {
+  async function collectUntilClose(c) {
+    const frames = [];
+    for (;;) {
+      try { frames.push(await c.readMessage()); } catch { break; }
+    }
+    await c.closePromise;
+    return frames;
+  }
+  await withPg({ authMethod: 'cleartext' }, async ({ port }) => {
+    const c = new Client(port);
+    c.send(startupFrame({ user: 'alice', database: 'appdb' }));
+    const r = await c.readMessage();
+    assert.equal(r.payload.readInt32BE(0), 3);
+    c.send(msg('p', cstr('wrongguess1')));
+    const frames = await collectUntilClose(c);
+    const errs = frames.filter((m) => m.type === 'E');
+    assert.equal(errs.length, 1, `expected one ErrorResponse, got ${frames.map((m) => m.type).join(',')}`);
+    const fields = parseError(errs[0].payload);
+    assert.equal(fields.C, '28P01'); assert.equal(fields.S, 'FATAL');
+    assert.match(fields.M, /password authentication failed for user "alice"/);
+  });
+  await withPg({ authMethod: 'md5' }, async ({ port }) => {
+    const c = new Client(port);
+    c.send(startupFrame({ user: 'bob', database: 'shop' }));
+    const r = await c.readMessage();
+    assert.equal(r.payload.readInt32BE(0), 5);
+    c.send(msg('p', cstr(expectedMd5Resp('not-the-password', 'bob', r.payload.subarray(4, 8)))));
+    const frames = await collectUntilClose(c);
+    const errs = frames.filter((m) => m.type === 'E');
+    assert.equal(errs.length, 1, `expected one ErrorResponse, got ${frames.map((m) => m.type).join(',')}`);
+    assert.equal(parseError(errs[0].payload).C, '28P01');
+  });
+});
+
+test('SELECT from unknown table -> 42P01 with position; generic syntax error carries position', async () => {
+  await withPg({ authMethod: 'cleartext' }, async ({ port }) => {
+    const { c } = await authedClient(port, { user: 'alice', database: 'appdb', password: 'password' });
+    const sql = 'SELECT * FROM no_such_table_xyz';
+    let msgs = await query(c, sql);
+    assert.deepEqual(msgs.map((m) => m.type), ['E', 'Z']);
+    assert.equal(rowsOf(msgs).length, 0);
+    const fields = errOf(msgs);
+    assert.equal(fields.C, '42P01');
+    assert.equal(fields.M, 'relation "no_such_table_xyz" does not exist');
+    // P is the 1-based position real PG sends; clients render it as LINE 1: + caret.
+    assert.equal(fields.P, String(sql.indexOf('no_such_table_xyz') + 1));
+    msgs = await query(c, 'SELECT id FROM no_such_table_xyz WHERE id = 1');
+    assert.equal(errOf(msgs).C, '42P01');
+    assert.equal(rowsOf(msgs).length, 0);
+    msgs = await query(c, 'frobnicate table');
+    assert.equal(errOf(msgs).C, '42601');
+    assert.equal(errOf(msgs).P, '1');
+    assert.match(errOf(msgs).M, /syntax error at or near "frobnicate"/);
+    // Known tables still return rows.
+    msgs = await query(c, 'SELECT id, name FROM users LIMIT 1');
+    assert.equal(rowsOf(msgs).length, 1);
+    assert.equal(errOf(msgs), null);
+    await c.destroy();
+  });
+});
+
 test('X Terminate -> orderly session-end event', async () => {
   await withPg({ authMethod: 'cleartext' }, async ({ port, events }) => {
     const { c } = await authedClient(port, { password: 'password' });

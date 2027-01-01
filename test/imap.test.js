@@ -113,7 +113,7 @@ test('descriptor, greeting and CAPABILITY agree; unknown/NOOP/ID/LOGOUT', async 
   const m = /^\* OK \[CAPABILITY ([^\]]+)\] Dovecot ready\.$/.exec(greeting);
   assert.ok(m, greeting);
   const caps = m[1];
-  for (const want of ['IMAP4rev1', 'STARTTLS', 'AUTH=PLAIN', 'AUTH=LOGIN', 'IDLE', 'UIDPLUS', 'UNSELECT', 'ID']) assert.ok(caps.includes(want), want);
+  for (const want of ['IMAP4rev1', 'STARTTLS', 'LOGINDISABLED', 'SASL-IR', 'AUTH=PLAIN', 'AUTH=LOGIN', 'IDLE', 'UIDPLUS', 'UNSELECT', 'ID']) assert.ok(caps.includes(want), want);
 
   const cap = await client.cmd('CAPABILITY');
   assert.equal(cap.lines[0], `* CAPABILITY ${caps}`);
@@ -402,6 +402,8 @@ test('STARTTLS upgrade: real handshake, state reset, post-TLS CAPABILITY', async
   client.buf = '';
   const cap = await client.cmd('CAPABILITY');
   assert.ok(!cap.lines[0].includes('STARTTLS'), `post-TLS caps drop STARTTLS: ${cap.lines[0]}`);
+  assert.ok(!cap.lines[0].includes('LOGINDISABLED'), `post-TLS caps drop LOGINDISABLED: ${cap.lines[0]}`);
+  assert.ok(cap.lines[0].includes('SASL-IR'), `post-TLS caps keep SASL-IR: ${cap.lines[0]}`);
   const list = await client.cmd('LIST "" "*"');
   assert.match(list.last, / NO Not authenticated$/, 'login forgotten after STARTTLS');
   await login(client);

@@ -203,7 +203,7 @@ export function createTrap({ cfg, world, handle, telemetry, capture, adapt, fire
       const label = host?.label ?? 'www', set = session || out.server ? null : cookie.issue(sid, label);
       res.writeHead(out.status, out.says ?? STATUS_CODES[out.status], {
         Server: 'nginx',
-        ...(v ? {} : { 'X-Powered-By': 'Express', 'X-Request-Id': requestId, 'X-Robots-Tag': 'noindex, nofollow' }),
+        ...(v ? {} : { 'X-Request-Id': requestId, 'X-Robots-Tag': 'noindex, nofollow' }),
         ...(set ? { 'Set-Cookie': set } : {}), ...cors,
         ...(v ? own?.headers(host.label, requestId) : { 'Cache-Control': 'no-store' }),
         ...(own && html && !quiet ? { 'X-Robots-Tag': 'noindex, nofollow' } : {}), 'Content-Type': out.type,

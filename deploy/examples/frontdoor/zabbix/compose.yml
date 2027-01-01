@@ -8,7 +8,7 @@
 
 services:
   db:
-    image: postgres:16-alpine
+    image: postgres:16.8-alpine
     environment:
       POSTGRES_USER: zabbix
       POSTGRES_PASSWORD: zabbix123-change-me
@@ -18,7 +18,7 @@ services:
     networks: [appnet]
 
   zabbix-server:
-    image: zabbix/zabbix-server-pgsql:alpine-7.0-latest
+    image: zabbix/zabbix-server-pgsql:alpine-7.0.9
     environment:
       DB_SERVER_HOST: db
       POSTGRES_USER: zabbix
@@ -28,7 +28,7 @@ services:
     networks: [appnet]
 
   zabbix-web:
-    image: zabbix/zabbix-web-nginx-pgsql:alpine-7.0-latest
+    image: zabbix/zabbix-web-nginx-pgsql:alpine-7.0.9
     environment:
       DB_SERVER_HOST: db
       POSTGRES_USER: zabbix
@@ -49,7 +49,7 @@ services:
       - "127.0.0.1:9091:9091"
 
   frontend:
-    image: nginx:alpine
+    image: nginx:1.27.5-alpine
     depends_on: [zabbix-web, honeypot]
     volumes:
       - ./nginx.conf:/etc/nginx/nginx.conf:ro

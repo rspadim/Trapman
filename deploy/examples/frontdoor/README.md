@@ -21,6 +21,15 @@ Per-protocol routing examples — which mode each listener should use
 (reverse HTTP, stream passthrough, or direct publish) with copy-paste
 snippets and client checks: [`protocols.md`](protocols.md).
 
+Worked example with a real monitoring stack behind the door:
+[`zabbix/`](zabbix/README.md) — disposable Zabbix (pinned versions)
+as the protected service, honeypot as everything else.
+
+Prefer generating the bundle from a routing spec instead of editing
+this example by hand? [`tools/honeypot-proxy/`](../../../tools/honeypot-proxy/README.md)
+renders the same shapes (and the segmented networks) from
+`routes.json`.
+
 ## Run it
 
 1. Copy `.env.example` (this folder) to the repo-root `.env` and set
@@ -58,6 +67,8 @@ snippets and client checks: [`protocols.md`](protocols.md).
   and accept it.
 - A compromised real app and the honeypot share a host kernel and a
   Docker network. For anything beyond a lab, run the honeypot in its
-  own VM (see the multi-machine notes) and let only the front proxy
-  straddle the two.
+  own VM and let only the front proxy straddle the two — worked
+  example: [`zabbix/`](zabbix/README.md#splitting-this-across-machines),
+  theory: "Real service on a second machine" in
+  [`tools/honeypot-proxy/README.md`](../../../tools/honeypot-proxy/README.md).
 - The dashboard must never be published off loopback, in any topology.

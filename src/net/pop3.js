@@ -236,7 +236,8 @@ export const pop3 = {
       try { sid = typeof ctx.sidFor === 'function' ? String(ctx.sidFor(keyIp)) : W.hex(8, 'sid', keyIp); }
       catch { sid = hexFromKey(8, 'sid', keyIp); }
 
-      // APOP challenge in the greeting (RFC 1939), random per session.
+      // APOP challenge, random per session. Real Dovecot 2.4 sends a plain
+      // greeting with no stamp, so this is not sent in the greeting.
       const challenge = `<${randomBytes(16).toString('hex')}@${hostName}>`;
       let cur = socket, closed = false, ending = false;
       let buf = Buffer.alloc(0);
@@ -662,7 +663,7 @@ export const pop3 = {
       const greetingPromise = (async () => {
         await pause('greeting');
         if (!closed && !ending) {
-          const greeting = `+OK [${challenge}] Dovecot ready.\r\n`;
+          const greeting = `+OK Dovecot ready.\r\n`;
           emitEvent({ method: 'CONNECT', cmd: 'CONNECT', path: '/', status: 200 }, write(greeting));
         }
       })();

@@ -70,7 +70,7 @@ test('answers repeat exactly, carry the same headers and stay in the domain', as
     const pages = await crawl(role);
     assert.ok(pages.filter((p) => p.res.status === 200).length > 8, `${role} has few pages`);
     for (const { path, res, headers, label } of pages) {
-      assert.equal(names(res), 'server,set-cookie,x-powered-by,x-request-id', path);
+      assert.equal(names(res), 'server,set-cookie,x-request-id', path);
       assert.notEqual(res.status, 500);
       assert.doesNotMatch(res.text, boilerplate);
       assert.doesNotMatch(res.text, /undefined|NaN|\[object/, `${label}${path}`);

@@ -95,10 +95,10 @@ test('descriptor shape and ephemeral bind', () => {
   assert.ok(Number.isInteger(port) && port > 0);
 });
 
-test('greeting is Dovecot-style with an APOP challenge on our host', async (t) => {
+test('greeting is the plain Dovecot 2.4 shape, with no APOP stamp', async (t) => {
   const c = await connectClient(port);
   t.after(() => c.destroy());
-  assert.match(c.greeting, /^\+OK \[<[0-9a-f]+@mail\.example\.test>\] Dovecot ready\.$/);
+  assert.equal(c.greeting, '+OK Dovecot ready.');
   const ev = lastEvent((e) => e.method === 'CONNECT' && e.proto === 'pop3');
   assert.ok(ev && ev.status === 200 && ev.host === 'mail' && ev.path === '/');
 });
@@ -264,21 +264,14 @@ test('NOOP and unknown command in transaction state', async (t) => {
   await eof(c);
 });
 
-test('APOP accepts the md5 of challenge+decoy and rejects a bad digest', async (t) => {
+test('APOP bad digest is rejected (the plain greeting carries no challenge)', async (t) => {
   const { login, pw } = validLogin();
   const c = await connectClient(port);
   t.after(() => c.destroy());
-  const challenge = /(<[^>]+>)/.exec(c.greeting)[1];
-  const digest = createHash('md5').update(challenge + pw).digest('hex');
-  assert.equal(await c.cmd(`APOP ${login} ${digest}`), '+OK Logged in.');
-  assert.match(await c.cmd('STAT'), /^\+OK \d+ \d+$/);
-  const ev = lastEvent((e) => e.method === 'APOP' && e.authOk);
+  assert.equal(await c.cmd(`APOP ${login} ${'0'.repeat(32)}`), '-ERR [AUTH] Authentication failed.');
+  const ev = lastEvent((e) => e.method === 'APOP' && e.authOk === false);
   assert.ok(ev && ev.user === login);
   assert.ok(!JSON.stringify(ev).includes(pw));
-
-  const c2 = await connectClient(port);
-  t.after(() => c2.destroy());
-  assert.equal(await c2.cmd(`APOP ${login} ${'0'.repeat(32)}`), '-ERR [AUTH] Authentication failed.');
 });
 
 test('AUTH PLAIN (initial and continuation) and AUTH LOGIN', async (t) => {

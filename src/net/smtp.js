@@ -601,7 +601,8 @@ async function start(ctx) {
         ok = sameStr(pass, decoyPw(canonical)) || !!issuer;
       }
       // Uniform delay on every verdict, success and failure alike; a
-      // pre-TLS attempt is decoded and logged, then refused (538).
+      // pre-TLS attempt is decoded and logged, then refused (503, as Postfix
+      // answers when AUTH is not available before STARTTLS).
       await tarpit('auth', ipPlain);
       const mark = passMarkFor(opts.markSource !== undefined ? opts.markSource : pass);
       const base = {
@@ -609,10 +610,10 @@ async function start(ctx) {
         authOk: false, attempt: authAttempts, auth: false,
       };
       if (!tlsActive && tlsOk) {
-        await reply('538 5.7.11 Encryption required for authentication', 'AUTH', 538,
+        await reply('503 5.5.1 Error: authentication not available', 'AUTH', 503,
           { ...base, result: 'fail', tls: 'plain' });
         if (authAttempts >= MAX_AUTH) wantClose = true;
-        return { ok: false, status: 538 };
+        return { ok: false, status: 503 };
       }
       if (ok) {
         authUser = user; authBox = resolved.box; issuerSid = issuer;

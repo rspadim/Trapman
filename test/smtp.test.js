@@ -258,7 +258,7 @@ test('unauthenticated local delivery: relay refusal, DATA capture/redaction, eve
   assert.ok(!/alice@external/i.test(everything));
 });
 
-test('AUTH PLAIN/LOGIN capture pre-TLS (538), decoy and token accepted after STARTTLS', async (t) => {
+test('AUTH PLAIN/LOGIN capture pre-TLS (503), decoy and token accepted after STARTTLS', async (t) => {
   const h = await startHarness(t);
   const person = h.world.person(7);
   const login = person.login;
@@ -271,10 +271,10 @@ test('AUTH PLAIN/LOGIN capture pre-TLS (538), decoy and token accepted after STA
     const { client } = await connect(h);
     await client.cmd('EHLO tester.example');
     const rep = await client.cmd(plain(login, wrong));
-    assert.equal(rep.code, 538);
-    assert.match(rep.lines[0], /^538 5\.7\.11 Encryption required/);
+    assert.equal(rep.code, 503);
+    assert.match(rep.lines[0], /^503 5\.5\.1 Error: authentication not available$/);
     await client.cmd('QUIT');
-    const ev = await waitForEvent(h, 'AUTH', 538);
+    const ev = await waitForEvent(h, 'AUTH', 503);
     assert.equal(ev.user, login);
     assert.equal(ev.passMark, `[hidden:${h.world.hex(10, 'censor', wrong)}]`);
     assert.equal(ev.credMark, ev.passMark);
@@ -294,9 +294,9 @@ test('AUTH PLAIN/LOGIN capture pre-TLS (538), decoy and token accepted after STA
     assert.deepEqual(second.lines, ['334 UGFzc3dvcmQ6']);
     client.sendLine(b64(decoy));
     const verdict = await client.reply();
-    assert.equal(verdict.code, 538, 'even the right decoy password is refused pre-TLS');
+    assert.equal(verdict.code, 503, 'even the right decoy password is refused pre-TLS');
     await client.cmd('QUIT');
-    const ev = await waitForEvent(h, 'AUTH', 538);
+    const ev = await waitForEvent(h, 'AUTH', 503);
     assert.equal(ev.user, login);
     assert.equal(ev.passMark, `[hidden:${h.world.hex(10, 'censor', decoy)}]`);
     assert.ok(!JSON.stringify(h.events).includes(decoy));

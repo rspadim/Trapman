@@ -1116,13 +1116,31 @@ const smb = {
       if (dialectCount === 0 || 36 + dialectCount * 2 > body.length) throw new RangeError('negotiate dialects');
       const dialects = [];
       for (let i = 0; i < dialectCount; i++) dialects.push(body.readUInt16LE(36 + i * 2));
-      // Negotiate contexts (3.1.1): offset u32 + count u16 after the dialects.
+      // Negotiate contexts (3.1.1): MS-SMB2 2.2.3 puts NegotiateContextOffset
+      // (u32 at 28) + NegotiateContextCount (u16 at 32) + Reserved2 (u16 at
+      // 34) in the ClientStartTime slot, BEFORE the Dialects array at 36 —
+      // not after it. Reading them after the dialects made real clients
+      // (Samba/Windows, captured: offset 0x70=112, count 5 at 28/32) look
+      // context-less: the word at dEnd was the after-dialects padding plus
+      // the first context header (offset 65536, count 38), so no context was
+      // parsed and the 3.1.1 reply carried count 0 with no mandatory
+      // preauth context, which smbclient rejects (INVALID_NETWORK_RESPONSE).
       const offered = new Map();
       const dEnd = 36 + dialectCount * 2;
       let ctxOffset = 0, ctxCount = 0;
-      if (dialects.includes(0x0311) && body.length >= dEnd + 6) {
-        ctxOffset = body.readUInt32LE(dEnd);
-        ctxCount = body.readUInt16LE(dEnd + 4);
+      if (dialects.includes(0x0311) && body.length >= 36) {
+        ctxOffset = body.readUInt32LE(28);
+        ctxCount = body.readUInt16LE(32);
+        // Fallback only for legacy clients that used the misplaced
+        // after-dialects layout: when the spec fields carry no usable list
+        // but the after-dialects fields point inside this body.
+        if ((ctxCount === 0 || ctxOffset < 64 || ctxOffset - 64 >= body.length) && body.length >= dEnd + 6) {
+          const legacyOff = body.readUInt32LE(dEnd);
+          const legacyCount = body.readUInt16LE(dEnd + 4);
+          if (legacyCount > 0 && legacyCount <= 16 && legacyOff >= 64 && legacyOff - 64 < body.length) {
+            ctxOffset = legacyOff; ctxCount = legacyCount;
+          }
+        }
       }
       let netname = '';
       if (ctxCount > 0 && ctxOffset >= 64 && ctxOffset - 64 < body.length) {
@@ -1131,7 +1149,8 @@ const smb = {
           const type = body.readUInt16LE(p), len = body.readUInt16LE(p + 2);
           const data = body.subarray(p + 8, Math.min(body.length, p + 8 + len));
           offered.set(type, data);
-          if (type === 0x0004) { try { netname = data.toString('utf16le'); } catch { /* ignore */ } }
+          // SMB2_NETNAME_NEGOTIATE_CONTEXT_ID is 0x0005 (MS-SMB2 2.2.3.1).
+          if (type === 0x0005) { try { netname = data.toString('utf16le'); } catch { /* ignore */ } }
           const advance = 8 + len;
           const aligned = align8(p + advance);
           if (aligned <= p) break;
@@ -1157,27 +1176,55 @@ const smb = {
       // Response contexts: echo only offered, selectable ones (never netname).
       const ctxs = [];
       if (chosen === 0x0311) {
+        // u16-list contexts (MS-SMB2 2.2.3.1/2.2.4.x): a leading count u16
+        // followed by that many u16 ids; DataLength must equal 2+2*count
+        // (plus the salt for preauth: 4+2*count+saltLen). Reply with the
+        // ids this persona supports intersected with what the client
+        // offered, falling back to the legacy answer when there is no
+        // overlap (honeypot stays lenient for odd clients).
+        const offeredIds = (type, idsAt = 2) => {
+          const od = offered.get(type);
+          const out = [];
+          if (od && od.length >= 2) {
+            const n = od.readUInt16LE(0);
+            for (let i = 0; i < n && idsAt + i * 2 + 2 <= od.length; i++) out.push(od.readUInt16LE(idsAt + i * 2));
+          }
+          return out;
+        };
         if (offered.has(0x0001)) {
+          // PreauthIntegrityCapabilities: SHA-512 (id 1, the only hash this
+          // persona computes) when offered, else the client's first offer.
+          const algs = offeredIds(0x0001, 4); // ids follow count+saltLen here
+          const alg = algs.includes(1) ? 1 : (algs[0] ?? 1);
           const d = Buffer.alloc(4 + 2 + S.preSalt.length);
-          d.writeUInt16LE(1, 0); d.writeUInt16LE(S.preSalt.length, 2); d.writeUInt16LE(0x0001, 4);
+          d.writeUInt16LE(1, 0); d.writeUInt16LE(S.preSalt.length, 2); d.writeUInt16LE(alg, 4);
           S.preSalt.copy(d, 6);
           ctxs.push([0x0001, d]);
         }
         if (offered.has(0x0002)) {
-          // EncryptionCapabilities: AES-128-GCM + AES-128-CCM (valid cipher
-          // ids 2 and 1; cipher 0 is invalid and smbclient rejects the whole
-          // negotiate response). The session itself stays plaintext unless
-          // the client decides otherwise per-tree.
-          const d = Buffer.alloc(6);
-          d.writeUInt16LE(2, 0);
-          d.writeUInt16LE(2, 2);
-          d.writeUInt16LE(1, 4);
+          // EncryptionCapabilities response carries the ONE negotiated
+          // cipher (MS-SMB2 2.2.4.2): first server-preferred cipher the
+          // client offered (AES-128-GCM 2, else AES-128-CCM 1), so
+          // CipherCount=1 and DataLength=4. Sending both (count 2, len 6)
+          // is rejected by current smbclient with
+          // NT_STATUS_INVALID_NETWORK_RESPONSE (verified live, Samba
+          // 4.23.15), and cipher 0 is invalid outright. The session itself
+          // stays plaintext unless the client decides otherwise per-tree.
+          const prefs = [2, 1].filter((c) => offeredIds(0x0002).includes(c));
+          const ciphers = prefs.length ? prefs.slice(0, 1) : [2];
+          const d = Buffer.alloc(2 + ciphers.length * 2);
+          d.writeUInt16LE(ciphers.length, 0);
+          ciphers.forEach((c, i) => d.writeUInt16LE(c, 2 + i * 2));
           ctxs.push([0x0002, d]);
         }
         if (offered.has(0x0008)) {
-          // SigningCapabilities: HMAC-SHA256 only (algorithm 0).
-          const d = Buffer.alloc(4);
-          d.writeUInt16LE(1, 0); d.writeUInt16LE(0, 2);
+          // SigningCapabilities: AES-CMAC (1) for 3.1.1 when the client
+          // offered it (Samba/Windows offer [1,0] and reject an HMAC-SHA256
+          // answer at this dialect), else HMAC-SHA256 (0).
+          const algs = [offeredIds(0x0008).includes(1) ? 1 : 0];
+          const d = Buffer.alloc(2 + algs.length * 2);
+          d.writeUInt16LE(algs.length, 0);
+          algs.forEach((a, i) => d.writeUInt16LE(a, 2 + i * 2));
           ctxs.push([0x0008, d]);
         }
       }

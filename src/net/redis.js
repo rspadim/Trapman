@@ -544,8 +544,8 @@ def('keys', 2, 2, { ...F('generic', ['readonly', 'keyspace', 'blocking']), first
 def('scan', 2, -1, { ...F('generic', ['readonly', 'random', 'keyspace', 'blocking']), first: 0, last: 0, step: 0, summary: 'Incremental key scan.', complexity: 'O(N)' });
 def('dbsize', 1, 1, { ...F('generic', ['readonly', 'fast', 'keyaccess']), first: 0, last: 0, step: 0, summary: 'Database size.' });
 def('randomkey', 1, 1, { ...F('generic', ['readonly', 'random', 'fast', 'keyaccess']), first: 0, last: 0, step: 0, summary: 'Random key.' });
-def('flushdb', 1, 2, { ...F('server', ['write', 'fast', 'no_monitor']), summary: 'Flush current database (session only).' });
-def('flushall', 1, 2, { ...F('server', ['write', 'fast', 'no_monitor']), summary: 'Flush all databases (session only).' });
+def('flushdb', 1, 2, { ...F('server', ['write', 'fast', 'no_monitor']), summary: 'Flush current database.' });
+def('flushall', 1, 2, { ...F('server', ['write', 'fast', 'no_monitor']), summary: 'Flush all databases.' });
 def('multi', 1, 1, { ...F('transaction', ['fast', 'no_monitor']), summary: 'Start a transaction.' });
 def('exec', 1, 1, { ...F('transaction', ['write', 'fast', 'no_monitor']), summary: 'Execute a transaction.' });
 def('discard', 1, 1, { ...F('transaction', ['fast', 'no_monitor']), summary: 'Discard a transaction.' });
@@ -770,7 +770,7 @@ export const redisListener = {
     const personaBind = wPick(['0.0.0.0', '127.0.0.1 -::1'], 'redis', 'bind');
     const personaDir = wPick(['/var/lib/redis', '/data', '/var/lib/redis/data'], 'redis', 'dir');
 
-    // ---- fake dataset (immutable base; per-session overlay copies) -------
+    // ---- fake dataset (one shared store per listener instance) ----------
     function entryBytes(entry) {
       if (!entry) return 0;
       if (entry.type === 'string') return entry.v.length;
@@ -889,8 +889,9 @@ export const redisListener = {
       return dbs;
     }
     const BASE = buildDataset();
-    let baseBytes = 0;
-    for (const m of BASE) for (const [k, e] of m) baseBytes += Buffer.byteLength(k, 'latin1') + entryBytes(e);
+    let baseBytes = 0, baseKeys = 0;
+    for (const m of BASE) for (const [k, e] of m) { baseBytes += Buffer.byteLength(k, 'latin1') + entryBytes(e); baseKeys++; }
+    const storeStats = { keys: baseKeys, bytes: baseBytes };
 
     // ---- listener state ----------------------------------------------------
     const L = {
@@ -929,38 +930,32 @@ export const redisListener = {
       }
     }
     function getEntry(s, db, key) {
-      const ov = s.overlay.get(db);
-      if (ov && ov.has(key)) return ov.get(key);
-      if (s.flushed.has(db)) return null;
       return BASE[db].get(key) || null;
     }
     function effectiveKeys(s, db) {
-      const out = new Set();
-      if (!s.flushed.has(db)) for (const k of BASE[db].keys()) out.add(k);
-      const ov = s.overlay.get(db);
-      if (ov) for (const [k, v] of ov) { if (v === null) out.delete(k); else out.add(k); }
-      return sortByOrder(db, out);
-    }
-    function overlayBytesNow(s) {
-      let n = 0;
-      for (const m of s.overlay.values()) for (const e of m.values()) if (e) n += entryBytes(e);
-      return n;
+      return sortByOrder(db, BASE[db].keys());
     }
     function commitOverlay(s, db, key, entry) {
-      let ov = s.overlay.get(db);
-      const existed = ov && ov.has(key);
-      const old = existed ? ov.get(key) : undefined;
-      if (!existed && s.overlayKeyCount >= OVERLAY_MAX_KEYS) return false;
-      const oldBytes = old ? entryBytes(old) : 0;
-      const newBytes = entry ? entryBytes(entry) : 0;
-      if (s.overlayBytes - oldBytes + newBytes > OVERLAY_MAX_BYTES) return false;
-      if (!ov) { ov = new Map(); s.overlay.set(db, ov); }
-      ov.set(key, entry);
-      if (!existed) s.overlayKeyCount++;
-      s.overlayBytes += newBytes - oldBytes;
+      const map = BASE[db];
+      const old = map.get(key) || null;
+      const keyBytes = Buffer.byteLength(key, 'latin1');
+      const oldBytes = old ? keyBytes + entryBytes(old) : 0;
+      const newBytes = entry ? keyBytes + entryBytes(entry) : 0;
+      if (!old && entry && storeStats.keys >= baseKeys + OVERLAY_MAX_KEYS) return false;
+      if (storeStats.bytes - oldBytes + newBytes > baseBytes + OVERLAY_MAX_BYTES) return false;
+      if (entry) map.set(key, entry); else map.delete(key);
+      if (!old && entry) storeStats.keys++;
+      else if (old && !entry) storeStats.keys--;
+      storeStats.bytes += newBytes - oldBytes;
       L.rdbChanges++;
       L.replOffset++;
       return true;
+    }
+    function clearDb(db) {
+      const map = BASE[db];
+      for (const [k, e] of map) storeStats.bytes -= Buffer.byteLength(k, 'latin1') + entryBytes(e);
+      storeStats.keys -= map.size;
+      map.clear();
     }
     function writableClone(s, db, key, type, makeNew) {
       const cur = getEntry(s, db, key);
@@ -1247,9 +1242,7 @@ export const redisListener = {
     function buildInfo(s, section) {
       const now = Date.now();
       const upSec = Math.max(0, Math.floor((now - L.startedAt) / 1000));
-      let overlayAll = 0;
-      for (const sess of L.sessions) overlayAll += sess.overlayBytes || 0;
-      const used = 850000 + baseBytes + overlayAll + L.sessions.size * 1024;
+      const used = 850000 + storeStats.bytes + L.sessions.size * 1024;
       L.peakMemory = Math.max(L.peakMemory, used);
       const rss = Math.round(used * PERSONA.frag);
       const peak = Math.max(L.peakMemory, rss);
@@ -1360,10 +1353,6 @@ export const redisListener = {
       s.authed = false;
       s.authUser = null;
       s.consecAuthFail = 0;
-      s.overlay.clear();
-      s.overlayKeyCount = 0;
-      s.overlayBytes = 0;
-      s.flushed.clear();
       s.inMulti = false;
       s.multiQueue = [];
       s.db = 0;
@@ -2321,18 +2310,13 @@ export const redisListener = {
     handlers.persist = () => R(intNode(0));
     handlers.flushdb = (s, args) => {
       if (args[1] && !['ASYNC', 'SYNC'].includes(str(args[1]).toUpperCase())) return R(errSyntax());
-      s.flushed.add(s.db);
-      const old = s.overlay.get(s.db);
-      if (old) { for (const e of old.values()) if (e) s.overlayBytes -= entryBytes(e); s.overlayKeyCount -= old.size; s.overlay.delete(s.db); }
+      clearDb(s.db);
       L.rdbChanges++;
       return R(okNode());
     };
     handlers.flushall = (s, args) => {
       if (args[1] && !['ASYNC', 'SYNC'].includes(str(args[1]).toUpperCase())) return R(errSyntax());
-      for (let db = 0; db < 16; db++) s.flushed.add(db);
-      s.overlay.clear();
-      s.overlayKeyCount = 0;
-      s.overlayBytes = 0;
+      for (let db = 0; db < 16; db++) clearDb(db);
       L.rdbChanges++;
       return R(okNode());
     };
@@ -2620,8 +2604,6 @@ export const redisListener = {
         startedAt: Date.now(), lastActiveAt: Date.now(),
         proto: 2, authed: false, authUser: null, issuer: null,
         db: 0, clientName: null, libName: '', libVer: '',
-        overlay: new Map(), flushed: new Set(),
-        overlayKeyCount: 0, overlayBytes: 0,
         configOverrides: new Map(),
         inMulti: false, multiQueue: [],
         parser: new RespParser({ maxBulk: maxBulkCfg }),

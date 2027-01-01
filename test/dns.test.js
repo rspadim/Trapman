@@ -61,7 +61,7 @@ function buildQuery({ id = ++nextId, name = `www.${BASE}`, type = T.A, klass = 1
     const opt = Buffer.alloc(11);
     opt.writeUInt16BE(T.OPT, 1);
     opt.writeUInt16BE(edns.size ?? 1232, 3);
-    opt.writeUInt32BE(edns.doBit ? 0x8000 : 0, 5);
+    opt.writeUInt32BE((((edns.version ?? 0) & 0xff) << 16) | (edns.doBit ? 0x8000 : 0), 5);
     parts.push(opt);
   }
   if (trailing) parts.push(trailing);
@@ -442,7 +442,7 @@ test('ANY is truncated over UDP and complete over TCP', async () => {
   assert.equal(r.tc, true);
   assert.equal(r.rcode, 0);
   assert.equal(r.answers.length, 0);
-  assert.ok(got.raw.length <= Math.max(256, 4 * q.packet.length), 'amplification cap holds');
+  assert.ok(got.raw.length <= 512, 'no-EDNS UDP cap is the full 512 bytes');
   const ev = eventForId(at, q.id);
   assert.equal(ev.qtype, T.ANY);
   assert.equal(ev.truncated, true);
@@ -466,6 +466,22 @@ test('EDNS OPT is echoed when offered and absent otherwise', async () => {
 
   const plain = await udpQuery(buildQuery({ name: `www.${BASE}`, type: T.A }).packet);
   assert.equal(plain.additional.filter((x) => x.type === T.OPT).length, 0);
+
+  // EDNS version >0 gets BADVERS (extended rcode 16), our OPT at version 0.
+  const atBad = events.length;
+  const badQ = buildQuery({ name: `www.${BASE}`, type: T.A, edns: { size: 1232, version: 1 } });
+  const bad = await udpQuery(badQ.packet);
+  const badOpt = bad.additional.find((x) => x.type === T.OPT);
+  assert.ok(badOpt, 'BADVERS carries an OPT');
+  assert.equal((badOpt.extendedRcode << 4) | bad.rcode, 16, 'extended rcode is BADVERS');
+  assert.equal(badOpt.version, 0);
+  assert.equal(bad.answers.length, 0);
+  assert.equal(bad.tc, false);
+  const badEv = eventForId(atBad, badQ.id);
+  assert.ok(badEv);
+  assert.equal(badEv.rcode, 16);
+  assert.equal(badEv.rcodeName, 'BADVERS');
+  assert.equal(badEv.outcome, 'badvers');
 });
 
 test('opcode, qdcount, pointer and malformed packets', async () => {

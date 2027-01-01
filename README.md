@@ -176,7 +176,7 @@ query values are checked in memory and dropped, unless the [full capture](#full-
 | `src/dashboard*`, `src/map.client.js` | The dashboard and the network map |
 | `src/access.js`, `src/token.js`, `src/login*` | The token for the dashboard, and the command that makes one |
 | `deploy/setup.sh` | Server setup |
-| `docs/specs/` | One design note per protocol; `docs/audits/` holds the audits behind them |
+| `docs/specs/` | One design note per protocol |
 | `deploy/reset.sh` | A new secret and network on that server |
 
 ## Generating world content
@@ -645,8 +645,8 @@ None of the fork's additions above is upstream yet, and none is presented as if 
 which by design lands last, since it imports what the others provide) are proposed one protocol
 at a time in [the series issue](https://github.com/colombo-77/Trapman/issues/98), which maps
 every PR, what is open, and what was closed. Drop any protocol that does not fit; the rest
-stand without it. The front-door generator, the world and fleet tools and the audits in
-`docs/audits/` stay on the fork for now — upstream's call, not this README's.
+stand without it. The front-door generator and the world and fleet tools stay on the fork for now —
+upstream's call, not this README's.
 
 ## Ideas for later
 

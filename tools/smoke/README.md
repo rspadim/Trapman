@@ -68,7 +68,7 @@ by the raw wire-level checks in `scripts/suspect-net.mjs`.)
 
 21 pass, 0 fail, 0 skip on the last full matrix run. The historical
 findings F1 (SMB negotiate) and F2 (MySQL auth) in
-`docs/audits/smoke-matrix.md` predate their fixes; F3 (POP3 curl SASL
+the fork's local audit notes (kept outside the repo) predate their fixes; F3 (POP3 curl SASL
 stall) is the remaining known partial (see pop3 row):
 
 | proto | result | note |

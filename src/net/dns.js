@@ -508,22 +508,23 @@ const dns = {
       return Buffer.concat([head, echo || Buffer.alloc(0), ...answers, ...authority, ...additional, ...(opt ? [opt] : [])]);
     };
 
-    const optBufferFor = (edns) => {
+    const optBufferFor = (edns, extRcode = 0) => {
       if (!edns) return null;
       const buf = Buffer.alloc(11);
       buf.writeUInt16BE(TYPE.OPT, 1);
       buf.writeUInt16BE(clamp(Math.max(1232, edns.size || 1232), 1232, 4096), 3);
-      // TTL stays 0: extended rcode 0, version 0, DO cleared (we serve no DNSSEC).
+      // TTL: extended rcode in the top byte, version 0, DO cleared (no DNSSEC).
+      buf.writeUInt32BE(((extRcode & 0xff) << 24) >>> 0, 5);
       return buf;
     };
 
     const buildForPlan = (plan, question, header, edns, meta, requestLength) => {
       const echo = question?.echo || null;
-      const opt = optBufferFor(edns);
+      const opt = optBufferFor(edns, plan.extRcode || 0);
       let limit;
       if (meta.transport === 'tcp') limit = MAX_MESSAGE;
       else if (edns) limit = clamp(edns.size || 512, 512, MAX_MESSAGE);
-      else limit = Math.min(512, Math.max(256, 4 * requestLength));
+      else limit = 512;
       limit = Math.max(limit, 12 + (echo?.length || 0) + (opt ? opt.length : 0));
 
       const encoded = {
@@ -804,7 +805,12 @@ const dns = {
       questionFields.ednsSize = edns ? edns.size : null;
 
       let plan;
-      if (header.opcode !== 0) {
+      if (edns && edns.version > 0) {
+        // RFC 6891: a higher EDNS version than we speak gets BADVERS (extended
+        // rcode 16) with our OPT at version 0, like BIND.
+        const inZone = qname === base || qname.endsWith(`.${base}`) || isReverseName(qname);
+        plan = { answers: [], authority: [], additional: [], rcode: 0, extRcode: 1, aa: inZone, outcome: 'badvers' };
+      } else if (header.opcode !== 0) {
         const inZone = qname === base || qname.endsWith(`.${base}`) || isReverseName(qname);
         plan = { answers: [], authority: [], additional: [], rcode: 4, aa: inZone, outcome: 'notimp' };
       } else {
@@ -831,13 +837,14 @@ const dns = {
 
       const built = buildForPlan(plan, question, header, edns, meta, buf.length);
       const outcome = built.truncated && !plan.forceTruncated && plan.rcode === 0 && plan.outcome === 'ok' ? 'truncated' : plan.outcome;
+      const effectiveRcode = plan.extRcode ? ((plan.extRcode << 4) | (plan.rcode & 0xf)) : plan.rcode;
       return finish(built.buf, {
         ...questionFields,
         ednsVersion: edns ? edns.version : null,
         doBit: edns ? edns.doBit : false,
-        rcode: plan.rcode,
-        rcodeName: RCODE_NAMES[plan.rcode] || `RCODE${plan.rcode}`,
-        status: plan.rcode,
+        rcode: effectiveRcode,
+        rcodeName: effectiveRcode === 16 ? 'BADVERS' : RCODE_NAMES[plan.rcode] || `RCODE${plan.rcode}`,
+        status: effectiveRcode,
         outcome,
         aa: !!plan.aa,
         ra: false,

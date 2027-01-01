@@ -547,7 +547,7 @@ test('writes: SET options, ranges, counters, hash/list/set mutations', async () 
     assert.equal((await c.cmd('SADD', 'ws', 'm1')).value, 0);
     const popped = bulkStr(await c.cmd('SPOP', 'ws'));
     assert.ok(['m1', 'm2'].includes(popped));
-    assert.equal((await c.cmd('SCARD', 'ws')).value, 1, 'SPOP materialises in the overlay');
+    assert.equal((await c.cmd('SCARD', 'ws')).value, 1, 'SPOP removes the member from the shared store');
     c.close();
   });
 });
@@ -571,32 +571,53 @@ test('MULTI/EXEC ordering and nested-MULTI errors', async () => {
   });
 });
 
-test('overlay isolation between sessions and after close; FLUSHDB is session-scoped', async () => {
+test('shared dataset across sessions and after close; FLUSHDB flushes the shared store', async () => {
   await withServer(async (h) => {
     const a = await authedClient(h.port, h.token);
     await a.cmd('SELECT', '0');
     const baseKeys = bulkStrList(await a.cmd('KEYS', '*'));
     const firstString = baseKeys.find((k) => k.startsWith('session:'));
-    const baseVal = bulkStr(await a.cmd('GET', firstString));
-    assert.equal((await a.cmd('SET', 'iso-only-a', 'A')).value, 'OK');
+    assert.equal((await a.cmd('SET', 'shared-only-a', 'A')).value, 'OK');
     assert.equal((await a.cmd('SET', firstString, 'overridden')).value, 'OK');
 
     const b = await authedClient(h.port, h.token);
-    assert.deepEqual(await b.cmd('GET', 'iso-only-a'), { type: 'bulk', value: null });
-    assert.equal(bulkStr(await b.cmd('GET', firstString)), baseVal, 'other session sees the base value');
+    assert.equal(bulkStr(await b.cmd('GET', 'shared-only-a')), 'A', 'writes are visible to other connections');
+    assert.equal(bulkStr(await b.cmd('GET', firstString)), 'overridden', 'other session sees the shared write');
     b.close();
     a.close();
 
     const c2 = await authedClient(h.port, h.token);
-    assert.equal(bulkStr(await c2.cmd('GET', firstString)), baseVal, 'overlay dropped on close');
-    assert.deepEqual(await c2.cmd('GET', 'iso-only-a'), { type: 'bulk', value: null });
+    assert.equal(bulkStr(await c2.cmd('GET', firstString)), 'overridden', 'shared writes persist after the writer disconnects');
+    assert.equal(bulkStr(await c2.cmd('GET', 'shared-only-a')), 'A');
     assert.equal((await c2.cmd('FLUSHDB')).value, 'OK');
     assert.equal((await c2.cmd('DBSIZE')).value, 0);
     assert.deepEqual(bulkStrList(await c2.cmd('KEYS', '*')), []);
     const c3 = await authedClient(h.port, h.token);
-    assert.equal((await c3.cmd('DBSIZE')).value, baseKeys.length, 'FLUSHDB must not affect other sessions');
+    assert.equal((await c3.cmd('DBSIZE')).value, 0, 'FLUSHDB flushes the shared store for all sessions');
+    assert.deepEqual(await c3.cmd('GET', 'shared-only-a'), { type: 'bulk', value: null });
     c2.close();
     c3.close();
+  });
+});
+
+test('shared store regression: SET k v on conn A, GET k on conn B returns v', async () => {
+  await withServer(async (h) => {
+    const a = await authedClient(h.port, h.token);
+    assert.equal((await a.cmd('SET', 'shared-regression-k', 'shared-regression-v')).value, 'OK');
+    const b = await authedClient(h.port, h.token);
+    assert.equal(bulkStr(await b.cmd('GET', 'shared-regression-k')), 'shared-regression-v');
+    assert.equal((await b.cmd('EXISTS', 'shared-regression-k')).value, 1);
+    // Auth and selected DB stay per-connection.
+    const unauth = await Client.connect(h.port);
+    const gated = await unauth.cmd('GET', 'shared-regression-k');
+    assert.equal(gated.type, 'error');
+    assert.match(gated.value, /^NOAUTH /);
+    unauth.close();
+    assert.equal((await b.cmd('SELECT', '1')).value, 'OK');
+    assert.deepEqual(await b.cmd('GET', 'shared-regression-k'), { type: 'bulk', value: null }, 'db1 is a separate database');
+    assert.equal(bulkStr(await a.cmd('GET', 'shared-regression-k')), 'shared-regression-v', 'conn A remains on db0');
+    a.close();
+    b.close();
   });
 });
 

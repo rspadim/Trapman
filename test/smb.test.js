@@ -164,7 +164,7 @@ function parseCompound(payload) {
 const align8 = (n) => (n + 7) & ~7;
 
 const CTX_PREAUTH = 0x0001, CTX_ENCRYPTION = 0x0002, CTX_COMPRESSION = 0x0003,
-  CTX_NETNAME = 0x0004, CTX_SIGNING = 0x0008;
+  CTX_NETNAME = 0x0005, CTX_SIGNING = 0x0008; // MS-SMB2 2.2.3.1 context ids (netname is 5, not 4)
 function ctxData(type) {
   if (type === CTX_PREAUTH) {
     const d = Buffer.alloc(4 + 2 + 32);
@@ -174,7 +174,7 @@ function ctxData(type) {
   if (type === CTX_ENCRYPTION) {
     const d = Buffer.alloc(8);
     d.writeUInt16LE(3, 0);
-    [2, 3, 0].forEach((c, i) => d.writeUInt16LE(c, 2 + i * 2));
+    [2, 1, 3].forEach((c, i) => d.writeUInt16LE(c, 2 + i * 2)); // valid cipher ids only (0 is none/invalid)
     return d;
   }
   if (type === CTX_SIGNING) {
@@ -191,7 +191,10 @@ function ctxData(type) {
   return Buffer.alloc(0);
 }
 function negotiateBody({ dialects = [0x0202, 0x0210, 0x0300, 0x0302, 0x0311], contexts = [] } = {}) {
-  const fixedLen = 36 + dialects.length * 2 + (contexts.length ? 8 : 0);
+  // MS-SMB2 2.2.3: NegotiateContextOffset/Count live at body 28/32 (the
+  // ClientStartTime slot), BEFORE the Dialects array at 36. The old builder
+  // wrote them after the dialects, which no real client sends.
+  const fixedLen = 36 + dialects.length * 2;
   const ctxStart = contexts.length ? align8(64 + fixedLen) : 0;
   const ctxParts = [];
   let rel = contexts.length ? ctxStart - 64 : fixedLen;
@@ -212,9 +215,8 @@ function negotiateBody({ dialects = [0x0202, 0x0210, 0x0300, 0x0302, 0x0311], co
   body.writeUInt16LE(1, 4);
   dialects.forEach((d, i) => body.writeUInt16LE(d, 36 + i * 2));
   if (contexts.length) {
-    const dEnd = 36 + dialects.length * 2;
-    body.writeUInt32LE(ctxStart, dEnd);
-    body.writeUInt16LE(contexts.length, dEnd + 4);
+    body.writeUInt32LE(ctxStart, 28); // NegotiateContextOffset (header-relative)
+    body.writeUInt16LE(contexts.length, 32); // NegotiateContextCount; Reserved2 at 34 stays 0
     let at = ctxStart - 64;
     for (const part of ctxParts) { part.copy(body, at); at += part.length; }
   }
@@ -531,8 +533,11 @@ test('negotiate 3.1.1: dialect, caps, guidance, context echo rules', async () =>
     assert.equal(pre.readUInt16LE(4), 1);
     assert.equal(pre.length, 4 + 2 + 32);
     const enc = ctxs[1].data;
-    assert.equal(enc.readUInt16LE(0), 2);
-    assert.deepEqual([enc.readUInt16LE(2), enc.readUInt16LE(4)], [2, 1]);
+    // Response carries the single negotiated cipher (count 1, DataLength 4);
+    // a count-2 list is rejected by modern smbclient (verified live).
+    assert.equal(enc.readUInt16LE(0), 1);
+    assert.equal(enc.length, 4);
+    assert.equal(enc.readUInt16LE(2), 2);
     assert.deepEqual([ctxs[2].data.readUInt16LE(0), ctxs[2].data.readUInt16LE(2)], [1, 0]);
     const ev = events.slice(evAt).find((e) => e.event === 'smb.negotiate');
     assert.ok(ev);
@@ -548,6 +553,66 @@ test('negotiate 3.1.1: dialect, caps, guidance, context echo rules', async () =>
     c.socket.write(Buffer.from([0x85, 0, 0, 0]));
     const er2 = await c.request(msg2(0x000d, echoBody, { mid: 10, session: 0n }));
     assert.equal(parseHdr2(er2).status, 0);
+  } finally { c.destroy(); }
+});
+
+test('negotiate 3.1.1 contexts parse strictly like a real client (regression: spec offset at 28/32)', async () => {
+  const c = await Raw.open();
+  try {
+    // The request itself must use the MS-SMB2 2.2.3 layout: offset/count in
+    // the ClientStartTime slot (28/32), dialects at 36, contexts 8-aligned
+    // after padding. A real smbclient put offset=112,count=5 there; reading
+    // after the dialects yielded count 0 and a context-less 3.1.1 reply.
+    const offered = [CTX_PREAUTH, CTX_ENCRYPTION, CTX_SIGNING, CTX_NETNAME];
+    const req = negotiateBody({ contexts: offered });
+    assert.equal(req.readUInt32LE(28) % 8, 0);
+    assert.equal(req.readUInt32LE(28), align8(64 + 36 + 5 * 2));
+    assert.equal(req.readUInt16LE(32), offered.length);
+    assert.equal(req.readUInt16LE(36), 0x0202);
+    const { body } = await negotiate(c, { contexts: offered });
+    assert.equal(body.readUInt16LE(4), 0x0311);
+    const count = body.readUInt16LE(6);
+    const off = body.readUInt32LE(60);
+    assert.equal(count, 3, 'preauth+encryption+signing echoed, netname never selected');
+    assert.ok(count > 0 && off >= 128 && off % 8 === 0, 'context list present and 8-aligned (header-relative)');
+    // Walk contexts as a strict client: ContextType(2) DataLength(2)
+    // Reserved(4)=0, then Data; next context at first 8-aligned offset,
+    // inter-context padding zero, DataLength covering the declared lists.
+    const seen = [];
+    let pos = off;
+    for (let i = 0; i < count; i++) {
+      assert.equal(pos % 8, 0, `context ${i} 8-aligned`);
+      const p = pos - 64;
+      const type = body.readUInt16LE(p), len = body.readUInt16LE(p + 2);
+      assert.equal(body.readUInt32LE(p + 4), 0, 'reserved zero');
+      assert.ok(p + 8 + len <= body.length, 'data within body');
+      const data = body.subarray(p + 8, p + 8 + len);
+      seen.push({ type, data });
+      if (type === CTX_PREAUTH) {
+        const nAlg = data.readUInt16LE(0), saltLen = data.readUInt16LE(2);
+        assert.equal(len, 4 + 2 * nAlg + saltLen, 'preauth DataLength = 4+2*count+saltLen');
+        assert.equal(nAlg, 1); assert.equal(saltLen, 32); assert.equal(data.readUInt16LE(4), 1, 'SHA-512 offered');
+      } else if (type === CTX_ENCRYPTION) {
+        const nCipher = data.readUInt16LE(0);
+        assert.equal(len, 2 + 2 * nCipher, 'encryption DataLength = 2+2*CipherCount');
+        assert.equal(nCipher, 1, 'exactly one negotiated cipher (current smbclient rejects count>1)');
+        const ciphers = Array.from({ length: nCipher }, (_, k) => data.readUInt16LE(2 + k * 2));
+        assert.ok(ciphers.every((x) => x === 1 || x === 2), 'only supported non-zero ciphers');
+        assert.ok(ciphers.every((x) => [2, 1, 3].includes(x)), 'ciphers subset of what client offered');
+      } else if (type === CTX_SIGNING) {
+        const nAlg = data.readUInt16LE(0);
+        assert.equal(len, 2 + 2 * nAlg, 'signing DataLength = 2+2*SigningAlgorithmCount');
+        assert.deepEqual(Array.from({ length: nAlg }, (_, k) => data.readUInt16LE(2 + k * 2)), [0]);
+      } else {
+        assert.fail(`unexpected context type 0x${type.toString(16)}`);
+      }
+      const next = align8(pos + 8 + len);
+      if (i + 1 < count) {
+        assert.ok(body.subarray(pos + 8 + len, next).every((b) => b === 0), 'inter-context padding zero');
+      }
+      pos = next;
+    }
+    assert.deepEqual(seen.map((x) => x.type), [CTX_PREAUTH, CTX_ENCRYPTION, CTX_SIGNING]);
   } finally { c.destroy(); }
 });
 

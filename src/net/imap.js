@@ -482,7 +482,10 @@ export default {
     const epochMs = mailStore.epoch;
     let tlsCred = null;
     try { tlsCred = buildTls(world, mailHost, company, epochMs); } catch { tlsCred = null; }
-    const caps = (tlsOn) => `IMAP4rev1${tlsCred && !tlsOn ? ' STARTTLS' : ''} CHILDREN IDLE LOGIN-REFERRALS MULTIAPPEND UNSELECT UIDPLUS LITERAL+ AUTH=PLAIN AUTH=LOGIN ID`;
+    // Pre-TLS Dovecot shape: STARTTLS + LOGINDISABLED (advisory here — LOGIN
+    // before TLS is still accepted, as with disable_plaintext_auth=no), both
+    // dropped after the upgrade; SASL-IR is offered in either state.
+    const caps = (tlsOn) => `IMAP4rev1${tlsCred && !tlsOn ? ' STARTTLS LOGINDISABLED' : ''} CHILDREN IDLE LOGIN-REFERRALS MULTIAPPEND UNSELECT UIDPLUS LITERAL+ SASL-IR AUTH=PLAIN AUTH=LOGIN ID`;
     const lineMax = pickNum(cfg.imapLineMax, cfg.lineMax) || 8192;
     const maxLiteral = Math.floor(pickNum(cfg.mailMaxBytes, cfg.imapMaxBytes, cfg.maxBytes) || 2097152);
     const maxCommands = Math.floor(pickNum(cfg.imapMaxCommands) || 500);

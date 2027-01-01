@@ -83,3 +83,34 @@ cp /tmp/hp-zabbix-out/nginx.conf deploy/examples/frontdoor/zabbix/nginx.conf
 - This generic shape (real/decoy/default routing through the generated
   nginx on segmented networks) is covered by
   `test/frontdoor-integration.test.js` in the repo root, Docker-gated.
+
+## Splitting this across machines
+
+The compose above keeps every container on one Docker host — fine for a
+lab. For anything beyond it, split along the same seams the networks
+already draw (this is the shape `tools/honeypot-proxy/README.md`
+calls the VM straddle):
+
+| Host | Runs | Reachable from |
+|---|---|---|
+| **A — monitoring** | `db`, `zabbix-server`, `zabbix-web` (this compose, minus frontend/honeypot) | only the frontend host, and only `zabbix-web:8080` |
+| **B — honeypot** | `honeypot` service only (root compose, `HP_PROTOCOLS=all`) | only the frontend host, only the maze port the front door dials |
+| **C — front door** | `frontend` (`nginx.conf` from this folder) | the internet on its listen ports; A and B by IP |
+
+Concretely, in the generated `nginx.conf` rewrite the two upstream
+`server` lines to the machines' addresses (the `resolve` lesson above:
+Docker DNS names do not cross hosts):
+
+```nginx
+upstream v_zabbix_example_test_8080 { server 192.168.10.50:8080; }  # host A, zabbix-web
+upstream v_old_example_test_8080    { server 192.168.10.60:8088; }  # host B, honeypot maze
+# (the default-server upstream follows the honeypot line the same way)
+```
+
+Then host A's firewall accepts `8080` only from C, host B accepts
+`8088` only from C, and C's firewall is the only one facing the
+internet. A compromised B still cannot reach A: its egress is DROPPED
+by the honeypot image itself, and there is no route in your VLAN
+either. Verify after the split with the same three curls as above,
+plus one negative check: from B, `curl http://192.168.10.50:8080/`
+must time out.
