@@ -519,6 +519,15 @@ const snmp = {
         });
       }
 
+      if (community !== 'public') {
+        // Real snmpd silently drops unknown communities; answering them
+        // finger-prints the honeypot. Only 'public' is recognized here.
+        return finish(null, {
+          ...common, outcome: 'wrong-community', status: 200, result: 'dropped',
+          dropped: true, dropReason: 'wrong-community', errorStatus: null,
+        });
+      }
+
       await tarpitWait(NAME, 5);
 
       const echoVarbinds = () => varbinds.map((v) => varbindTlv(v.arcs, NULL_TLV));

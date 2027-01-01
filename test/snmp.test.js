@@ -261,10 +261,11 @@ test('GetBulk (0xA5) is unimplemented -> genErr(5); Set on read-only agent -> no
 test('community captured as a mark only (raw secret never in events)', async () => {
   const at = main.events.length;
   const resp = await query(main.port, buildRequest({ community: 's3cr3tComm', requestId: 31, oids: [SYS_NAME] }));
-  assert.ok(resp);
+  assert.equal(resp, null, 'unknown communities are dropped silently, like real snmpd');
   const evs = main.events.slice(at).filter((e) => e.proto === 'snmp');
   const ev = evs.find((e) => e.requestId === 31);
   assert.ok(ev, 'event for the secret-community query');
+  assert.equal(ev.outcome, 'wrong-community');
   assert.equal(ev.version, 'v2c');
   assert.equal(ev.pdu, 'get');
   assert.match(ev.communityMark || '', /^\[hidden:[0-9a-f]{10}\]$/);
@@ -293,4 +294,9 @@ test('close is idempotent and drain exists', async () => {
   await main.close();
   await main.close();
   await sleep(10);
+});
+
+test('wrong community is dropped silently (no response)', async () => {
+  const resp = await query(main.port, buildRequest({ version: 1, community: 'notpubliczz', oids: [SYS_DESCR] }));
+  assert.equal(resp, null);
 });
