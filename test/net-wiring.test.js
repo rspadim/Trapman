@@ -35,8 +35,11 @@ test('net wiring starts enabled listeners, serves them, and closes cleanly', asy
   assert.ok(app.netPorts.telnet > 0, 'telnet bound on an ephemeral port');
 
   const redis = await connect(app.netPorts.redis);
+  // Protected persona: commands before AUTH are refused, wrong AUTH rejected.
   redis.write('*1\r\n$4\r\nPING\r\n');
-  assert.match(await readUntil(redis, ['+PONG']), /\+PONG/);
+  assert.match(await readUntil(redis, ['NOAUTH']), /NOAUTH/);
+  redis.write('*2\r\n$4\r\nAUTH\r\n$7\r\nwrongpw\r\n');
+  assert.match(await readUntil(redis, ['WRONGPASS', '+OK']), /WRONGPASS/);
   redis.destroy();
 
   const telnet = await connect(app.netPorts.telnet);
