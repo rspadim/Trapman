@@ -1,10 +1,28 @@
-FROM node:20-alpine
+FROM node:24-alpine
+
+# iptables: blocks outbound network traffic in the container netns (see docker/entrypoint.sh).
+# su-exec: drops to the node user after the firewall is applied.
+RUN apk add --no-cache iptables su-exec
+
 WORKDIR /app
+
 COPY package.json LICENSE NOTICE ./
 COPY src ./src
-RUN mkdir /data && chown node:node /data
-USER node
-ENV TRAP_HOST=0.0.0.0 DASH_HOST=0.0.0.0 TRAP_DATA_DIR=/data
+COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
+
+RUN chmod 755 /usr/local/bin/entrypoint.sh \
+ && mkdir -p /data \
+ && chown node:node /data
+
+ENV TRAP_HOST=0.0.0.0 \
+    DASH_HOST=0.0.0.0 \
+    TRAP_DATA_DIR=/data \
+    HP_PROTOCOLS=all
+
 VOLUME /data
-EXPOSE 8088 9091
+
+# Maze HTTP, dashboard, and the native ports (not implemented yet in phases 1-3).
+EXPOSE 8088 9091 22 23 53/tcp 53/udp 25 110 143 445 1433 3306 5432 6379
+
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 CMD ["node", "src/main.js"]

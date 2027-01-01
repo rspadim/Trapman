@@ -3,3 +3,6 @@ data/
 private/
 node_modules/
 .env
+tools/gen-world/world-corpus.json
+tools/gen-world/candidates.json
+test-run.log

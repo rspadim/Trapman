@@ -1,18 +1,66 @@
+name: honeypot-machine
+
+# Host ports: loopback and high ports by default, so they clash with nothing
+# on the host. To listen on the LAN/internet, copy .env.example to .env, set
+# HP_BIND to 0.0.0.0 and HP_PORT_* to the native ports (22, 23, 53, 25, 110,
+# 143, 445, 1433, 3306, 5432, 6379). Do that only on a dedicated VM/VLAN,
+# never on a work machine.
+
 services:
-  trapman:
+  honeypot:
     build: .
+    image: honeypot-machine:local
     init: true
     restart: unless-stopped
-    ports:
-      - "127.0.0.1:8088:8088" # the maze
-      - "127.0.0.1:9091:9091" # the dashboard: keep this one on loopback
-    volumes:
-      - trap-data:/data
     read_only: true
     cap_drop: [ALL]
+    # Entry point only (iptables, /data ownership, su-exec); node runs without caps.
+    cap_add: [NET_ADMIN, CHOWN, SETUID, SETGID]
     security_opt: ["no-new-privileges:true"]
+    # Ports < 1024 inside the container, without running as root (22, 23, 53, 25, ...).
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: "0"
+    # No embedded Docker DNS: it would leave through the daemon and punch the block.
+    dns: ["127.0.0.1"]
     mem_limit: 512m
-    cpus: 1
-    pids_limit: 100
+    pids_limit: 256
+    tmpfs:
+      - /tmp
+      - /run
+    volumes:
+      - hp-data:/data
+    environment:
+      TRAP_DATA_DIR: /data
+    env_file:
+      - path: .env
+        required: false
+    ports:
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_HTTP:-8088}:8088"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_DASH:-9091}:9091"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_SSH:-2222}:22"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_TELNET:-23023}:23"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_DNS:-15353}:53/udp"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_DNS:-15353}:53/tcp"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_SMTP:-25025}:25"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_POP3:-1110}:110"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_IMAP:-1143}:143"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_SMB:-1445}:445"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_MYSQL:-13306}:3306"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_PGSQL:-15432}:5432"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_TDS:-11433}:1433"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_REDIS:-16379}:6379"
+
+  # Tests/commands without installing Node on the host:
+  #   docker compose run --rm dev npm test
+  dev:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.dev
+    profiles: ["tools"]
+    working_dir: /app
+    volumes:
+      - .:/app
+    command: ["npm", "test"]
+
 volumes:
-  trap-data:
+  hp-data:

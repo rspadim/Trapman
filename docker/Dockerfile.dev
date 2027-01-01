@@ -1,0 +1,5 @@
+FROM node:24-alpine
+
+# The test suite shells out to the openssl CLI (test/puzzles.test.js);
+# the plain alpine image does not ship it.
+RUN apk add --no-cache openssl
