@@ -1,0 +1,13 @@
+# BuildKit honors this file (named after the Dockerfile) instead of the
+# repo-root .dockerignore when building with:
+#   docker build -f tools/smoke/Dockerfile -t honeypot-smoke .
+# It replicates the root exclusions and re-includes tools/smoke/, which the
+# root .dockerignore would otherwise exclude wholesale (`tools`).
+data
+private
+node_modules
+.git
+.env
+tools/*
+!tools/smoke
+!tools/smoke/**
