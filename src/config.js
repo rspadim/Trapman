@@ -55,7 +55,7 @@ export function loadConfig(env = process.env) {
   // Empty HP_PROTOCOLS (the default) starts no listeners: bare runs and the
   // upstream test suite stay byte-identical. The Docker image sets all.
   const KNOWN_NET = ['ssh', 'telnet', 'dns', 'smtp', 'pop3', 'imap', 'smb', 'mysql', 'postgresql', 'redis',
-    'tds', 'ftp', 'nntp', 'whois', 'finger', 'gopher', 'ident', 'tftp', 'ldap', 'proxy-decoy', 'memcached', 'mqtt', 'snmp'];
+    'tds', 'ftp', 'nntp', 'whois', 'finger', 'gopher', 'ident', 'tftp', 'ldap', 'proxy-decoy', 'memcached', 'mqtt', 'snmp', 'wireguard'];
   const netPorts = {
     ssh: number(env, 'HP_SSH_PORT', 22, 0, 65535, true),
     telnet: number(env, 'HP_TELNET_PORT', 23, 0, 65535, true),
@@ -81,6 +81,7 @@ export function loadConfig(env = process.env) {
     memcached: number(env, 'HP_MEMCACHED_PORT', 11211, 0, 65535, true),
     mqtt: number(env, 'HP_MQTT_PORT', 1883, 0, 65535, true),
     snmp: number(env, 'HP_SNMP_PORT', 161, 0, 65535, true),
+    wireguard: number(env, 'HP_WIREGUARD_PORT', 51820, 0, 65535, true),
   };
   netPorts['proxy-decoy'] = netPorts.socks; // enabled-name alias for the SOCKS listener
   const protoList = (env.HP_PROTOCOLS || '').toLowerCase().split(',').map((s) => s.trim()).filter(Boolean);

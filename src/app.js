@@ -35,6 +35,7 @@ import proxyDecoy from './net/proxy-decoy.js';
 import memcached from './net/memcached.js';
 import mqtt from './net/mqtt.js';
 import snmp from './net/snmp.js';
+import wireguard from './net/wireguard.js';
 import { Access } from './access.js';
 import { createDashboard } from './dashboard.js';
 import { makeNetStats } from './net/stats.js';
@@ -48,7 +49,7 @@ const listen = (server, port, host) => new Promise((resolve, reject) => {
 // Literal registration list (no auto-discovery): each entry is a protocol
 // descriptor { name, transport, defaultPort/port, start(ctx) } from src/net/.
 const NET_MODULES = [ssh, telnet, dns, smtp, pop3, imap, smb, mysql, postgresql, redis,
-  tds, ftp, nntp, whois, finger, gopher, ident, tftp, ldap, proxyDecoy, memcached, mqtt, snmp];
+  tds, ftp, nntp, whois, finger, gopher, ident, tftp, ldap, proxyDecoy, memcached, mqtt, snmp, wireguard];
 
 export async function startApp(cfg, secret, { persist = true } = {}) {
   const origins = new Origins();

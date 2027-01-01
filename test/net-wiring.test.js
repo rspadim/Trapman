@@ -70,8 +70,8 @@ test('net config rejects unknown protocols and port collisions', () => {
 
 test('HP_PROTOCOLS=all enables every known net protocol', () => {
   const cfg = loadConfig({ HP_PROTOCOLS: 'all', TRAP_PORT: '0', DASH_PORT: '0' });
-  assert.equal(cfg.net.enabled.length, 23);
-  for (const p of ['tds', 'ftp', 'nntp', 'whois', 'finger', 'gopher', 'ident', 'tftp', 'ldap', 'proxy-decoy', 'memcached', 'mqtt', 'snmp']) {
+  assert.equal(cfg.net.enabled.length, 24);
+  for (const p of ['tds', 'ftp', 'nntp', 'whois', 'finger', 'gopher', 'ident', 'tftp', 'ldap', 'proxy-decoy', 'memcached', 'mqtt', 'snmp', 'wireguard']) {
     assert.ok(cfg.net.enabled.includes(p), p);
   }
   assert.equal(cfg.net.ports['proxy-decoy'], cfg.net.ports.socks);
