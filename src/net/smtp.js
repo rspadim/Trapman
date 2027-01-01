@@ -40,6 +40,7 @@ import {
   createVerify, randomUUID, timingSafeEqual, X509Certificate,
 } from 'node:crypto';
 import { makeCensor } from '../capture.js';
+import { makeMailStore, decoyPw as mailDecoyPw } from '../mailstore.js';
 
 const MAX_LINE = 1000;              // SMTP command/DATA line cap (bytes, excl. CRLF)
 const HARD_LINE = 64 * 1024;        // session buffer ceiling before resync
@@ -50,8 +51,6 @@ const MAX_AUTH = 3;
 const MAX_HANDSHAKES = 32;
 const HANDSHAKE_MS = 10000;
 const VERSIONS = ['3.7.10', '3.8.4', '3.9.3', '3.10.0'];
-const WEAK = ['password', 'welcome', 'letmein', 'qwerty', 'changeme', 'monkey', 'dragon', 'iloveyou', 'sunshine', 'master', 'shadow', 'superman'];
-const SUFFIX = ['', '1', '2024', '2025', '!'];
 
 // ---------------------------------------------------------------- utilities
 const sleep = (ms) => (ms > 0 ? new Promise((r) => setTimeout(r, ms)) : Promise.resolve());
@@ -426,16 +425,10 @@ async function start(ctx) {
     ? (() => { try { return createSecureContext({ key: tlsMaterial.key, cert: tlsMaterial.cert, minVersion: 'TLSv1.2' }); } catch { return null; } })()
     : null;
   const tlsOk = !!secureContext;
-  const loginMapCache = { map: null };
+  const mailStore = makeMailStore(world, { cfg });
 
   function normalizeLogin(raw) {
-    let s = String(raw ?? '').replace(/\0.*$/, '').trim().toLowerCase();
-    const at = s.lastIndexOf('@');
-    if (at > 0) {
-      const d = safeDomain(s.slice(at + 1));
-      if (d === domain || d === host || d.endsWith(`.${domain}`)) s = s.slice(0, at);
-    }
-    return s;
+    return mailStore.normalizeLogin(raw);
   }
   // {box} when the login names a mailbox of this world, else null. Prefers an
   // integrator mailstore; falls back to plain-mode person numbers and, in
@@ -450,41 +443,9 @@ async function start(ctx) {
         return { box: box !== undefined ? box : user, person: r.person || r };
       } catch { /* try next */ }
     }
-    try {
-      const m = /(\d+)$/.exec(user);
-      if (!world.compact && m && typeof world.person === 'function') {
-        const n = Number(m[1]);
-        const person = world.person(n);
-        const email = String(person?.email || '').toLowerCase();
-        if (person && (String(person.login || '').toLowerCase() === user || email === user || email.split('@')[0] === user)) {
-          return { box: n, person };
-        }
-      }
-      if (world.compact && world.vary && typeof world.vary.member === 'function') {
-        if (!loginMapCache.map) {
-          loginMapCache.map = new Map();
-          let heads = 0;
-          try { heads = Number(world.heads?.('mail')) || 0; } catch { heads = 0; }
-          if (!heads || heads > 20000) heads = Math.min(Math.max(heads, 0), 20000);
-          for (let i = 1; i <= heads; i++) {
-            try {
-              const p = world.vary.member('mail', i);
-              if (!p) continue;
-              const entry = { box: i, person: p };
-              if (p.login) loginMapCache.map.set(String(p.login).toLowerCase(), entry);
-              if (p.email) {
-                loginMapCache.map.set(String(p.email).toLowerCase(), entry);
-                loginMapCache.map.set(String(p.email).toLowerCase().split('@')[0], entry);
-              }
-            } catch { /* skip */ }
-          }
-        }
-        return loginMapCache.map.get(user) || null;
-      }
-    } catch { /* unresolved */ }
-    return null;
+    try { return mailStore.resolveLogin(user); } catch { return null; }
   }
-  const decoyPw = (login) => pick(WEAK, 'mailpw-w', login) + pick(SUFFIX, 'mailpw-s', login);
+  const decoyPw = (login) => mailDecoyPw(world, login);
   const sameStr = (a, b) => {
     const x = String(a ?? ''), y = String(b ?? '');
     try { if (typeof world.same === 'function') return world.same(x, y); } catch { /* fall through */ }
@@ -755,8 +716,8 @@ async function start(ctx) {
           { cmd: 'DATA', mailFrom: censorText(mailFrom || ''), rcpts: censoredRcpts(), dataBytes: total, dataSha256: sha, ...(subject ? { subject: censorText(subject) } : {}) },
           dataRid);
       } else {
-        const queueId = sha256hex(`${sha}:${Math.floor(Date.now() / 60000)}`).slice(0, 12).toUpperCase();
         const envFrom = mailFrom || '', envRcpts = [...rcpts], subj = subject;
+        const queueId = mailStore.appendCapture({ from: envFrom, rcpts: envRcpts, subject: subj, bodyText: Buffer.concat(retained).toString('latin1') });
         capture({
           ts: Date.now(), rid: dataRid, sid, ip: ipKey, port: rawSock.remotePort || 0, conn: connId,
           proto: 'smtp', method: 'DATA', host: 'mail', path: pathNow(), status: 250,

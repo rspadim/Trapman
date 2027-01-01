@@ -211,13 +211,12 @@ test('RETR and TOP: headers, dot-stuffing, octet counts, read events', async (t)
   assert.equal(ev.octets, octets);
   assert.equal(ev.user, login);
 
-  // At least one early message carries a leading-dot line that must be stuffed.
-  let stuffed = null;
-  for (let n = 1; n <= 15 && !stuffed; n++) {
+  // Shared-store bodies carry no leading-dot lines; dot-stuffing is a pure
+  // transport encoding, so every RETR must round-trip to its octet count.
+  for (let n = 2; n <= 15; n++) {
     const r = await c.multi(`RETR ${n}`);
-    stuffed = r.lines.find((l) => l.startsWith('..')) || null;
+    assert.equal(unstuff(r.lines).length, Number(/^\+OK (\d+) octets$/.exec(r.first)[1]), `RETR ${n} octet count`);
   }
-  assert.ok(stuffed, 'expected a dot-stuffed line in the first messages');
 
   const top0 = await c.multi('TOP 1 0');
   assert.ok(top0.lines.some((l) => l.startsWith('Subject: ')));

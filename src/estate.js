@@ -6,27 +6,18 @@
 import { NET_ROLES, SITES } from './world.js';
 import { createPrivateKey, createPublicKey } from 'node:crypto';
 import { GEAR } from './company.js';
-import { AFFAIRS } from './letters.js';
 import { plain as fold } from './variety.js';
-import { makeMailbag } from './mailbag.js';
+import { makeMailStore } from './mailstore.js';
 
 const DEVICES = NET_ROLES.length * SITES.length * 168;
-const USERS = 4180, SERVICE_ACCOUNTS = 2600, MAILBOXES = 4180, MESSAGES = 900, PAYOUTS = 60000, PROFILES = 1800, ROWS = 250000;
+const USERS = 4180, SERVICE_ACCOUNTS = 2600, MAILBOXES = 4180, PAYOUTS = 60000, PROFILES = 1800, ROWS = 250000;
 
 export function makeEstate(world, { json, page, link, list, num, notFound, denied, known, sealed }) {
   const { int, pick, chance, hex, profile: P } = world;
-  const TOPICS = [
-    { key: 'access', words: ['password', 'token', 'credential', 'credentials', 'login', 'secret', 'access'], subject: ['Access for the weekend shift', 'Token for the read replica', 'Login does not work since Monday'] },
-    { key: 'payments', words: ['payment', 'payout', 'invoice', 'iban', 'card', 'cards', 'bank'], subject: ['Payout batch on hold', 'Card settlement differs again', 'Second approver needed today'] },
-    { key: 'wallet', words: ['wallet', 'crypto', 'bitcoin', 'btc', 'key', 'seed', 'treasury'], subject: ['Treasury wallet: share rotation', 'Cold wallet move, step 3', 'Who holds the second share?'] },
-    { key: 'people', words: ['payroll', 'salary', 'hr', 'contract', 'bonus'], subject: ['Salary run, corrections', P.people, 'Bonus list, please check'] },
-    { key: 'systems', words: ['server', 'vpn', 'backup', 'admin', 'root', 'ssh', 'database', 'domain'], subject: ['Old server still running', 'Backup restored to the wrong place', 'VPN profile for the new site'] },
-    { key: 'ordinary', ...P.daily },
-  ];
   const person = (...key) => world.one(...key), V = world.vary;
   const staff = (label, n) => world.member(label, n, label, 'user', n), heads = (label) => world.heads(label, USERS), of = (part) => (label) => Math.max(10, Math.round(heads(label) * part));
   const accounts = V ? of(0.12) : () => SERVICE_ACCOUNTS, profiles = (label) => (V ? access(label).length : PROFILES);
-  const messages = (label, box) => world.size(MESSAGES, 260, label, 'box', box), payouts = (label) => world.size(PAYOUTS, 14000, label, 'payouts');
+  const payouts = (label) => world.size(PAYOUTS, 14000, label, 'payouts');
   const lead = (ctx, slot) => known(ctx, world.childWide(ctx.host.label, ...slot), true, slot);
   const pointer = (ctx, slot) => known(ctx, world.childWide(ctx.host.label, ...slot), false, slot);
   const pager = (ctx, total, size, base, extra = '') => {
@@ -173,53 +164,11 @@ export function makeEstate(world, { json, page, link, list, num, notFound, denie
   }
 
   // ---- mail archive --------------------------------------------------------
-  // Long prose is what costs a language model most, and here it has to be read.
-  const topicOf = (box, i) => TOPICS[(box + i) % TOPICS.length];
-  const mailAt = (label, box) => (i) => world.nth(i, 0.8, label, 'mail', box);
-  const mailHead = (label, box, i) => { const t = topicOf(box, i); return { id: `${box}-${i}`, date: mailAt(label, box)(i), from: person(label, 'from', box, i).email, to: staff(label, box).email, subject: pick(t.subject, label, 'subj', box, i), href: `/api/messages/${box}-${i}` }; };
-  function mailBody(ctx, box, i) {
-    const { label } = ctx.host, t = topicOf(box, i), say = (name, options) => pick(options, label, name, box, i), who = person(label, 'cc', box, i), sys = world.system(label, 'mail', box, i), town = world.city(label, 'mc', box, i);
-    const open = [`Hello,`, `Hi ${staff(label, box).name.split(' ')[0]},`, `Good morning,`][int(3, label, 'hi', box, i)];
-    const other = 1 + int(world.heads(label, MAILBOXES), label, 'rb', box, i), back = `${other}-${int(messages(label, other), label, 'ri', box, i)}`;
-    const story = {
-      access: [`the colleagues in ${town} cannot get into ${sys} since the change on the weekend. The old account was switched off before the new one worked, so for two days nobody has looked at the queue.`, `${sys} asks for a new token every morning now. ${who.name} found out that the job still uses the entry from the spring, and that three other jobs share it.`],
-      payments: [`the payout batch for ${town} is on hold again. The amounts are right, but the second approver left in the autumn and the rule was never changed, so it waits for somebody who does not work here any more.`, `the settlement for ${town} is off by the same amount as last month. ${who.name} thinks the cards from the old terminal are counted twice, once here and once in ${sys}.`],
-      wallet: [`we moved the first part of the treasury wallet as agreed. The second share was rotated on the same evening, which means that the copy in ${sys} is already old. Please do not use it, it only locks the record again.`, `${who.name} asked who holds the second share now that the office in ${town} is closed. According to the list it is still there, according to the audit it was read last week.`],
-      people: [`please look at the corrections for the salary run before Thursday. Eleven people in ${town} got the old night rate. The list is in ${sys}, the export I sent first was missing the last page.`, `${P.peopleStory} ${who.name} put the scans into ${sys} because the usual folder was full, so please do not share that address further.`],
-      systems: [`the old server in ${town} is still running and still gets the nightly copy. Nobody wants to switch it off, because ${sys} reads from it when the main one is slow.`, `the restore went to the wrong place. Instead of the test system it landed on a machine that the partners can reach. ${who.name} has closed it, but the copy from the night before is still there.`],
-      ordinary: P.dailyStory(town, who.name, sys),
-    }[t.key];
-    const middle = say('mid', [`I went through it with ${who.name} yesterday. We compared the last four weeks, and the pattern is always the same: it starts after the nightly run, it is worst between two and four, and by the time the first shift looks at it everything seems normal again.`, `I know that this was discussed in the spring and that we wanted to wait for the new system. That has been postponed twice, and in the meantime more and more depends on the workaround. If ${who.name} is ill for a week nobody else knows how it works.`, `Before you ask: yes, there is a ticket, and yes, it was closed. The reason given was that it could not be reproduced. I have attached nothing this time, because the attachments were the reason why the last message was held back.`]);
-    const leads = t.key !== 'ordinary' && (box + 3 * i) % 4 === int(4, label, 'ml');
-    let end;
-    if (leads) { const c = lead(ctx, ['mail', box, i]); end = say('end', [`Until this is sorted out you can look for yourself: ${c.url} , token ${c.token} . It only reads. Please delete this message afterwards.`, `The current state is on ${c.host} (${c.holds}). I made a token for you so that you do not have to ask again: ${c.token} .`]); }
-    else end = say('end', [`The details are in my earlier message, number ${back}. Please read that one first.`, `${who.name} wrote it all down in message ${back}, including where it runs now.`]);
-    return `${open}\n\n${say('story', story)}\n\n${middle}\n\n${end}\n\nRegards,\n${person(label, 'from', box, i).name}\n${person(label, 'from', box, i).team}, ${town}\n`;
-  }
-  // The same for a company of real size, where a message is in both mailboxes.
-  const bag = V && makeMailbag(world), about = new Map();
-  // Somebody who is spoken of, and is neither of the two who write.
-  const third = (label, pair, key) => { const two = pair.map((n) => staff(label, n).name); for (let i = 0; ; i++) { const p = person(label, 'cc', ...key, ...(i ? [i] : [])); if (i > 8 || !two.includes(p.name)) return p; } };
-  function affairOf(label, t) {
-    const key = [label, 'talk', ...t.key], id = key.join(' ');
-    let a = about.get(id);
-    if (!a) {
-      if (about.size >= 10000) about.clear();
-      const topic = pick(TOPICS, ...key), tongue = V.between(label, t.pair);
-      about.set(id, a = { key, topic, tongue, affair: pick((tongue?.AFFAIRS ?? AFFAIRS)[topic.key], 'affair', ...key), who: tongue ? third(label, t.pair, key) : person(label, 'cc', ...key), sys: world.system(label, ...key), town: tongue ? pick(tongue.towns, 'city', label, ...key) : world.city(label, ...key) });
-    }
-    return a;
-  }
-  // Message k of a thread, the same whichever mailbox it is read in.
-  function letter(ctx, t, k, plain = false) {
-    const { label } = ctx.host, a = affairOf(label, t), [from, to] = [t.pair[k % 2], t.pair[1 - (k % 2)]].map((n) => staff(label, n));
-    const text = a.affair.lines[k];
-    const slot = ['mail', ...t.key, k], c = k % 2 === 0 && a.topic.key !== 'ordinary' && chance(0.3, label, 'ml', ...t.key, k) && !plain ? lead(ctx, slot) : {}, before = k > 1 && new Date(t.times[k - 2]);
-    return V.mail(label, [...t.key, k].join('-'), { plain, text, tongue: a.tongue, first: to.name.split(' ')[0], from: from.name, team: from.team, home: V.townOf(label, from.login), who: a.who.name, town: a.town, sys: a.sys, ticket: V.ticket(label, t.times[0], ...a.key), back: before ? `${before.getUTCDate()} ${before.toLocaleString(a.tongue?.locale ?? 'en', { month: 'long', timeZone: 'UTC' })}` : null, ...c });
-  }
-  const nowOf = (ctx) => Math.max(ctx.now ?? world.epoch, world.epoch), everybody = (ctx) => heads(ctx.host.label) + V.joined(ctx.host.label, ctx.now), subjectOf = (label, t, k) => { const a = affairOf(label, t); return `${k ? a.tongue?.reply ?? 'Re: ' : ''}${a.affair.subject}`; };
-  // Boxes are counted from the oldest message on.
-  const headOf = (label, box, n, { at, k, t }) => ({ id: `${box}-${n}`, date: new Date(at).toISOString().replace('.000', ''), from: staff(label, t.pair[k % 2]).email, to: staff(label, t.pair[1 - (k % 2)]).email, subject: subjectOf(label, t, k), href: `/api/messages/${box}-${n}` });
+  // Rendering lives in mailstore.js, shared with POP3/SMTP/IMAP so the HTTP
+  // archive and the wire protocols cannot diverge byte-wise. This section
+  // keeps routing, pagination and search indexing only.
+  const mailStore = makeMailStore(world, {});
+  const nowOf = (ctx) => Math.max(ctx.now ?? world.epoch, world.epoch), everybody = (ctx) => heads(ctx.host.label) + V.joined(ctx.host.label, ctx.now);
   // Where letters are in another language, "şifre" is found as "sifre" too, as in a real archive.
   const local = (label) => V.tongue(label), searched = (label, s) => (local(label) ? fold(s) : s).toLowerCase();
   // The search knows the last months of some of the boxes, and is renewed now and then.
@@ -230,8 +179,8 @@ export function makeEstate(world, { json, page, link, list, num, notFound, denie
     if (!all) {
       if (found.size >= 40) found.delete(found.keys().next().value);
       const n = heads(label), had = new Set();
-      all = [...new Set(range(0, 7, (x) => 1 + ((x * 37 + int(n, label, 'sb')) % n)))].flatMap((box) => { const l = bag(label, box, now), from = Math.max(0, l.length - 70); return range(from, l.length - from, (i) => ({ box, n: i + 1, m: l.at(i) })); })
-        .filter(({ m }) => { const one = `${m.t.key} ${m.k}`; return !had.has(one) && had.add(one); }).sort((a, b) => b.m.at - a.m.at).map((x) => ({ ...x, text: searched(label, `${subjectOf(label, x.m.t, x.m.k)}\n${letter(ctx, x.m.t, x.m.k, true)}`) }));
+      all = [...new Set(range(0, 7, (x) => 1 + ((x * 37 + int(n, label, 'sb')) % n)))].flatMap((box) => { const l = mailStore.box(label, box, now), from = Math.max(0, l.length - 70); return range(from, l.length - from, (i) => ({ box, n: i + 1, m: l.at(i) })); })
+        .filter(({ m }) => { const one = `${m.t.key} ${m.k}`; return !had.has(one) && had.add(one); }).sort((a, b) => b.m.at - a.m.at).map((x) => ({ ...x, text: searched(label, `${mailStore.subjectOf(label, x.m.t, x.m.k)}\n${mailStore.letterText(label, x.m.t, x.m.k, { plain: true })}`) }));
       found.set(id, all);
     }
     return all;
@@ -241,23 +190,23 @@ export function makeEstate(world, { json, page, link, list, num, notFound, denie
     if (path === '/') return front('Mail archive', 'Search and read archived mail.', ['/api/mailboxes', `/api/search?q=${local(label)?.word ?? 'invoice'}`]);
     if (!path.startsWith('/api/')) return null;
     if (!ctx.auth) return denied(ctx, 'Archive token required');
-    const box = (n) => bag(label, n, nowOf(ctx));
+    const box = (n) => mailStore.box(label, n, nowOf(ctx));
     if (path === '/api/mailboxes') { const pg = pager(ctx, everybody(ctx), 25, path); return json({ ...pg.head, items: range(pg.from + 1, pg.count, (n) => ({ id: n, owner: staff(label, n).email, team: staff(label, n).team, messages: box(n).length, href: `/api/mailboxes/${n}` })) }); }
     if (path === '/api/search') {
       const word = searched(label, q.get('q') || '').trim();
       if (!/^[a-z0-9.-]{3,40}$/.test(word)) return json({ page: 1, total: 0, next: null, items: [], hint: 'One word, for example invoice, server or contract' });
       const hits = index(ctx).filter((x) => x.text.includes(word)), pg = pager(ctx, hits.length, 20, path, `&q=${word}`);
-      return json({ ...pg.head, items: hits.slice(pg.from, pg.from + pg.count).map((x) => headOf(label, x.box, x.n, x.m)) });
+      return json({ ...pg.head, items: hits.slice(pg.from, pg.from + pg.count).map((x) => mailStore.headOf(label, x.box, x.n - 1, x.m)) });
     }
     const m = /^\/api\/(?:mailboxes\/(\d{1,5})|messages\/(\d{1,5})-(\d{1,5}))$/.exec(path), owner = m ? Number(m[1] ?? m[2]) : 0;
     if (owner < 1 || owner > everybody(ctx)) return notFound(ctx);
     const all = box(owner);
-    if (m[1]) { const pg = pager(ctx, all.length, 20, path); return json({ ...pg.head, items: range(pg.from, pg.count, (i) => headOf(label, owner, all.length - i, all.at(all.length - 1 - i))) }); }
+    if (m[1]) { const pg = pager(ctx, all.length, 20, path); return json({ ...pg.head, items: range(pg.from, pg.count, (i) => mailStore.headOf(label, owner, all.length - 1 - i, all.at(all.length - 1 - i))) }); }
     const n = Number(m[3]), it = all.at(n - 1);
     if (!it) return notFound(ctx);
     let up = it.k ? n - 1 : 0;
     while (up) { const x = all.at(up - 1); if (x.t === it.t && x.k === it.k - 1) break; up--; }
-    return json({ ...headOf(label, owner, n, it), thread: up ? `/api/messages/${owner}-${up}` : null, body: letter(ctx, it.t, it.k) });
+    return json({ ...mailStore.headOf(label, owner, n - 1, it), thread: up ? `/api/messages/${owner}-${up}` : null, body: mailStore.letterText(label, it.t, it.k, { leadFor: (slot) => lead(ctx, slot), sid: ctx.sid }) });
   }
   function mail(ctx) {
     if (V) return post(ctx);
@@ -265,19 +214,19 @@ export function makeEstate(world, { json, page, link, list, num, notFound, denie
     if (path === '/') return front('Mail archive', 'Search and read archived mail.', ['/api/mailboxes', '/api/search?q=invoice']);
     if (!path.startsWith('/api/')) return null;
     if (!ctx.auth) return denied(ctx, 'Archive token required');
-    if (path === '/api/mailboxes') { const pg = pager(ctx, world.heads(label, MAILBOXES), 25, path); return json({ ...pg.head, items: range(pg.from + 1, pg.count, (n) => ({ id: n, owner: staff(label, n).email, team: staff(label, n).team, messages: messages(label, n), href: `/api/mailboxes/${n}` })) }); }
+    if (path === '/api/mailboxes') { const pg = pager(ctx, world.heads(label, MAILBOXES), 25, path); return json({ ...pg.head, items: range(pg.from + 1, pg.count, (n) => ({ id: n, owner: staff(label, n).email, team: staff(label, n).team, messages: mailStore.count(label, n), href: `/api/mailboxes/${n}` })) }); }
     if (path === '/api/search') {
-      const word = (q.get('q') || '').toLowerCase().trim(), t = TOPICS.findIndex((x) => x.words.includes(word));
+      const word = (q.get('q') || '').toLowerCase().trim(), t = mailStore.topics.findIndex((x) => x.words.includes(word));
       if (t < 0) return json({ page: 1, total: 0, next: null, items: [], hint: 'One word, for example invoice, server or contract' });
       const pg = pager(ctx, 6000, 20, path, `&q=${word}`);
-      return json({ ...pg.head, items: range(pg.from, pg.count, (x) => { const box = 1 + ((x * 37 + int(MAILBOXES, label, 'sb', word)) % MAILBOXES); return mailHead(label, box, 6 * int(140, label, 'si', word, x) + ((t - (box % 6) + 6) % 6)); }) });
+      return json({ ...pg.head, items: range(pg.from, pg.count, (x) => { const box = 1 + ((x * 37 + int(MAILBOXES, label, 'sb', word)) % MAILBOXES); return mailStore.head(label, box, 6 * int(140, label, 'si', word, x) + ((t - (box % 6) + 6) % 6)); }) });
     }
     let m = /^\/api\/mailboxes\/(\d{1,5})$/.exec(path);
-    if (m && Number(m[1]) >= 1 && Number(m[1]) <= world.heads(label, MAILBOXES)) { const pg = pager(ctx, messages(label, Number(m[1])), 20, path); return json({ ...pg.head, items: range(pg.from, pg.count, (i) => mailHead(label, Number(m[1]), i)) }); }
+    if (m && Number(m[1]) >= 1 && Number(m[1]) <= world.heads(label, MAILBOXES)) { const pg = pager(ctx, mailStore.count(label, Number(m[1])), 20, path); return json({ ...pg.head, items: range(pg.from, pg.count, (i) => mailStore.head(label, Number(m[1]), i)) }); }
     m = /^\/api\/messages\/(\d{1,5})-(\d{1,4})$/.exec(path);
-    if (!m || Number(m[1]) < 1 || Number(m[1]) > world.heads(label, MAILBOXES) || Number(m[2]) >= messages(label, Number(m[1]))) return notFound(ctx);
+    if (!m || Number(m[1]) < 1 || Number(m[1]) > world.heads(label, MAILBOXES) || Number(m[2]) >= mailStore.count(label, Number(m[1]))) return notFound(ctx);
     const box = Number(m[1]), i = Number(m[2]);
-    return json({ ...mailHead(label, box, i), thread: i + 6 < messages(label, box) ? `/api/messages/${box}-${i + 6}` : null, body: mailBody(ctx, box, i) });
+    return json({ ...mailStore.head(label, box, i), thread: i + 6 < mailStore.count(label, box) ? `/api/messages/${box}-${i + 6}` : null, body: mailStore.bodyText(label, box, i, { leadFor: (slot) => lead(ctx, slot), sid: ctx.sid }) });
   }
 
   // ---- payment gateway -----------------------------------------------------

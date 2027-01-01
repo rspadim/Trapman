@@ -1,24 +1,19 @@
 // POP3 listener (docs/specs/mail.md §3): Dovecot-style, deterministic mailbox
-// rendered on demand from the world secret. Self-contained: no shared
-// mailstore/simtls module exists yet, so mailbox rendering and the STLS
-// upgrade helper live here and are duplicated/replaced by the integrator.
+// rendered on demand from the world secret via the shared mailstore
+// (src/mailstore.js), so RETR here is byte-identical to IMAP BODY[] and the
+// HTTP archive for the same client sid.
 // No outbound connections, no mail storage: DELE tombstones are session-local
 // (documented giveaway, mail.md §6).
 import net from 'node:net';
 import tls from 'node:tls';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { AFFAIRS } from '../letters.js';
-import { makeMailbag } from '../mailbag.js';
 import { makeSeed } from '../seed.js';
-
-const TOPIC_KEYS = Object.keys(AFFAIRS);
-const WEAK = ['password', 'letmein', 'admin', 'welcome', 'qwerty', 'changeme', 'secret', 'monkey', 'sunshine', 'iloveyou', 'dragon', 'football'];
-const SUFFIXES = ['', '1', '2024', '2025', '!'];
+import { makeMailStore, decoyPw as mailDecoyPw } from '../mailstore.js';
 const FIRST = ['Anna', 'Erik', 'Mira', 'Jonas', 'Lena', 'Oskar', 'Petra', 'Tomas', 'Ines', 'Viktor', 'Sofia', 'Marek', 'Hanna', 'Leo', 'Nadia', 'Felix'];
 const LAST = ['Berg', 'Novak', 'Lindqvist', 'Haas', 'Moreau', 'Kovac', 'Sandell', 'Weiss', 'Dahl', 'Petrov', 'Rossi', 'Falk', 'Brandt', 'Nyberg', 'Keller', 'Horvat'];
 const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-const LINE_CAP = 8192, BUFFER_CAP = 64 * 1024, MAX_COMMANDS = 500, MAX_ATTEMPTS = 3, RENDER_CACHE = 5000;
+const LINE_CAP = 8192, BUFFER_CAP = 64 * 1024, MAX_COMMANDS = 500, MAX_ATTEMPTS = 3;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const pad2 = (n) => String(n).padStart(2, '0');
@@ -36,11 +31,10 @@ function pickWith(W, list, ...key) {
   if (W && typeof W.int === 'function') { try { return list[W.int(list.length, ...key) % list.length]; } catch { /* fall through */ } }
   return list[intFromKey(list.length, ...key)];
 }
-// The derived decoy password for a login (mail.md §1.2). Exported for the
-// integrator/tests; never stored anywhere.
+// The derived decoy password for a login (mail.md §1.2), from the shared
+// mailstore. Exported for the integrator/tests; never stored anywhere.
 export function decoyPw(world, login) {
-  const name = String(login || '').toLowerCase();
-  return pickWith(world, WEAK, 'mailpw-w', name) + pickWith(world, SUFFIXES, 'mailpw-s', name);
+  return mailDecoyPw(world, login);
 }
 function plainIp(ip) { return String(ip || '').replace(/^::ffff:/, ''); }
 // IPv6 clients are identified by their /64, as in trap.js clientKey.
@@ -88,7 +82,6 @@ function rfcDate(ms) {
   const d = new Date(ms);
   return `${DAYS[d.getUTCDay()]}, ${pad2(d.getUTCDate())} ${MONTHS[d.getUTCMonth()]} ${d.getUTCFullYear()} ${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())} +0000`;
 }
-const cleanHeader = (v) => String(v ?? '').replace(/[\r\n"<>]+/g, ' ').replace(/\s+/g, ' ').trim();
 function dotStuff(rendered) {
   const body = rendered.endsWith('\r\n') ? rendered.slice(0, -2) : rendered;
   return body.split('\r\n').map((l) => (l.startsWith('.') ? `.${l}` : l)).join('\r\n') + '\r\n';
@@ -102,7 +95,7 @@ function topPortion(rendered, m) {
   const lines = body ? body.split('\r\n').slice(0, m) : [];
   return head + (lines.length ? `${lines.join('\r\n')}\r\n` : '');
 }
-const fillLine = (text, map) => String(text).replace(/\{(\w+)\}/g, (all, k) => (map[k] ?? all));
+
 
 export const pop3 = {
   name: 'pop3',
@@ -112,9 +105,8 @@ export const pop3 = {
     const cfg = ctx.cfg || ctx.config || {};
     const domain = String(cfg.domain || ctx.domain || 'tarnwick.localhost').toLowerCase().replace(/:\d+$/, '');
     const W = buildWorld(ctx, cfg, domain);
-    const base = W.base;
-    let hostName = `mail.${domain}`;
-    try { hostName = cleanHeader(W.hostName('mail')) || hostName; } catch { /* keep default */ }
+    const mailStore = makeMailStore(W, { cfg });
+    const hostName = mailStore.mailHost();
     const version = pickWith(W, ['2.3.21', '2.4.1'], 'dovecot-version');
     // STLS material only if the caller supplies it (integrator's simtls later);
     // without it STLS is not advertised in CAPA (mail.md §1.3 degraded mode).
@@ -183,165 +175,14 @@ export const pop3 = {
       return false;
     }
 
-    // ---- login resolution + mailbox rendering ------------------------------
-    function normalizeLogin(raw) {
-      let s = String(raw || '').trim().toLowerCase().replace(/^<+/, '').replace(/>+$/, '');
-      if (s.includes('@')) {
-        const [local, ...rest] = s.split('@');
-        const d = rest.join('@').replace(/:\d+$/, '');
-        if (d === domain || d.endsWith(`.${domain}`) || d === base || d.endsWith(`.${base}`)) s = local;
-      }
-      return s.slice(0, 200);
-    }
-    function memberFor(n) {
-      try { const p = W.member('mail', n, 'mail', 'user', n); if (p && p.login) return p; } catch { /* ignore */ }
-      try { const p = W.person(n); if (p && p.login) return p; } catch { /* ignore */ }
-      return synthPerson(W, n, base);
-    }
-    function personLite(...key) {
-      try { const p = W.one(...key); if (p && typeof p === 'object') return p; } catch { /* ignore */ }
-      try { return W.person(W.int(9000, ...key)); } catch { /* ignore */ }
-      return synthPerson(W, W.int(9000, ...key), base);
-    }
-    let loginMap = null;
-    function resolveLogin(rawLogin) {
-      const login = normalizeLogin(rawLogin);
-      if (!login) return null;
-      const store = ctx.mailstore || ctx.mailStore;
-      if (store && typeof store.resolveLogin === 'function') {
-        try {
-          const r = store.resolveLogin(login) || store.resolveLogin(String(rawLogin));
-          if (r) {
-            const boxN = Number(r.box ?? r.mailbox ?? r.id ?? r.n);
-            if (Number.isFinite(boxN) && boxN >= 1) return { box: boxN, person: r.person || memberFor(boxN), login };
-          }
-        } catch { /* fall through to local resolution */ }
-      }
-      if (!loginMap) {
-        loginMap = new Map();
-        let total = 4180;
-        try { total = W.heads('mail', 4180); } catch { /* keep default */ }
-        total = Math.max(1, Math.min(20000, (total | 0) || 4180));
-        for (let n = 1; n <= total; n++) {
-          try {
-            const p = memberFor(n);
-            if (p && p.login) {
-              const key = String(p.login).toLowerCase();
-              if (!loginMap.has(key)) loginMap.set(key, { box: n, person: p });
-            }
-          } catch { /* skip */ }
-        }
-      }
-      const hit = loginMap.get(login);
-      if (hit) return { ...hit, login };
-      const m = /(\d+)$/.exec(login);
-      if (m) {
-        try {
-          const p = W.person(Number(m[1]));
-          if (p && String(p.login).toLowerCase() === login) return { box: Number(m[1]), person: p, login };
-        } catch { /* ignore */ }
-      }
-      return null;
-    }
-    const renderCache = new Map();
-    function renderedAt(boxN, i, make) {
-      const key = `${boxN}:${i}`;
-      const hit = renderCache.get(key);
-      if (hit !== undefined) { renderCache.delete(key); renderCache.set(key, hit); return hit; }
-      const value = make(i);
-      renderCache.set(key, value);
-      if (renderCache.size > RENDER_CACHE) renderCache.delete(renderCache.keys().next().value);
-      return value;
-    }
-    function canonical({ boxN, i, dateMs, fromP, toP, subject, body }) {
-      const fmt = (p) => {
-        const email = cleanHeader(p?.email || '');
-        const name = cleanHeader(p?.name || '');
-        return name && email ? `${name} <${email}>` : (email || name);
-      };
-      const headers = [
-        `From: ${fmt(fromP)}`,
-        `To: ${fmt(toP)}`,
-        `Subject: ${cleanHeader(subject)}`,
-        `Date: ${rfcDate(Number.isFinite(dateMs) ? dateMs : W.epoch)}`,
-        `Message-ID: <${W.hex(24, 'msgid', boxN, i)}@${hostName}>`,
-        'MIME-Version: 1.0',
-        'Content-Type: text/plain; charset="utf-8"',
-      ].join('\r\n');
-      const bodyCrlf = String(body).replace(/\r\n/g, '\n').replace(/\n$/, '').split('\n').join('\r\n');
-      return `${headers}\r\n\r\n${bodyCrlf}\r\n`;
-    }
-    function fillFor(keyArr, fromP, toP) {
-      let who = '';
-      try { who = personLite('mail', 'cc', ...keyArr)?.name || ''; } catch { /* ignore */ }
-      if (!who || who === fromP?.name || who === toP?.name) who = fromP?.name || toP?.name || '';
-      let sys = 'sync-gateway', town = 'Gdansk';
-      try { sys = W.system('mail', ...keyArr); } catch { /* ignore */ }
-      try { town = W.city('mail', ...keyArr); } catch { /* ignore */ }
-      return { sys, town, who };
-    }
-    function greetingLine(toP, boxN, i) {
-      const first = String(toP?.name || '').split(' ')[0];
-      return pickWith(W, ['Hello,', 'Good morning,', `Hi ${first},`], 'pop3-hi', boxN, i);
-    }
-    function renderPlain(resolved, i) {
-      const boxN = resolved.box;
-      const topic = TOPIC_KEYS[(boxN + i) % TOPIC_KEYS.length];
-      const affair = pickWith(W, AFFAIRS[topic], 'affair', 'pop3', boxN, i);
-      const k = i % 5;
-      const subject = `${k ? 'Re: ' : ''}${affair.subject}`;
-      const fromP = personLite('mail', 'from', boxN, i);
-      const toP = resolved.person;
-      let dateMs = W.epoch - Math.floor((i + 1) * 0.8 * 86400e3);
-      try { const parsed = Date.parse(W.nth(i, 0.8, 'mail', 'mail', boxN)); if (Number.isFinite(parsed)) dateMs = parsed; } catch { /* keep fallback */ }
-      const fill = fillFor(['pop3', boxN, i], fromP, toP);
-      const text = fillLine(affair.lines[k] ?? affair.lines[0] ?? '', fill);
-      let body = `${greetingLine(toP, boxN, i)}\n\n${text}\n`;
-      const variant = W.int(3, 'pop3-tpl', boxN, i);
-      if (variant === 0) body += `\nThe old sync path is still there:\n.${'/'}sync/gateway\n`;
-      else if (variant === 1) body += `\nI have put the details in the shared folder.\n`;
-      body += `\nRegards,\n${fromP.name}\n${fromP.team}, ${fill.town}\n`;
-      return canonical({ boxN, i, dateMs, fromP, toP, subject, body });
-    }
-    let bag = null;
-    function renderCompact(resolved, bagBox, i) {
-      let item = null;
-      try { item = bagBox.at(i); } catch { item = null; }
-      if (!item || !item.t) return renderPlain(resolved, i);
-      const boxN = resolved.box;
-      const { at, k, t } = item;
-      const fromP = memberFor(t.pair[k % 2]);
-      const toP = memberFor(t.pair[1 - (k % 2)]);
-      const key = ['mail', 'talk', ...t.key];
-      const topic = pickWith(W, TOPIC_KEYS, ...key);
-      const affair = pickWith(W, AFFAIRS[topic], 'affair', ...key);
-      const subject = `${k ? 'Re: ' : ''}${affair.subject}`;
-      const fill = fillFor(key, fromP, toP);
-      const text = fillLine(affair.lines[k] ?? affair.lines[0] ?? '', fill);
-      const body = `${greetingLine(toP, boxN, i)}\n\n${text}\n\nRegards,\n${fromP.name}\n${fromP.team}, ${fill.town}\n`;
-      const dateMs = typeof at === 'number' ? at : Date.parse(at);
-      return canonical({ boxN, i, dateMs, fromP, toP, subject, body });
-    }
-    function openBox(resolved, now) {
-      const boxN = resolved.box;
-      if (W.vary) {
-        try {
-          if (!bag) bag = makeMailbag(W);
-          const bagBox = bag('mail', boxN, now);
-          return {
-            count: bagBox.length,
-            at: (i) => renderedAt(boxN, i, (idx) => renderCompact(resolved, bagBox, idx)),
-            uidl: (i) => W.hex(16, 'uidl', boxN, i),
-          };
-        } catch { /* fall through to plain rendering */ }
-      }
-      let count = 900;
-      try { count = W.size(900, 260, 'mail', 'box', boxN); } catch { /* keep default */ }
-      count = Math.max(0, count | 0);
+    // ---- login resolution + mailbox rendering (shared mailstore) ----------
+    const normalizeLogin = (raw) => mailStore.normalizeLogin(raw);
+    const resolveLogin = (rawLogin) => mailStore.resolveLogin(rawLogin);
+    function openBox(resolved, now, sid) {
       return {
-        count,
-        at: (i) => renderedAt(boxN, i, (idx) => renderPlain(resolved, idx)),
-        uidl: (i) => W.hex(16, 'uidl', boxN, i),
+        count: mailStore.count('mail', resolved.box, now),
+        at: (i) => mailStore.messageAt('mail', resolved.box, i, { now, sid }).rendered,
+        uidl: (i) => mailStore.uidl(resolved.box, i),
       };
     }
     function tokenIssuer(password) {
@@ -367,7 +208,7 @@ export const pop3 = {
       const issuer = tokenIssuer(password);
       let ok = false, via = null;
       if (resolved && password) {
-        const decoy = decoyPw(W, login);
+        const decoy = decoyPw(W, resolved.person?.login ? normalizeLogin(resolved.person.login) : login);
         let same = false;
         try { same = W.same(password, decoy); } catch { same = password === decoy; }
         if (same) { ok = true; via = 'decoy'; }
@@ -480,7 +321,7 @@ export const pop3 = {
         sasl = null;
         if (result.ok && result.resolved) {
           account = { login: result.login, box: result.resolved.box, person: result.resolved.person, issuer: result.issuer || undefined, via: result.via };
-          boxObj = openBox(result.resolved, Math.max(Date.now(), W.epoch || 0));
+          boxObj = openBox(result.resolved, Math.max(Date.now(), W.epoch || 0), sid);
           deleted = new Set();
           state = 'TRANSACTION';
           pendingUser = null;
@@ -626,7 +467,7 @@ export const pop3 = {
             const digest = String(digestRaw).toLowerCase();
             let ok = false;
             if (resolved) {
-              const expected = createHash('md5').update(challenge + decoyPw(W, login)).digest('hex');
+              const expected = createHash('md5').update(challenge + decoyPw(W, resolved.person?.login ? normalizeLogin(resolved.person.login) : login)).digest('hex');
               ok = digest.length === expected.length && timingSafeEqual(Buffer.from(digest), Buffer.from(expected));
             }
             await finishAuth({ ok, login, resolved, issuer: null, via: ok ? 'apop' : null, password: digest }, 'APOP');

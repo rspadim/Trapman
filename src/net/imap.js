@@ -1,12 +1,12 @@
 // IMAP4rev1 listener (port 143): Dovecot-shaped, passive and deterministic.
-// Self-contained by design: the mailbox view below is a local pure function of
-// `world` (same derivation style as src/estate.js mail), STARTTLS cert building
-// lives in this file, and nothing here ever opens an outbound connection.
-// When the estate mail store is extracted into a shared module, this local
-// view should be replaced by it so HTTP archive and IMAP cannot diverge.
+// The mailbox view is the shared mailstore (src/mailstore.js), so FETCH here
+// is byte-identical to POP3 RETR and the HTTP mail archive for the same
+// client sid; STARTTLS cert building lives in this file, and nothing here
+// ever opens an outbound connection.
 import { createServer } from 'node:net';
 import { TLSSocket } from 'node:tls';
-import { createHash, createHmac, createPrivateKey, createECDH, createSign, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, createPrivateKey, createECDH, createSign, randomBytes, timingSafeEqual } from 'node:crypto';
+import { makeMailStore, decoyPw as mailDecoyPw } from '../mailstore.js';
 
 const NAME = 'imap';
 const LABEL = 'mail';
@@ -15,34 +15,17 @@ const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const MAILBOXES = ['INBOX', 'Sent', 'Trash'];
 const FLAG_ORDER = ['\\Answered', '\\Flagged', '\\Deleted', '\\Seen', '\\Draft'];
 const FLAG_CANON = Object.fromEntries(FLAG_ORDER.map((f) => [f.toLowerCase(), f]));
-const WEAK = ['password', 'letmein', 'admin123', 'qwerty', 'changeme', 'secret1', 'welcome1', 'login123'];
-const WEAK_SUFFIX = ['', '1', '2024', '2025', '!'];
-const TOPICS = [
-  { subjects: ['Access for the weekend shift', 'Token for the read replica', 'Login does not work since Monday'], lines: ['the accounts were switched off before the new ones worked, so nobody has looked at the queue since the weekend.', 'Please check the login again before the next shift.', 'I have unlocked the account and stopped the job that kept locking it.'] },
-  { subjects: ['Payout batch on hold', 'Card settlement differs again', 'Second approver needed today'], lines: ['the payout batch is on hold again because the second approver left in the autumn.', 'The amounts in the settlement are off by the same amount as last month.', 'Please compare the batch with the export I sent yesterday.'] },
-  { subjects: ['Salary run, corrections', 'Payroll questions for Thursday', 'Bonus list, please check'], lines: ['please look at the corrections for the salary run before Thursday.', 'Eleven people got the old night rate in the export.', 'The corrected list is attached to the ticket, not to this mail.'] },
-  { subjects: ['Old server still running', 'Backup restored to the wrong place', 'VPN profile for the new site'], lines: ['the old server is still running and still gets the nightly copy.', 'The restore went to the wrong machine and landed on a reachable host.', 'Please move the profile back to the new site before Friday.'] },
-  { subjects: ['Warehouse count on Friday', 'Meeting notes from Tuesday', 'Travel receipts for October'], lines: ['the count in the warehouse is on Friday morning, as usual.', 'I went through the notes with the team yesterday and nothing is open.', 'Please send the receipts to the office before the end of the month.'] },
-];
-
 export function normalizeLogin(login) {
   const s = String(login ?? '').trim().toLowerCase();
   const at = s.lastIndexOf('@');
   return (at >= 0 ? s.slice(0, at) : s).trim();
 }
 
-// The derived decoy password (docs/specs/mail.md section 1.2): a secret-derived
-// weak word plus suffix. Exported for tests; the value itself never leaves here
+// The derived decoy password (docs/specs/mail.md section 1.2), from the
+// shared mailstore. Exported for tests; the value itself never leaves here
 // except as a censor mark in events.
 export function decoyPw(world, login) {
-  const key = normalizeLogin(login);
-  const pickFrom = (list, ...keys) => (world?.pick ? world.pick(list, ...keys) : list[hashInt(list.length, ...keys)]);
-  return pickFrom(WEAK, 'mailpw-w', key) + pickFrom(WEAK_SUFFIX, 'mailpw-s', key);
-}
-
-function hashInt(max, ...keys) {
-  const d = createHmac('sha256', 'imap-fallback').update(JSON.stringify(keys)).digest();
-  return d.readUInt32BE(0) % Math.max(1, max);
+  return mailDecoyPw(world, login);
 }
 function safeEq(a, b) {
   const x = Buffer.from(String(a)), y = Buffer.from(String(b));
@@ -271,104 +254,8 @@ function flattenValues(tokens) {
   return out;
 }
 
-// ---------------------------------------------------------------------------
-// Local deterministic mailbox view. Pure functions of world + box + index
-// (UID == 1-based sequence index, oldest first), mirroring the estate mail
-// derivations in spirit/namespaces without importing estate.js.
-function makeStore(world, cfg, mailHost) {
-  const W = {
-    hex: (n, ...k) => (world.hex ? world.hex(n, ...k) : createHmac('sha256', 'imap').update(JSON.stringify([n, ...k])).digest('hex').slice(0, n)),
-    int: (max, ...k) => (world.int ? world.int(max, ...k) : hashInt(max, ...k)),
-    pick: (list, ...k) => (world.pick ? world.pick(list, ...k) : list[hashInt(list.length, ...k)]),
-    chance: (p, ...k) => (world.chance ? world.chance(p, ...k) : hashInt(1000000, ...k) < p * 1e6),
-  };
-  const epochMs = Number(world.epoch) || Date.UTC(2026, 0, 1);
-  const personOf = (...key) => {
-    try { if (world.one) return world.one(...key); } catch { /* fall through */ }
-    try { if (world.person) return world.person(W.int(9000, ...key)); } catch { /* fall through */ }
-    const n = W.int(9000, ...key);
-    return { name: `User ${n}`, login: `user${n}`, email: `user${n}@${world.base || cfg.domain || 'localhost'}`, team: '' };
-  };
-  const staff = (box) => {
-    try { if (world.member) return world.member(LABEL, box, LABEL, 'user', box); } catch { /* fall through */ }
-    return personOf(LABEL, 'user', box);
-  };
-  const countOverride = Number(cfg.imapMessageCount ?? cfg.mailMessageCount);
-  function countFor(boxNum) {
-    if (Number.isFinite(countOverride)) return Math.max(0, Math.floor(countOverride));
-    try { return Math.max(0, Math.floor(world.size ? world.size(900, 260, LABEL, 'box', boxNum) : 900)); }
-    catch { return 900; }
-  }
-  function headsCount() {
-    try { const h = world.heads ? world.heads(LABEL, 4180) : 4180; return Math.max(1, Math.floor(h) || 4180); }
-    catch { return 4180; }
-  }
-  let loginMap = null;
-  function resolveLogin(login) {
-    const local = normalizeLogin(login);
-    if (!local) return null;
-    if (!loginMap) {
-      loginMap = new Map();
-      const heads = headsCount();
-      for (let box = 1; box <= heads; box++) {
-        const p = staff(box);
-        const key = normalizeLogin(p.login || '');
-        if (key && !loginMap.has(key)) loginMap.set(key, { box, person: p });
-      }
-    }
-    return loginMap.get(local) || null;
-  }
-  const cache = new Map();
-  function messageAt(box, i) {
-    const key = `${box}:${i}`;
-    let m = cache.get(key);
-    if (m) return m;
-    const owner = staff(box);
-    const sender = personOf(LABEL, 'from', box, i);
-    const t = TOPICS[(box + i) % TOPICS.length];
-    let subject = W.pick(t.subjects, LABEL, 'subj', box, i);
-    if (i > 0 && W.chance(0.25, 'mail-re', box, i) && !/^re:/i.test(subject)) subject = `Re: ${subject}`;
-    let dateIso;
-    try { dateIso = world.nth ? world.nth(i, 0.8, LABEL, LABEL, box) : new Date(epochMs - i * 0.8 * 86400e3).toISOString(); }
-    catch { dateIso = new Date(epochMs - i * 0.8 * 86400e3).toISOString(); }
-    const date = new Date(Date.parse(dateIso));
-    const safeDate = Number.isNaN(date.getTime()) ? new Date(epochMs - i * 0.8 * 86400e3) : date;
-    const who = personOf(LABEL, 'cc', box, i);
-    let sys = 'mailbox'; try { sys = world.system ? world.system(LABEL, 'mail', box, i) : sys; } catch { /* keep */ }
-    let town = 'town'; try { town = world.city ? world.city(LABEL, 'mc', box, i) : town; } catch { /* keep */ }
-    const hi = W.pick([`Hello,`, `Hi ${String(owner.name || '').split(' ')[0]},`, `Good morning,`], LABEL, 'hi', box, i);
-    const story = W.pick(t.lines, LABEL, 'story', box, i);
-    const body =
-      `${hi}\r\n\r\n${story}\r\n\r\n` +
-      `I went through it with ${who.name} yesterday. The pattern is always the same: it starts after the nightly run, ` +
-      `it is worst between two and four, and by the time the first shift looks at it everything seems normal again.\r\n\r\n` +
-      `The queue for ${sys} in ${town} is the one to watch. If anything changes, write back on this thread and keep the subject.\r\n\r\n` +
-      `Regards,\r\n${sender.name}\r\n${sender.team || ''}, ${town}\r\n`;
-    const msgId = `<${W.hex(24, 'msgid', box, i)}@${mailHost}>`;
-    const headers = [
-      ['From', `${sender.name} <${sender.email}>`],
-      ['To', `${owner.name} <${owner.email}>`],
-      ['Subject', subject],
-      ['Date', fmtRfc5322(safeDate)],
-      ['Message-ID', msgId],
-      ['MIME-Version', '1.0'],
-      ['Content-Type', 'text/plain; charset="utf-8"'],
-    ];
-    const headerText = headers.map(([k, v]) => `${k}: ${cleanHeader(v)}`).join('\r\n');
-    const rendered = `${headerText}\r\n\r\n${body}`;
-    m = {
-      box, i, uid: i + 1, date: safeDate, dateText: fmtRfc5322(safeDate),
-      from: sender, to: owner, subject: cleanHeader(subject), body, headers, headerText,
-      rendered, size: Buffer.byteLength(rendered, 'utf8'), messageId: msgId,
-    };
-    if (cache.size >= 1000) cache.delete(cache.keys().next().value);
-    cache.set(key, m);
-    return m;
-  }
-  const uidvalidityFor = (keyName) => 1700000000 + W.int(100000000, 'uidvalidity', keyName);
-  return { W, staff, countFor, resolveLogin, messageAt, uidvalidityFor, epochMs };
-}
-
+// Mailbox view: the shared mailstore (src/mailstore.js), so FETCH/SEARCH
+// here render byte-identically to POP3 RETR and the HTTP mail archive.
 // ---------------------------------------------------------------------------
 function parseSeqSet(str, count) {
   const s = String(str || '').trim();
@@ -493,9 +380,10 @@ export default {
     const company = cfg.company || world.company || 'Tarnwick Freight';
     let mailHost = `mail.${domain}`;
     try { if (world.hostName) mailHost = world.hostName(LABEL); } catch { /* keep */ }
-    const store = makeStore(world, cfg, mailHost);
+    const mailStore = makeMailStore(world, { cfg });
+    const uidvalidityFor = (keyName) => 1700000000 + mailStore.int(100000000, 'uidvalidity', keyName);
     const version = (() => { try { return world.pick ? world.pick(['2.3.21', '2.4.1'], 'dovecot-version') : '2.3.21'; } catch { return '2.3.21'; } })();
-    const epochMs = store.epochMs;
+    const epochMs = mailStore.epoch;
     let tlsCred = null;
     try { tlsCred = buildTls(world, mailHost, company, epochMs); } catch { tlsCred = null; }
     const caps = (tlsOn) => `IMAP4rev1${tlsCred && !tlsOn ? ' STARTTLS' : ''} CHILDREN IDLE LOGIN-REFERRALS MULTIAPPEND UNSELECT UIDPLUS LITERAL+ AUTH=PLAIN AUTH=LOGIN ID`;
@@ -563,15 +451,15 @@ export default {
       } catch { return null; }
     }
     async function tryAuth(session, rawUser, rawPass) {
-      const user = normalizeLogin(rawUser);
       const pw = String(rawPass ?? '');
       await tarpitWait('auth'); // identical delay on success and failure
-      const resolved = user ? store.resolveLogin(user) : null;
+      const resolved = rawUser ? mailStore.resolveLogin(rawUser) : null;
+      const user = resolved ? normalizeLogin(resolved.person.login) : normalizeLogin(rawUser);
       const issuer = checkToken(pw);
       let ok = false;
       if (resolved) {
         if (issuer) ok = true;
-        else if (safeEq(pw, decoyPw(world, user))) ok = true;
+        else if (safeEq(pw, decoyPw(world, normalizeLogin(resolved.person.login)))) ok = true;
       }
       return { ok, resolved, user, issuer: ok && issuer ? issuer : null, passMark: passMark(pw) };
     }
@@ -622,10 +510,10 @@ export default {
       if (!set) {
         set = new Set();
         const i = uid - 1;
-        if (store.W.chance(0.6, 'seen', sel.box, i)) set.add('\\Seen');
-        if (store.W.chance(0.05, 'flagged', sel.box, i)) set.add('\\Flagged');
-        if (store.W.chance(0.1, 'answered', sel.box, i)) set.add('\\Answered');
-        if (store.W.chance(0.02, 'draft', sel.box, i)) set.add('\\Draft');
+        if (mailStore.chance(0.6, 'seen', sel.box, i)) set.add('\\Seen');
+        if (mailStore.chance(0.05, 'flagged', sel.box, i)) set.add('\\Flagged');
+        if (mailStore.chance(0.1, 'answered', sel.box, i)) set.add('\\Answered');
+        if (mailStore.chance(0.02, 'draft', sel.box, i)) set.add('\\Draft');
         sel.overlay.set(uid, set);
       }
       return set;
@@ -771,7 +659,7 @@ export default {
           } catch { session.tlsFailed = true; try { tlsSock.destroy(); } catch { /* ignore */ } return { word: 'NO', close: true, extra: { tag } }; }
           session.socket = tlsSock;
           session.tls = true;
-          session.user = null; session.box = null; session.person = null; session.selected = null; session.authAttempts = 0;
+          session.user = null; session.box = null; session.person = null; session.selected = null; session.boxNow = null; session.authAttempts = 0;
           session.reader = new Reader(tlsSock, session.armIdle);
           return { word: 'OK', extra: { tag, tls: 'starttls' } };
         }
@@ -783,7 +671,7 @@ export default {
           session.authAttempts++;
           const extra = { tag, user: r.user, passMark: r.passMark, authOk: r.ok, attempt: session.authAttempts, issuer: r.issuer || undefined };
           if (r.ok) {
-            session.user = r.user; session.box = r.resolved.box; session.person = r.resolved.person;
+            session.user = r.user; session.box = r.resolved.box; session.person = r.resolved.person; session.boxNow = Math.max(Date.now(), mailStore.epoch);
             return { word: await reply('OK', 'Logged in', `CAPABILITY ${caps(session.tls)}`), extra };
           }
           const word = await reply('NO', 'Authentication failed', 'AUTHENTICATIONFAILED');
@@ -813,18 +701,18 @@ export default {
           const name = normalizeMailbox(toks.length ? tokVal(toks[0]) : '');
           if (!name) return { word: await reply('NO', 'Mailbox does not exist', 'NONEXISTENT'), extra: { tag } };
           const readOnly = cmd === 'EXAMINE';
-          const count = name === 'INBOX' ? store.countFor(session.box) : 0;
+          const count = name === 'INBOX' ? mailStore.count('mail', session.box, session.boxNow) : 0;
           session.selected = { name, box: session.box, readOnly, overlay: new Map(), count };
           await writeRaw(session, `* FLAGS (${FLAG_ORDER.join(' ')})\r\n`);
           await writeRaw(session, `* OK [PERMANENTFLAGS (${FLAG_ORDER.join(' ')} \\*)] Flags permitted\r\n`);
           await writeRaw(session, `* ${count} EXISTS\r\n`);
           const bucket = Math.floor(Date.now() / 60000);
           let recent = 0;
-          try { recent = Math.min(count, store.W.int(4, 'recent', session.box, bucket)); } catch { recent = 0; }
+          try { recent = Math.min(count, mailStore.int(4, 'recent', session.box, bucket)); } catch { recent = 0; }
           await writeRaw(session, `* ${recent} RECENT\r\n`);
           let unseen = 0; for (let uid = 1; uid <= count; uid++) if (!flagsOf(session, uid).has('\\Seen')) unseen++;
           await writeRaw(session, `* OK [UNSEEN ${unseen}] ${unseen} unseen\r\n`);
-          const validity = store.uidvalidityFor(name === 'INBOX' ? session.box : name);
+          const validity = uidvalidityFor(name === 'INBOX' ? session.box : name);
           await writeRaw(session, `* OK [UIDVALIDITY ${validity}] UIDs valid\r\n`);
           await writeRaw(session, `* OK [UIDNEXT ${count + 1}] Predicted next UID\r\n`);
           return { word: await reply('OK', `${cmd} completed`, readOnly ? 'READ-ONLY' : 'READ-WRITE'), extra: { tag, mailbox: name } };
@@ -837,7 +725,7 @@ export default {
           if (!name) return { word: await reply('NO', 'Mailbox does not exist', 'NONEXISTENT'), extra: { tag } };
           const items = flattenValues(toks.slice(1)).map((t) => tokVal(t).toUpperCase());
           let count = 0;
-          if (name === 'INBOX') count = store.countFor(session.box);
+          if (name === 'INBOX') count = mailStore.count('mail', session.box, session.boxNow);
           let unseen = 0;
           if (name === 'INBOX') {
             // STATUS unseen is computed over the deterministic flags (overlay if selected).
@@ -845,18 +733,18 @@ export default {
             for (let uid = 1; uid <= count; uid++) {
               let seen;
               if (tmp?.has(uid)) seen = tmp.get(uid).has('\\Seen');
-              else seen = store.W.chance(0.6, 'seen', session.box, uid - 1);
+              else seen = mailStore.chance(0.6, 'seen', session.box, uid - 1);
               if (!seen) unseen++;
             }
           }
-          const validity = store.uidvalidityFor(name === 'INBOX' ? session.box : name);
+          const validity = uidvalidityFor(name === 'INBOX' ? session.box : name);
           const brief = [];
           for (const it of items) {
             if (it === 'MESSAGES') brief.push(`MESSAGES ${count}`);
             else if (it === 'UNSEEN') brief.push(`UNSEEN ${unseen}`);
             else if (it === 'UIDNEXT') brief.push(`UIDNEXT ${count + 1}`);
             else if (it === 'UIDVALIDITY') brief.push(`UIDVALIDITY ${validity}`);
-            else if (it === 'RECENT') brief.push(`RECENT ${name === 'INBOX' ? Math.min(count, store.W.int(4, 'recent', session.box, Math.floor(Date.now() / 60000))) : 0}`);
+            else if (it === 'RECENT') brief.push(`RECENT ${name === 'INBOX' ? Math.min(count, mailStore.int(4, 'recent', session.box, Math.floor(Date.now() / 60000))) : 0}`);
             else return { word: await reply('BAD', `Unknown STATUS item ${it}`), extra: { tag } };
           }
           await writeRaw(session, `* STATUS ${name} (${brief.join(' ')})\r\n`);
@@ -961,7 +849,7 @@ export default {
       session.authAttempts++;
       const extra = { tag, user: r.user, passMark: r.passMark, authOk: r.ok, attempt: session.authAttempts, issuer: r.issuer || undefined };
       if (r.ok) {
-        session.user = r.user; session.box = r.resolved.box; session.person = r.resolved.person;
+        session.user = r.user; session.box = r.resolved.box; session.person = r.resolved.person; session.boxNow = Math.max(Date.now(), mailStore.epoch);
         return { word: await reply('OK', 'Logged in', `CAPABILITY ${caps(session.tls)}`), extra };
       }
       const word = await reply('NO', 'Authentication failed', 'AUTHENTICATIONFAILED');
@@ -985,7 +873,7 @@ export default {
       const hasUid = descriptors.some((x) => x.kind === 'simple' && x.name === 'UID');
       for (const uid of uids) {
         const seq = uid;
-        const msg = store.messageAt(session.selected.box, uid - 1);
+        const msg = mailStore.messageAt('mail', session.selected.box, uid - 1, { now: session.boxNow, sid: session.sid });
         const parts = [];
         const pushPart = (bufOrStr) => parts.push(Buffer.isBuffer(bufOrStr) ? bufOrStr : Buffer.from(String(bufOrStr), 'utf8'));
         if (uidMode && !hasUid) pushPart(`UID ${uid}`);
@@ -1094,18 +982,18 @@ export default {
           case 'ALL': return () => true;
           case 'SEEN': return (uid) => flagsOf(session, uid).has('\\Seen');
           case 'UNSEEN': return (uid) => !flagsOf(session, uid).has('\\Seen');
-          case 'FROM': { const w = argTok().toLowerCase(); return (uid) => store.messageAt(session.selected.box, uid - 1).from.email.toLowerCase().includes(w) || store.messageAt(session.selected.box, uid - 1).from.name.toLowerCase().includes(w); }
-          case 'TO': { const w = argTok().toLowerCase(); return (uid) => store.messageAt(session.selected.box, uid - 1).to.email.toLowerCase().includes(w); }
-          case 'SUBJECT': { const w = argTok().toLowerCase(); return (uid) => store.messageAt(session.selected.box, uid - 1).subject.toLowerCase().includes(w); }
-          case 'BODY': { const w = argTok().toLowerCase(); return (uid) => store.messageAt(session.selected.box, uid - 1).body.toLowerCase().includes(w); }
-          case 'TEXT': { const w = argTok().toLowerCase(); return (uid) => store.messageAt(session.selected.box, uid - 1).rendered.toLowerCase().includes(w); }
+          case 'FROM': { const w = argTok().toLowerCase(); return (uid) => mailStore.messageAt('mail', session.selected.box, uid - 1, { now: session.boxNow, sid: session.sid }).from.email.toLowerCase().includes(w) || mailStore.messageAt('mail', session.selected.box, uid - 1, { now: session.boxNow, sid: session.sid }).from.name.toLowerCase().includes(w); }
+          case 'TO': { const w = argTok().toLowerCase(); return (uid) => mailStore.messageAt('mail', session.selected.box, uid - 1, { now: session.boxNow, sid: session.sid }).to.email.toLowerCase().includes(w); }
+          case 'SUBJECT': { const w = argTok().toLowerCase(); return (uid) => mailStore.messageAt('mail', session.selected.box, uid - 1, { now: session.boxNow, sid: session.sid }).subject.toLowerCase().includes(w); }
+          case 'BODY': { const w = argTok().toLowerCase(); return (uid) => mailStore.messageAt('mail', session.selected.box, uid - 1, { now: session.boxNow, sid: session.sid }).body.toLowerCase().includes(w); }
+          case 'TEXT': { const w = argTok().toLowerCase(); return (uid) => mailStore.messageAt('mail', session.selected.box, uid - 1, { now: session.boxNow, sid: session.sid }).rendered.toLowerCase().includes(w); }
           case 'BEFORE': case 'AFTER': case 'SINCE': case 'ON': {
             const at = parseSearchDate(argTok());
             if (at === null) throw new CmdError('BAD', `Invalid date for ${key}`);
-            if (key === 'BEFORE') return (uid) => store.messageAt(session.selected.box, uid - 1).date.getTime() < at;
-            if (key === 'AFTER') return (uid) => store.messageAt(session.selected.box, uid - 1).date.getTime() >= at + 86400e3;
-            if (key === 'SINCE') return (uid) => store.messageAt(session.selected.box, uid - 1).date.getTime() >= at;
-            return (uid) => { const t = store.messageAt(session.selected.box, uid - 1).date.getTime(); return t >= at && t < at + 86400e3; };
+            if (key === 'BEFORE') return (uid) => mailStore.messageAt('mail', session.selected.box, uid - 1, { now: session.boxNow, sid: session.sid }).date.getTime() < at;
+            if (key === 'AFTER') return (uid) => mailStore.messageAt('mail', session.selected.box, uid - 1, { now: session.boxNow, sid: session.sid }).date.getTime() >= at + 86400e3;
+            if (key === 'SINCE') return (uid) => mailStore.messageAt('mail', session.selected.box, uid - 1, { now: session.boxNow, sid: session.sid }).date.getTime() >= at;
+            return (uid) => { const t = mailStore.messageAt('mail', session.selected.box, uid - 1, { now: session.boxNow, sid: session.sid }).date.getTime(); return t >= at && t < at + 86400e3; };
           }
           case 'UID': { const { uids } = parseSeqSet(argTok(), count); const set = new Set(uids); return (uid) => set.has(uid); }
           case 'NOT': { const inner = parsePrimary(state); return (uid) => !inner(uid); }
@@ -1144,7 +1032,9 @@ export default {
         tag, mailbox: name, dataBytes: total, dataSha256: hash.digest('hex'),
         subject: subjM ? censorText(cleanHeader(subjM[1])).slice(0, 300) : undefined,
       };
-      // Captured and dropped: never spooled into the deterministic store.
+      // Captured and dropped: appendCapture keeps only an in-memory log;
+      // the deterministic mailbox (and its counts) never changes.
+      mailStore.appendCapture({ from: session.user || '', rcpts: [session.user || ''], subject: extra.subject, bodyText: litToks.map((t) => t.literal.toString('latin1')).join('') });
       return { word: await reply('OK', 'APPEND completed'), extra };
     }
 
@@ -1153,7 +1043,7 @@ export default {
       if (!allowed(ip)) { try { sock.destroy(); } catch { /* ignore */ } return; }
       const session = {
         socket: sock, reader: null, tls: false, tlsFailed: false,
-        user: null, box: null, person: null, selected: null,
+        user: null, box: null, person: null, selected: null, boxNow: null,
         authAttempts: 0, cmdBytes: 0, idling: false, idleDeadline: 0,
         ip, key: clientKey(ip), sid: sidFor(ip), rid: randomBytes(8).toString('hex'),
         connId: ++connSeq, startedAt: Date.now(), armIdle: null, idleTimer: null, absTimer: null,
