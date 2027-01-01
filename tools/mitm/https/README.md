@@ -1,7 +1,12 @@
 # mitm/https — TLS-terminating decoy front for HTTP(S)
 
-Status: **planned** (first MITM module; see `../README.md` for the
-per-protocol matrix and guardrails).
+Status: **example shipped** (`deploy/examples/frontdoor/mitm-https/`,
+mitmproxy-based, verified live). For HTTP on a domain you own you
+usually do not need a MITM at all: the front-door reverse proxy with
+your real/wildcard certificate terminates TLS legitimately and
+browsers trust it — minting certificates only earns its keep for
+catch-all arbitrary SNI in a lab. See `../README.md` for the
+per-protocol matrix and guardrails.
 
 Shape when built:
 

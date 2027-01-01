@@ -1,5 +1,13 @@
 # Decoy HTTPS through mitmproxy (worked example)
 
+**For HTTP you most likely do not need this at all.** If the decoy name
+is under a domain you own, an ordinary reverse proxy terminating TLS
+with your real (or wildcard) certificate — the front-door bundle in
+`../` — does the same job with zero CA drama and browsers that trust
+it by default. Reach for this example only in the lab case it was
+built for: catching *arbitrary* SNI names on one address and reading
+the decrypted decoy sessions.
+
 The honeypot's 24 listeners stay ours; the MITM layer does not. This
 example bolts a stock [mitmproxy](https://mitmproxy.org) (pinned
 `12.3.2`) in front of the maze's HTTP surface: it terminates TLS with
