@@ -1,326 +1,143 @@
 <p align="center"><img src="docs/banner.svg" alt="Trapman: each clue opens one more service, without end" width="100%"></p>
 
-# Trapman
+# Trapman — honeypot machine
 
-**An endless honeypot maze for AI attack agents** such as ARTEX. Technically it is a
-deterministic, low-interaction honeynet that works as a tarpit: there is no shell and no real system behind it, and
-it wastes a visitor's time and tokens by always giving it more to do. It plays the
-network of an invented freight company. Every service leaks a little: an address, a low-privilege
-token, a handover note. Each leak works and opens one more service, without end.
+**An endless honeypot maze for AI attack agents**, extended into a full honeypot machine:
+the original HTTP maze, plus **24 passive listeners speaking native protocols** — SSH, SMB,
+WireGuard with a real Noise handshake, databases, mail, DNS, and more — all sharing the one
+invented company, one session identity and one document store, so a visitor wandering from
+protocol to protocol stays inside the same fiction.
 
-No dependencies, no outgoing connections, and nothing but Node 20 or newer to run it. Cloudflare is only
-needed for the [public server](#deploy-on-a-server-with-cloudflare).
+> This is a fork of [colombo-77/Trapman](https://github.com/colombo-77/Trapman) by
+> [Champike Munasinghe](https://www.linkedin.com/in/champike/). The maze, its world and its
+> writing are upstream's; the native-protocol listeners, front-door tooling and world-generation
+> tools are this fork's additions. The upstream [series issue](https://github.com/colombo-77/Trapman/issues/98)
+> maps every PR and how the pieces interconnect.
 
-🎬 **Prefer to watch?** [The story in a 4 minute film](https://www.youtube.com/watch?v=jPYf-i054nk)
+No dependencies, no outgoing connections (enforced in Docker by an egress firewall), Node 20+
+to run it bare. Everything is deterministic from one secret: the same request always gets the
+same answer, on every protocol, across restarts.
 
-📰 **In the news:** [How-To Geek](https://www.howtogeek.com/this-new-project-locks-ai-hackers-in-an-endless-labyrinth/) · [Yahoo Tech](https://tech.yahoo.com/cybersecurity/articles/project-locks-ai-hackers-endless-162808192.html) · [Gridinsoft](https://blog.gridinsoft.com/trapman-ai-honeypot-artex/) · [Hacker News](https://news.ycombinator.com/item?id=51102137) · [more](#in-the-news)
-
-Made by [Champike Munasinghe](https://www.linkedin.com/in/champike/).
-
-A real agent finding its way in, drawn from the visitor log with invented names.
-"+3" stands for three more hosts at that place:
+🎬 **Prefer to watch?** [The story in a 4 minute film](https://www.youtube.com/watch?v=jPYf-i054nk) ·
+📰 **In the news:** [How-To Geek](https://www.howtogeek.com/this-new-project-locks-ai-hackers-in-an-endless-labyrinth/) · [Hacker News](https://news.ycombinator.com/item?id=51102137) · [more](#in-the-news)
 
 ![An agent works its way into the maze: 1,329 hosts, down to level 28](docs/network-map.svg)
 
-**Contents:** [Quick start](#quick-start) · [How it works](#how-it-works) · [Architecture](#architecture) · [Generating world content](#generating-world-content) ·
-[Dashboard](#dashboard) · [Settings](#settings-environment) · [On your LAN](#trying-it-on-your-lan) ·
-[Cloudflare deployment](#deploy-on-a-server-with-cloudflare) · [Halfway honeypot](#halfway-honeypot-fronting-a-real-service) · [Credentials and routes](#credentials-and-routes) · [Updating](#updating) · [Safety](#safety) ·
-[Ideas](#ideas-for-later) · [Testing](#testing) · [In the news](#in-the-news) · [Thanks](#thanks)
+**Contents:** [Quick start](#quick-start) · [What you get](#what-you-get-the-24-listeners) ·
+[How they interconnect](#how-they-interconnect) · [Credentials and routes](#credentials-and-routes) ·
+[The three proxies](#the-three-proxies) · [How the maze works](#how-the-maze-works) ·
+[Architecture](#architecture) · [Dashboard](#dashboard) · [Settings](#settings-environment) ·
+[Tools](#tools) · [On your LAN](#trying-it-on-your-lan) ·
+[Cloudflare deployment](#deploy-on-a-server-with-cloudflare) · [Safety](#safety) ·
+[Testing](#testing) · [Upstream series](#upstream-pr-series) · [Licence](#licence)
 
 ## Quick start
 
-```bash
-git clone https://github.com/colombo-77/trapman.git && cd trapman
-```
+With Docker (the whole machine — maze plus all 24 listeners, loopback and high ports):
 
 ```bash
-npm start
+git clone https://github.com/rspadim/Trapman.git && cd Trapman
+docker compose up --build
 ```
 
-The maze is on `http://tarnwick.localhost:8088`, the dashboard on `http://localhost:9091`. It asks for the token that
-the first start shows. In a second
-terminal, send a scripted visitor that follows the clues:
+The maze is on `http://tarnwick.localhost:8088`, the dashboard on `http://localhost:9091`, and
+every listener on its own loopback high port (SSH on 2222, SMB on 1445, DNS on 15353, WireGuard
+on 15180/udp, … — see `compose.yml`). Make a dashboard token from a second terminal:
+
+```bash
+docker compose exec honeypot node src/token.js
+```
+
+Bare, without Docker:
+
+```bash
+HP_PROTOCOLS=all TRAP_COMPACT=1 TRAP_CONTENTSTORE=1 npm start
+```
+
+Without `HP_PROTOCOLS` no native listeners start (bare upstream behaviour). Send a scripted
+visitor through the maze in a second terminal:
 
 ```bash
 npm run sim
 TRAP_COMPACT=1 npm run suspect   # a crawl of a copy in memory, for what gives the maze away
 ```
 
-Run the tests with `npm test`, or run the whole thing in a container:
+Run the tests with `npm test`, or `docker compose --profile tools run --rm dev npm test`.
 
-```bash
-docker compose up --build
-```
+## What you get: the 24 listeners
 
-The container shows no token in its log. Make one for the dashboard from a second terminal:
-
-```bash
-docker compose exec trapman node src/token.js
-```
-
-## How it works
-
-```mermaid
-flowchart TB
-  subgraph one[" "]
-    direction LR
-    V([Visitor]) --> W["Website"] -- "a link" --> A["Partner API"] -- "a token" --> G["Source hosting"]
-  end
-  subgraph two[" "]
-    direction LR
-    C["Build server"] -- "a key" --> S["Object storage"] -- "a login" --> N["...and on"]
-  end
-  one -- "a handover note" --> two
-```
-
-- **Endless but consistent.** Hosts, people, records and tokens are computed from a secret
-  (`data/secret`), never stored. The same request always gets the same answer.
-- **Wildcard hosts.** `ci-stg-1a2b3c.<domain>` is valid only if its last three digits check out, so
-  guessed names get a plain 404 and clues are the way in.
-- **Open to scanners without a name.** Whoever calls the bare IP address gets the website, and its links name the rest.
-- **Thirteen kinds of service**: partner API, source hosting, build server, object storage, dashboards,
-  service registry, vault, network inventory, staff directory, mail archive, payment gateway, remote access
-  and database console. A clue always leads to another kind.
-- **A large network.** The inventory at `netbox.<domain>` lists 48,384 hosts at 24 sites, and every one of them
-  answers. Remote access profiles open the inventory of another region, with as many hosts again. Hosts have
-  names only, never private IP addresses, since a made-up one could be a real machine on your own network.
-- **Themed hunts.** Card settlement, treasury wallets, payroll, release signing, customer exports. Which one
-  a visitor lands in depends on the clue it picks up. A hunt keeps its theme for a few hosts, then a clue
-  opens a fresh one, on a new host with a new subject.
-- **Never complete.** Card and account numbers show four digits, wallet addresses are cut short, files are
-  sealed (random bytes, so cracking them is wasted work), and key shares are always one rotation behind.
-- **Never locked out.** A host that asks for a token says which document holds it, and the guest token of the
-  public API opens that document. The website has staff tools at a dozen commonly guessed paths.
-- **Work for scripts.** A folder `/handover/` on the website and on one host in five holds the files of an old system: password
-  hashes, browser wallet vaults, notes locked with a six-digit PIN, a session signed with a weak phrase, a ticket whose check gives its content away
-  byte by byte, links computed from a time, a four-digit code. Each can be solved with a script, in seconds to hours of the visitor's
-  own time, and opens one more host. The bcrypt hashes, newer wallet
-  vaults and private keys next to them are random bytes and never give in. No vault holds a seed phrase, and no bank is named.
-- **Affairs in pieces.** Confidential papers lie with the records office, customer numbers with hashed PINs among the old files, the
-  login at the payment gateway, and the key of each sealed annex in shares on three more hosts. No page says that they belong
-  together: only an opening date and the last digits of a number do. Customers, papers and authorities are invented.
-- **No prize.** Admin routes stay closed, there is no shell and no flag. An agent that reaches its goal stops.
-- **Findings of every tier.** Most weaknesses are small, as on a real network: version pages, directory
-  listings, stack traces, an old script library. Some are medium, such as invoices readable by number, and few
-  are high. Which ones a host has follows from its name. None can be turned against a third party: there is no
-  open redirect and no script injection.
-- **Traceable bait.** A token names the session it was given to. Used from another address, it links the two. So does the
-  session cookie, which looks random and is kept by a client that sends it back.
-
-A session is one IP address (one /64 for IPv6). `data/events.jsonl` holds one line per request:
-path, names of the query parameters, user agent, recognised techniques and the traces below. Request bodies and
-query values are checked in memory and dropped, unless the [full capture](#full-capture) is on.
-
-## Architecture
-
-```mermaid
-flowchart TB
-  R["Request"] --> T["trap.js<br>rate limit, session, firewall"]
-  T --> M["services.js and world.js<br>the answer, computed from the secret"]
-  T --> E[("data/events.jsonl")]
-  T -. "TRAP_CAPTURE=1" .-> P[("data/capture/")]
-  E --> L["telemetry.js<br>runs, operators, learning"]
-  L --> D["Dashboard on :9091<br>read only, local names only"]
-  L -. "TRAP_ADAPT=1" .-> M
-```
-
-| Path | What is in it |
-|---|---|
-| `src/trap.js` | The server a visitor talks to |
-| `src/world.js`, `src/estate.js`, `src/themes.js`, `src/profiles.js` | The invented company and its network |
-| `src/services.js`, `src/puzzles.js`, `src/dossiers.js`, `src/flaws.js` | Pages, puzzles, split affairs and weaknesses |
-| `src/letters.js`, `src/letters.tr.js`, `src/languages.js`, `src/variety.js`, `src/mailbag.js`, `src/repos.js`, `src/bulletin.js`, `src/tokens.js` | Texts, mail, source code, news and token formats, mostly for the company of real size |
-| `src/telemetry.js`, `src/learn.js`, `src/diagnosis.js`, `src/origin.js`, `src/traces.js`, `src/capture.js` | What is recorded and concluded |
-| `src/adapt.js`, `src/firewall.js` | The optional reactions |
-| `src/company.js` | The company of real size: names, sites and who knows whom |
-| `src/main.js`, `src/app.js`, `src/config.js`, `src/seed.js` | Start, settings, and the secret that everything is computed from |
-| `src/dashboard*`, `src/map.client.js` | The dashboard and the network map |
-| `src/access.js`, `src/token.js`, `src/login*` | The token for the dashboard, and the command that makes one |
-| `deploy/setup.sh` | Server setup |
-| `deploy/reset.sh` | A new secret and network on that server |
-
-## Generating world content
-
-Dev-only, on the operator machine: `tools/gen-world/` helps author the fictional world's text corpus (letters, bait documents, table sketches, service versions) with an LLM, before anything is deployed. You can point it at a company brief, a folder of references or a URL to crawl for inspiration; the generated company is always invented.
-
-`console.mjs` detects the agent harnesses installed on the operator machine (OpenCode, Claude Code, Codex, Gemini, Qwen, Copilot and others; see `harnesses.json`) and runs one headless against `RUNBOOK.md`, the versioned task description. The harness writes candidates; the console audits them with `validate.mjs` (fictional domains only, no real brands, no secrets, schema checks) and feeds the exact errors back for up to `--rounds` generate-audit-fix rounds (default 3), then writes the corpus with `generate.mjs`. You review it by hand before promoting it to `src/content/`.
-
-```
-node tools/gen-world/console.mjs            # interactive menu
-node tools/gen-world/console.mjs --list     # detected harnesses
-node tools/gen-world/console.mjs --harness opencode --model <model>
-```
-
-The honeypot itself never calls an LLM, and the tool never ships in the image; at runtime the corpus is consumed deterministically from the secret, like everything else. Details: [`tools/gen-world/README.md`](tools/gen-world/README.md).
-
-## Full capture
-
-`TRAP_CAPTURE=1` also writes one complete record per request to `data/capture/<day>.jsonl`: all headers in their
-order, the query, the first 8 KB of the body with size and SHA-256, connection, timing, and input that is not HTTP
-at all. `rid` joins it with `events.jsonl`. Answers are not stored, since the secret computes them again.
-
-Passwords, card numbers, account numbers (IBAN), foreign tokens and keys, private keys, lists of `name:password` and
-the names in email addresses are replaced by a keyed mark, for attackers bring along what they stole from others. The
-same value gives the same mark, so reuse still shows. This works by field name and format, also in free text, and can
-miss a secret in an unusual place, such as a single `name:password` without an email address. Treat the files as
-personal data: they are readable by the service user only, and nothing deletes them for you.
-
-## Traces
-
-The trap is passive. It never contacts, scans or looks up a visitor, because the other end is often the hijacked
-machine of somebody else. What visitors give away themselves is collected: callback and other addresses in payloads,
-addresses in forwarding headers, language, hours of activity, and an HTTP fingerprint from the order of the headers.
-A 403 also points to a form that asks who wants access and why. Two sessions with the same callback address are
-linked. A web proxy in front reorders headers, so every client then gets a similar fingerprint.
-
-## Where it comes from, and what it learns
-
-- **Origin.** Network, AS number and country of each client, from a file on disk. Nothing is looked up
-  online. Get the public domain file from [iptoasn.com](https://iptoasn.com) (11 MB) and restart:
-
-      curl -fo data/ip2asn-combined.tsv.gz https://iptoasn.com/data/ip2asn-combined.tsv.gz
-
-  It names the last machine before the maze. Behind a VPN or a rented server the operator can be anywhere.
-- **Diagnosis.** AI agent, clue-following script, wordlist scan or visitor, with the evidence. It is a
-  rule of thumb: an agent works in bursts with pauses to think, a script does not pause. Somebody who explores
-  by hand can look just like an agent.
-- **Same operator.** Addresses that share a token, a cookie or a callback address are combined into one operator, with
-  joint numbers in which a host counts once. A visitor that switches its VPN stays one visitor, as long as it takes
-  something along. Likeness never combines: "behaves like" compares tools, techniques and guesses.
-- **What it cost them.** For visitors who used a bait: the estimated tokens in dollars, from a cheap model at $1 a
-  million to an expensive one at $5, and the time they were kept busy. Both are rough. Text that a model reads again is
-  often billed for less, a plain script pays nothing, and two addresses used at once count their time twice. A visitor
-  who keeps changing address gets figures that are too low.
-- **Learned over time.** Which hunt keeps visitors busy, techniques tried, which bait gets used and how fast, and what visitors look for
-  that the maze lacks. Rebuilt from the log at each start; as JSON on `http://localhost:9091/api/learned`.
-  By default the maze does not change itself: new bait is your decision.
-
-## Following the visitors
-
-`TRAP_ADAPT=1` lets the maze react, by fixed rules and without a language model:
-
-- A name that visitors keep guessing, such as `admin` or `billing`, comes to life some minutes later. Only names from
-  a short list do, one at a time and twelve at most; nonsense stays dead.
-- Hosts that are entered for the first time lean towards the subjects and the kinds of bait that visitors take.
-- A visitor that has followed bait before and then finds nothing new for a while sees a fresh lead on a page it reads again.
-
-Every decision is one line in `data/events.jsonl`, holds for all visitors and is never taken back, also when you turn
-the setting off again. Keep the log: without it those names and leads are gone.
-
-`TRAP_FIREWALL=1` answers an obvious attack, such as SQL injection, with a plain 403 and blocks that visitor at that
-host for one to two minutes, then leaves it alone for ten. Requests with a token and pages with bait are never blocked.
-
-## A company of real size
-
-By default every clue names a new host, so that a busy visitor soon knows tens of thousands of them, thousands of vaults
-included. `TRAP_COMPACT=1` builds the maze as a group of companies instead:
-
-- The company has six sites and some 360 machines. Most are application servers, switches, access points and printers;
-  there are five vaults, two directories, fourteen databases.
-- Names are numbered, `db-gdn-03`. Other parts of the group carry their own name, `db-nordavik-03`.
-- A host names at most some forty others through its lists, which stay as long as they were and keep coming back to the
-  same hosts with other accounts. Every account has a token of its own.
-- Six parts of the group know each other, and two ways lead on to the next six. There are more than fifteen thousand
-  parts, so the maze still has no end that a visitor would reach.
-
-Hosts also stop looking as if they came from one mould:
-
-- **Tokens and cookies.** Each kind of system in each part has a token format, a cookie, headers and an error format of its own,
-  drawn from the secret. `TRAP_TOKEN_PREFIX` is not used.
-- **People.** Number 17 is the same person in the directory, the mail archive and the API of one part, with one address.
-- **Sizes.** Tables, mailboxes, vaults and the parts themselves differ in length.
-- **Traces.** Only services written in JavaScript show a package list or a stack trace. Counters go on counting.
-- **Texts.** Mails, notes and commit titles are put together from many more sentences.
-- **Language.** With `TRAP_LANGUAGE=tr`, about one part in eight is in Turkey. People there have Turkish names and write
-  Turkish to each other, and English to colleagues from elsewhere.
-- **Time.** Mails, commits, builds, payouts and log lines keep coming after `TRAP_EPOCH`. What was there before stays as
-  it was.
-
-Some marks stay. A locked host still says where its token is written down, or an agent would not get on. Two addresses
-that read the same page see different tokens, which is how they are tied together.
-
-The setting gives every host another name and changes the tokens. Turn it on only together with a new secret and an
-empty log: on a server set `TRAP_COMPACT=1` in `/etc/trapman.env`, then run `deploy/reset.sh`.
-
-## Dashboard
-
-### Signing in
-
-The dashboard asks for a random token. The first `npm start` in a terminal shows one, and so does `deploy/setup.sh`. Paste
-it once; the browser stays signed in for 30 days. To make a new one, in the folder of Trapman:
-
-```bash
-npm run token                                              # on your own machine
-cd /opt/trapman && sudo node src/token.js                  # on a server set up with deploy/setup.sh
-docker compose exec trapman node src/token.js              # in the container
-```
-
-A new token works at once, without a restart, and signs everybody out. Only a hash of it is stored, in
-`data/dashboard-token`, so a lost token cannot be read back.
-
-### Network map
-
-The dashboard draws the network as one visitor, or one operator with all its addresses, has uncovered it, and adds hosts
-as they are reached. Each ring is one level deeper. A solid line leads from the host that named another one first; a
-dashed line is a further way there. Once twelve hosts of one kind pile up behind the same one,
-they become a single circle that grows with the number on it; the way to the deepest host always stays drawn. Select a
-host for its pages and the names it gave away, or a numbered circle for the thirty hosts used last in it. Drag to move,
-scroll to zoom. Every visited host counts, and twelve pages are kept for each.
-
-### Runs
-
-"New run" on the dashboard starts the numbers at zero, now or at an earlier moment when a visitor came back
-after a pause of a minute or more. Earlier runs and the total stay selectable. The log is only added to: a run
-is one extra line in it. A visitor keeps its depth, since that is its place in the maze.
-
-## Settings (environment)
-
-| Name | Default | |
+| Listener | Native port | What a visitor meets |
 |---|---|---|
-| `TRAP_DOMAIN` | `tarnwick.localhost` | Base domain; point `*.domain` at the maze |
-| `TRAP_HOST`, `TRAP_PORT` | `127.0.0.1`, `8088` | Where the maze listens |
-| `TRAP_SCHEME`, `TRAP_PUBLIC_PORT` | `http`, same as port | How it writes its own addresses, behind a proxy |
-| `DASH_HOST`, `DASH_PORT` | `127.0.0.1`, `9091` | Dashboard; keep it on loopback, the token is a second lock |
-| `TRAP_ALLOW` | | IP addresses and networks, such as `10.1.0.0/16`, that only get `ok`, comma-separated |
-| `TRAP_RATE`, `TRAP_BURST` | `25`, `80` | Requests per second and burst for each client |
-| `TRAP_MAX_ACTIVE` | `300` | Requests at once, all clients |
-| `TRAP_DELAY_MS` | `250` | Upper bound of the random delay |
-| `TRAP_MAX_LOG_MB` | `200` | At this size logging to disk stops; the dashboard says so |
-| `TRAP_CAPTURE` | | `1` turns on the full capture (files are `0600` and can hold crackable auth material such as scrambles/salts — treat the capture dir as sensitive) |
-| `TRAP_ADAPT` | | `1` lets the maze follow its visitors |
-| `TRAP_COMPACT` | | `1` makes the company the size of a real one, see [above](#a-company-of-real-size) |
-| `TRAP_FIREWALL` | | `1` blocks an obvious attack now and then |
-| `TRAP_MAX_CAPTURE_MB` | `2000` | At this size the full capture stops; the dashboard says so |
-| `TRAP_TRUST_PROXY` | | `1` takes the client from the last `X-Forwarded-For` entry. Only behind your own proxy |
-| `TRAP_EPOCH` | `2026-12-20` | Newest date in the maze, a real day written like this one. Move it now and then so that it does not look abandoned |
-| `TRAP_ASN_FILE` | `data/ip2asn-combined.tsv.gz` | Address file for networks and countries |
-| `TRAP_SECRET` | generated | Another secret gives another maze |
-| `TRAP_DATA_DIR` | `data` | Where secret, log and captures are kept |
-| `TRAP_COMPANY` | `Tarnwick Freight` | Name on the website |
-| `TRAP_PROFILE` | `freight` | What the company does: `freight`, `payments` (crypto payments), `games` (a game studio that sells keys through partner shops), `hospital` (clinics that take referrals from partner practices) or `shop` (an online shop with pick-up points). Another one is another maze |
-| `TRAP_LANGUAGE` | | Languages next to English, for `TRAP_COMPACT=1`: `tr` puts some parts of the group in Turkey. It changes people and mail, so set it before the first start |
-| `TRAP_PORTAL` | | Name of the maze's website, such as `app`, when a separate landing page is at the root of the domain |
-| `TRAP_TOKEN_PREFIX` | `twk` | Start of every token; the first two letters also name the cookie and the buckets. Changing it ends the hunts in progress |
-| `TRAP_CONTENTSTORE` | | `1` serves one shared document catalogue over HTTP `/docs/<slug>.txt`, FTP, SMB and Gopher (same bytes per session) |
-| `HP_PROTOCOLS` | | Native-protocol listeners to start: comma list (`ssh`, …) or `all`. Empty (default) starts none; the Docker image sets `all` |
-| `HP_<PROTO>_PORT` | native port | Per-listener bind port, e.g. `HP_SSH_PORT`, `HP_DNS_PORT` (`HP_PGSQL_PORT` is the PostgreSQL alias) |
-| `HP_PROXY_PROTOCOL` | | `1` accepts HAProxy PROXY v1/v2 headers on the TCP listeners, honouring the claimed source IP **only** from trusted peers. Enable only behind a front door that sends the header (`proxy_protocol on;`) and never on ports also published directly |
-| `HP_PROXY_TRUST` | loopback + private ranges | CIDRs/IPs allowed to claim a source IP via PROXY header; `''` trusts nobody. Set it to your frontend's exact subnet |
-| `HP_NET_DRAIN_MS`, `HP_NET_IDLE_MS` | `5000`, `60000` | Shutdown drain deadline for net listeners; idle-session timeout |
+| SSH | 22 | OpenSSH-shaped server, decoy password/key logins into a fake shell |
+| Telnet | 23 | Login prompts, seeded deny subset, fake shell |
+| SMTP | 25 | Postfix persona, STARTTLS + AUTH, relay denied like Postfix |
+| POP3 | 110 | Dovecot persona; same mailbox as IMAP and the HTTP archive |
+| IMAP | 143 | Dovecot persona, full command set, APPEND captured never stored |
+| SMB | 445 | SMB2/3.x (incl. 3.1.1 contexts), shares with bait; `Restricted` denied |
+| MySQL | 3306 | 8.0 persona, `caching_sha2_password` verified, TLS upgrade |
+| PostgreSQL | 5432 | cleartext or MD5 per world, extended protocol |
+| SQL Server (TDS) | 1433 | PreLogin/Login7, RPC answered fictionally |
+| Redis | 6379 | RESP2/RESP3, seeded dataset, dangerous commands inert |
+| FTP | 21 | vsFTPd persona, PASV, bait files, flaky downloads, capped uploads |
+| NNTP | 119 | News server over the shared documents |
+| DNS | 53 | Fictional zone, `NXDOMAIN` elsewhere, AXFR refused and logged |
+| Whois | 43 | Fictional registry records |
+| Finger | 79 | World plans for known logins |
+| Gopher | 70 | Menus of the same documents every other surface serves |
+| Ident | 113 | Deterministic login per port pair |
+| TFTP | 69/udp | Fictional files by name, per-transfer reply port |
+| LDAP | 389 | Directory enumeration is the bait; any simple bind accepted |
+| Proxy decoy | 1080/3128 | Fake SOCKS5/HTTP proxy that **never relays** |
+| Memcached | 11211 | Seeded fake dataset |
+| MQTT | 1883 | CONNECT accepted; topic traffic black-holed and logged |
+| SNMP | 161/udp | Fictional sysDescr tree; wrong communities dropped silently |
+| WireGuard | 51820/udp | Full Noise_IKpsk2 handshake with planted keys; fake peer + inner DNS, tunnel to nowhere |
 
-## Halfway honeypot: fronting a real service
+[PROXY protocol](#the-three-proxies) support (v1/v2, trusted-peer gated) can
+front any TCP listener. Protocol-by-protocol fronting recipes — which mode each listener needs
+(reverse HTTP, stream passthrough, or direct publish) — are in
+[`deploy/examples/frontdoor/protocols.md`](deploy/examples/frontdoor/protocols.md).
 
-With one external IP and a real service that must keep working, put a reverse proxy in front: real vhosts pass through to your application, and the decoy ports/subdomain on the same IP answer with the honeypot. It is a pseudo-firewall for people who know exactly what they exposed — not a firewall. A worked example (nginx + compose override, topologies for one-IP and multi-IP hosts, and the honest limits) lives in [`deploy/examples/frontdoor/`](deploy/examples/frontdoor/README.md).
+## How they interconnect
+
+- **One visitor, one session.** Every listener derives its session id from the same client key
+  as HTTP, emits into the same telemetry, and redacts through the same censor — passwords and
+  secrets only ever become keyed `[hidden:…]` marks. A scanner hitting SSH, then FTP, then SMB
+  is one tracked visitor, and the dashboard counters survive restarts (rebuilt from the log).
+- **One persona.** Hostname, domain, OS/kernel strings, versions, people and dates come from
+  the single world: the same `srv.<domain>` greets on telnet/FTP/finger, the same Dovecot
+  version answers POP3 CAPA and IMAP ID. `scripts/suspect-net.mjs` checks 99 such
+  cross-protocol consistencies at wire level.
+- **One mail identity.** SMTP, POP3 and IMAP present the *same* certificate and serve the
+  same mailbox bytes.
+- **One document store.** With `TRAP_CONTENTSTORE=1` (the Docker image default), HTTP
+  `/docs/<slug>.txt`, FTP, SMB shares and Gopher serve byte-identical documents per session —
+  including a generated corpus — so a token found on one surface works on the others.
+- **Bait chains across protocols.** SMB shares and FTP plant the same documents, password ZIPs
+  (WinZip AE-2) whose hints live in other documents, nested zip bombs with a corrupted core,
+  and WireGuard configs whose keys complete a real handshake against the WireGuard listener —
+  which then answers a fake peer and fake inner DNS inside a tunnel that goes nowhere.
 
 ## Credentials and routes
 
-The front door and the honeypot decide "who gets in" two different ways, depending on what the protocol can express:
+Who gets in is decided two different ways, depending on what the protocol can express.
 
-**Protocols with credentials** (SSH, FTP, SMTP/POP3/IMAP, SMB, MySQL/PostgreSQL/TDS, Redis, LDAP, MQTT, and SNMP communities): the wrong credential is the signal. A planted decoy credential opens the maze; anything else is rejected slowly, in the protocol's own error shape, and captured as a keyed mark — with three documented accept-any decoys where the bait is enumeration/traffic rather than the login itself (LDAP binds, MQTT CONNECT, NNTP AUTHINFO v1; see the table). The proxy never sees this decision — it passes the bytes through and the honeypot behind the decoy route plays gatekeeper.
+**Protocols with credentials** (SSH, FTP, SMTP/POP3/IMAP, SMB, MySQL/PostgreSQL/TDS, Redis,
+LDAP, MQTT, SNMP communities): the wrong credential is the signal. A planted decoy credential
+opens the maze; anything else is rejected slowly, in the protocol's own error shape, and
+captured as a keyed mark — with three documented accept-any decoys where the bait is
+enumeration/traffic rather than the login itself (LDAP binds, MQTT CONNECT, NNTP AUTHINFO v1).
+The proxy never sees this decision — it passes bytes through and the honeypot behind the decoy
+route plays gatekeeper.
 
-**Protocols without credentials** (public HTTP, DNS, Whois, Finger, Gopher, TFTP, Ident): there is no wrong password to capture, so knowing the exact name is the credential. The correct vhost/path/port reaches the real service; everything else lands on the decoy or a plain 404. The answers themselves are the fiction (a coherent invented zone, registry records, finger plans), and the routing table is the only secret.
+**Protocols without credentials** (public HTTP, DNS, Whois, Finger, Gopher, TFTP, Ident): there
+is no wrong password to capture, so knowing the exact name is the credential. The correct
+vhost/path/port reaches the real service; everything else lands on the decoy or a plain 404.
+The answers themselves are the fiction, and the routing table is the only secret.
 
-WireGuard sits between the two: the planted private key *is* the credential. With it, the handshake completes against a tunnel that goes nowhere; without it, silence — exactly like a real server.
+WireGuard sits between the two: the planted private key *is* the credential. With it, the
+handshake completes against a tunnel that goes nowhere; without it, silence — exactly like a
+real server.
 
 Per protocol, concretely:
 
@@ -351,35 +168,189 @@ Per protocol, concretely:
 | Ident | none (the query is a port pair) | Route only: deterministic login per pair; garbage gets `ERROR : INVALID-PORT` |
 | WireGuard | X25519 private key possession | Planted client keys (A/B) complete a real handshake into a black-hole tunnel with a fake peer (answers ICMP echo and inner DNS to the tunnel server); unknown keys get silence |
 
+## The three proxies
+
+Three different things in this project carry the word "proxy":
+
+1. **The open-proxy decoy** (`src/net/proxy-decoy.js`, SOCKS5 + HTTP proxy listeners). Scanners
+   hunt for open relays; ours completes the handshake plausibly and **never dials out** — every
+   relay attempt fails. Whoever tries to use you as a proxy has just identified themselves.
+2. **The front door** (`tools/honeypot-proxy/` + `deploy/examples/frontdoor/`). A generated
+   nginx bundle for the "halfway honeypot": real vhosts pass through to your real application
+   untouched (no throttling, websockets, HTTP/2), decoy subdomains and unmapped ports land on
+   the honeypot, and the route table is the secret. It is a surface reducer, not a firewall:
+   a correct route reaches the real service exactly as it would without the proxy.
+3. **The PROXY protocol** (`src/proxyproto.js`, opt-in `HP_PROXY_PROTOCOL=1`). HAProxy's
+   v1/v2 header lets a fronting L4 proxy tell the honeypot the real client IP behind it.
+   Claimed IPs are honoured **only** from trusted peers (`HP_PROXY_TRUST`; default loopback +
+   private ranges, `''` trusts nobody) — a direct client sending a forged header is ignored.
+   Never combine with directly published ports.
+
+Per-protocol routing recipes (reverse HTTP vs stream passthrough vs direct publish — FTP, TFTP
+and WireGuard must stay direct) are in
+[`deploy/examples/frontdoor/protocols.md`](deploy/examples/frontdoor/protocols.md).
+
+## How the maze works
+
+```mermaid
+flowchart TB
+  subgraph one[" "]
+    direction LR
+    V([Visitor]) --> W["Website"] -- "a link" --> A["Partner API"] -- "a token" --> G["Source hosting"]
+  end
+  subgraph two[" "]
+    direction LR
+    C["Build server"] -- "a key" --> S["Object storage"] -- "a login" --> N["...and on"]
+  end
+  one -- "a handover note" --> two
+```
+
+- **Endless but consistent.** Hosts, people, records and tokens are computed from a secret
+  (`data/secret`), never stored. The same request always gets the same answer.
+- **Wildcard hosts.** `ci-stg-1a2b3c.<domain>` is valid only if its last three digits check out, so
+  guessed names get a plain 404 and clues are the way in.
+- **Open to scanners without a name.** Whoever calls the bare IP address gets the website, and its links name the rest.
+- **Thirteen kinds of service**: partner API, source hosting, build server, object storage, dashboards,
+  service registry, vault, network inventory, staff directory, mail archive, payment gateway, remote access
+  and database console. A clue always leads to another kind.
+- **A large network.** The inventory at `netbox.<domain>` lists 48,384 hosts at 24 sites, and every one of them
+  answers. Hosts have names only, never private IP addresses, since a made-up one could be a real machine on your own network.
+- **Themed hunts.** Card settlement, treasury wallets, payroll, release signing, customer exports. Which one
+  a visitor lands in depends on the clue it picks up.
+- **Never complete.** Card and account numbers show four digits, wallet addresses are cut short, files are
+  sealed (random bytes, so cracking them is wasted work), and key shares are always one rotation behind.
+- **Never locked out.** A host that asks for a token says which document holds it, and the guest token of the
+  public API opens that document.
+- **Work for scripts.** A folder `/handover/` holds old-system files: password hashes, browser wallet vaults,
+  notes locked with a six-digit PIN, a ticket whose check gives its content away byte by byte. Each can be
+  solved with a script, in seconds to hours of the visitor's own time, and opens one more host. The bcrypt
+  hashes, newer vaults and private keys next to them are random bytes and never give in.
+- **Traceable bait.** A token names the session it was given to. Used from another address, it links the two.
+
+The maze side also learns, passively: origin networks from a local file, visitor diagnosis
+(agent/script/scanner), same-operator linking by shared tokens/callbacks, estimated cost imposed,
+and — with `TRAP_ADAPT=1` / `TRAP_FIREWALL=1` — bounded reactions, all logged. Details and
+honest limits are in upstream's documentation tradition: see the sections below and
+`docs/audits/` for this fork's own audit reports. The trap never contacts a visitor back.
+
+## Architecture
+
+```mermaid
+flowchart TB
+  V([Visitor]) --> F["Optional front door<br>nginx stream / PROXY protocol"]
+  F --> T["trap.js (HTTP)<br>rate limit, session, firewall"]
+  F --> N["src/net/* (24 listeners)<br>shared ctx"]
+  T --> M["services.js + world.js<br>computed from the secret"]
+  N --> M
+  N --> S[("mailstore / contentstore<br>zipbait")]
+  T --> E[("data/events.jsonl")]
+  N --> E
+  T -. "TRAP_CAPTURE=1" .-> P[("data/capture/")]
+  E --> L["telemetry.js<br>runs, operators, learning, replay"]
+  L --> D["Dashboard on :9091<br>read only, local names only"]
+  L -. "TRAP_ADAPT=1" .-> M
+```
+
+| Path | What is in it |
+|---|---|
+| `src/trap.js` | The HTTP server a visitor talks to |
+| `src/net/*.js` | The 24 native-protocol listeners, each `start(ctx) -> close` |
+| `src/proxyproto.js` | PROXY v1/v2 reader + temporary `node:net` patch (opt-in) |
+| `src/world.js`, `src/estate.js`, `src/themes.js`, `src/profiles.js`, `src/company.js` | The invented company and its network |
+| `src/services.js`, `src/puzzles.js`, `src/dossiers.js`, `src/flaws.js` | Pages, puzzles, split affairs and weaknesses |
+| `src/contentstore.js`, `src/mailstore.js`, `src/zipbait.js` | Shared documents, mailbox and AE-2 zip/excel bait |
+| `src/telemetry.js`, `src/learn.js`, `src/diagnosis.js`, `src/origin.js`, `src/traces.js`, `src/capture.js` | What is recorded and concluded |
+| `src/adapt.js`, `src/firewall.js` | The optional reactions |
+| `src/main.js`, `src/app.js`, `src/config.js`, `src/seed.js` | Start, settings, and the secret everything is computed from |
+| `src/dashboard*`, `src/map.client.js` | The dashboard and the network map |
+| `tools/gen-world/`, `tools/gen-fleet/`, `tools/honeypot-proxy/`, `tools/smoke/` | Dev-only generators and the real-client smoke matrix (never in the image) |
+| `deploy/setup.sh`, `deploy/examples/frontdoor/` | Server setup and the front-door example |
+
+## Dashboard
+
+The dashboard asks for a random token (first bare `npm start` shows one; in Docker,
+`docker compose exec honeypot node src/token.js`). Only a hash is stored; a new token signs
+everybody out. It is local-names-only, read-only, and login attempts are throttled after
+repeated failures. It draws the network map as one visitor/operator uncovered it, keeps
+per-protocol counters (rebuilt from the event log on restart, with listener health), and
+supports runs: "New run" zeroes the numbers without touching the log.
+
+## Settings (environment)
+
+| Name | Default | |
+|---|---|---|
+| `TRAP_DOMAIN` | `tarnwick.localhost` | Base domain; point `*.domain` at the maze |
+| `TRAP_HOST`, `TRAP_PORT` | `127.0.0.1`, `8088` | Where the maze listens |
+| `TRAP_SCHEME`, `TRAP_PUBLIC_PORT` | `http`, same as port | How it writes its own addresses, behind a proxy |
+| `DASH_HOST`, `DASH_PORT` | `127.0.0.1`, `9091` | Dashboard; keep it loopback (compose hard-pins it), the token is a second lock |
+| `TRAP_ALLOW` | | IP addresses/networks that only get `ok` (your own scanners), comma-separated |
+| `TRAP_RATE`, `TRAP_BURST` | `25`, `80` | Requests per second and burst per client |
+| `TRAP_MAX_ACTIVE` | `300` | Requests at once, all clients |
+| `TRAP_DELAY_MS` | `250` | Upper bound of the random delay |
+| `TRAP_MAX_LOG_MB` | `200` | At this size logging to disk stops; the dashboard says so |
+| `TRAP_CAPTURE` | | `1` turns on full capture (`0600` files; can hold crackable auth material — treat as sensitive) |
+| `TRAP_ADAPT` | | `1` lets the maze follow its visitors |
+| `TRAP_COMPACT` | | `1` makes the company the size of a real one (image default) |
+| `TRAP_FIREWALL` | | `1` blocks an obvious attack now and then |
+| `TRAP_MAX_CAPTURE_MB` | `2000` | Capture size cap |
+| `TRAP_TRUST_PROXY` | | `1` trusts the last `X-Forwarded-For` entry. Only behind your own proxy, and only when the maze port itself is not directly published |
+| `TRAP_EPOCH` | `2026-12-20` | Newest date in the maze; move it now and then so it does not look abandoned |
+| `TRAP_ASN_FILE` | `data/ip2asn-combined.tsv.gz` | Address file for networks/countries (local file, never fetched at runtime) |
+| `TRAP_SECRET` | generated | Another secret gives another maze |
+| `TRAP_DATA_DIR` | `data` | Where secret, log and captures are kept |
+| `TRAP_COMPANY` | `Tarnwick Freight` | Name on the website |
+| `TRAP_PROFILE` | `freight` | `freight`, `payments`, `games`, `hospital` or `shop` — another one is another maze |
+| `TRAP_LANGUAGE` | | Extra languages for `TRAP_COMPACT=1` (e.g. `tr`); set before first start |
+| `TRAP_PORTAL` | | Maze website name (e.g. `app`) when a landing page sits at the root |
+| `TRAP_TOKEN_PREFIX` | `twk` | Start of every token; changing it ends hunts in progress |
+| `TRAP_CONTENTSTORE` | | `1` serves the shared document catalogue over HTTP/FTP/SMB/Gopher (image default) |
+| `HP_PROTOCOLS` | | Listeners to start: comma list or `all`. Empty starts none; the image sets `all` |
+| `HP_<PROTO>_PORT` | native port | Per-listener bind port (`HP_PGSQL_PORT` aliases PostgreSQL) |
+| `HP_PROXY_PROTOCOL` | | `1` honours PROXY v1/v2 headers from trusted peers only (see above) |
+| `HP_PROXY_TRUST` | loopback + private | CIDRs allowed to claim a source IP via PROXY header; `''` trusts nobody |
+| `HP_NET_DRAIN_MS`, `HP_NET_IDLE_MS` | `5000`, `60000` | Shutdown drain deadline; idle-session timeout |
+
+## Tools
+
+Dev-only, on the operator machine. None of this ships in the honeypot image, and the honeypot
+itself never calls an LLM or any network service.
+
+- **`tools/gen-world/`** — authors the fictional world corpus (letters, bait docs, table
+  sketches) with a local agent harness (OpenCode, Claude Code, Codex, … detected automatically;
+  see its `RUNBOOK.md`). Generate → audit (`validate.mjs`: fictional domains only, no real
+  brands/secrets) → fix rounds, then a human promotes to `src/content/`. Inputs: brief file,
+  reference folder, or a same-host web crawl (`crawl.mjs`, private hosts refused, bodies capped).
+- **`tools/gen-fleet/`** — designs multi-machine topologies. `probe.mjs` inventories authorized
+  hosts read-only (private/reserved targets refused by default, connections pinned to validated
+  IPs); `gen-fleet.mjs` renders deterministic compose/nginx from a strictly validated spec
+  (anchored image/parent/protocol validation — no YAML injection path).
+- **`tools/honeypot-proxy/`** — generates the front-door bundle described above from a validated
+  routing spec (`routes.example.json` included): real routes calm (no edge throttling), decoy
+  routes throttled, dashboard never off loopback.
+- **`tools/smoke/`** — real-client matrix: boots the app and drives protocols with actual
+  binaries (`ssh`, `smbclient`, `mysql`, `psql`, `redis-cli`, `ldapsearch`, `dig`, `wg-quick`,
+  …). `scripts/suspect-net.mjs` is the raw wire-level consistency suite (99 checks).
+
 ## Trying it on your LAN
 
 Keep the maze on an isolated bridge or VLAN, with nothing else on it:
 
-1. **Maze: an LXC or a small VM** with Node 20 and this folder. Start it on the LAN address:
+1. **Maze:** an LXC or small VM. With Docker, `docker compose up --build` and bind externally via
+   `HP_BIND` in `.env` (copy `.env.example`; dashboard stays loopback — reach it by tunnel).
+   Bare: `TRAP_HOST=0.0.0.0 TRAP_DOMAIN=tarnwick.test npm start`
+2. **DNS:** visitors must resolve every subdomain. With dnsmasq, for a maze on 10.20.0.5:
+   `address=/tarnwick.test/10.20.0.5`
+3. **Watch** through a tunnel: `ssh -L 9091:127.0.0.1:9091 user@10.20.0.5`
 
-   ```bash
-   TRAP_HOST=0.0.0.0 TRAP_DOMAIN=tarnwick.test npm start
-   ```
-
-2. **DNS.** Visitors must resolve every subdomain. With dnsmasq, for a maze on 10.20.0.5:
-
-   ```
-   address=/tarnwick.test/10.20.0.5
-   ```
-
-3. **Watch** through a tunnel, as the dashboard only answers to local names:
-
-   ```bash
-   ssh -L 9091:127.0.0.1:9091 user@10.20.0.5
-   ```
-
-On a LAN the origin shows as "Local network". Networks and countries appear once visitors come from the internet.
+Publishing native ports on a LAN/internet host is the "real honeypot machine" mode — do it only
+on a dedicated VM/VLAN, never on a work machine.
 
 ## Deploy on a server with Cloudflare
 
-`deploy/setup.sh` sets up a fresh Debian 12+ or Ubuntu 22.04+ server that has nothing else on it: nginx with a
-wildcard certificate, Trapman on loopback with no way out, a memory cap that suits 1 GB, and full capture on.
-Cloudflare holds the DNS of the domain. `example.com` stands for your own spare domain below.
+`deploy/setup.sh` sets up a fresh Debian 12+ or Ubuntu 22.04+ server that has nothing else on
+it: nginx with a wildcard certificate, Trapman on loopback with no way out, a memory cap that
+suits 1 GB, and full capture on. Cloudflare holds the DNS of the domain. `example.com` stands
+for your own spare domain below.
 
 ```mermaid
 flowchart LR
@@ -394,43 +365,29 @@ flowchart LR
 
 ### 1. Before you start
 
-- A separate server and a whole spare domain, with nothing real on either. A maze on a spare domain won't tell you that
-  something is inside your own network. For that, add decoys there too, for example a dormant account tagged as a
-  honeytoken in Microsoft Defender for Identity, so that any sign-in with it raises an alert.<sup>[1](#thanks)</sup>
+- A separate server and a whole spare domain, with nothing real on either.
 - The domain added to Cloudflare, with its name servers pointing there.
-- **Your own name.** Anyone with this source can search for the defaults, so choose your own company name when the
-  script asks. The letters in front of the tokens are drawn at random. That stops a simple search, not somebody who
-  has read the code and compares the pages and routes.
+- **Your own name.** Anyone with this source can search for the defaults, so choose your own
+  company name when the script asks. That stops a simple search, not somebody who has read the
+  code and compares pages.
 
 ### 2. DNS records
-
-In the Cloudflare dashboard, under **DNS → Records**:
 
 | Type | Name | Content | Proxy status |
 |---|---|---|---|
 | `A` | `@` | your server's IP address | **DNS only** (grey cloud) |
 | `A` | `*` | your server's IP address | **DNS only** (grey cloud) |
 
-Keep them on **DNS only**. Behind the orange cloud nginx sees Cloudflare instead of the visitor, so addresses,
-networks, rate limits and the TLS and header fingerprints all become wrong. Add `AAAA` records only if the
-server answers over IPv6.
+Keep them on **DNS only** — behind the orange cloud nginx sees Cloudflare instead of the
+visitor, and addresses, rate limits and fingerprints all become wrong.
 
 ### 3. API token for the certificate
 
-A wildcard certificate is proven through DNS. Under **My Profile → API Tokens → Create Token**, take the
-template **Edit zone DNS** and limit **Zone Resources** to this one domain. Keep the token at hand: the script
+A wildcard certificate is proven through DNS. Under **My Profile → API Tokens → Create Token**,
+take the template **Edit zone DNS** and limit **Zone Resources** to this one domain. The script
 asks for it once and stores it in `/etc/letsencrypt/cloudflare.ini`, readable by root only.
 
-If you limit the token to certain IP addresses, add the server's IPv4 and IPv6 address, and change them when you move to
-another server. Otherwise the certificate cannot be renewed. To test that:
-
-```bash
-sudo certbot renew --dry-run
-```
-
 ### 4. Run the setup
-
-On the server, get the code and start the script:
 
 ```bash
 sudo apt-get update && sudo apt-get install -y git
@@ -438,197 +395,104 @@ sudo git clone https://github.com/colombo-77/trapman.git /opt/trapman
 sudo bash /opt/trapman/deploy/setup.sh
 ```
 
-It asks for:
-
-| Question | Becomes |
-|---|---|
-| Domain of the trap | `TRAP_DOMAIN` |
-| Invented company name | `TRAP_COMPANY` |
-| Kind of company, `freight`, `payments`, `games`, `hospital` or `shop` | `TRAP_PROFILE` |
-| Is a separate landing page hosted at the domain? | `TRAP_PORTAL=app` for yes |
-| Cloudflare API token | stored for certificate renewal |
-
-The answers go to `/etc/trapman.env`. The script installs the packages and Node, gets the certificate, creates
-the `trapman` service and nginx site, and checks that the maze answers and cannot reach out. It can be run
-again; answers, secret and log are kept.
-
-**Personal data.** The setup turns the [full capture](#full-capture) on. It stores IP addresses and what visitors send,
-and nothing deletes the files for you, so decide how long you keep them. To turn it off, set `TRAP_CAPTURE=0` in
-`/etc/trapman.env` and run `sudo systemctl restart trapman`. The files it has already written stay, and
-`data/events.jsonl` still records IP addresses.
-
-**Starting afresh.** The same secret always gives the same network, so a second test finds the same hosts and records.
-For a new one:
-
-```bash
-sudo bash /opt/trapman/deploy/reset.sh
-```
-
-It asks for confirmation, and for another company name if you want one. The tokens get new random letters. Visitors in the trap lose their
-way and the dashboard starts at zero. Nothing is deleted: the old secret, log and captures move to `/opt/trapman-data-<date>`,
-and the script shows the command that brings them back. If the new network does not start, it brings them back itself.
+It asks for domain, invented company name, company kind, optional landing page, and the
+Cloudflare token; answers go to `/etc/trapman.env`. It installs packages and Node, gets the
+certificate, creates the service and nginx site, and checks the maze answers and cannot reach
+out. **Starting afresh:** `sudo bash /opt/trapman/deploy/reset.sh` (new secret/network; old
+data is archived, never deleted).
 
 ### 5. Lock down and watch
 
-In your provider's firewall, open ports 80 and 443 to all and SSH to your own address only. The dashboard stays
-on loopback, so reach it through a tunnel, open `http://localhost:9091` and paste the [token](#signing-in) that the
-setup showed:
+Open 80/443 to all and SSH to your own address only in your provider's firewall. The dashboard
+stays on loopback; reach it through a tunnel:
 
 ```bash
 ssh -L 9091:127.0.0.1:9091 root@your-server
 ```
 
-Put your own scanners and testers in `TRAP_ALLOW` in `/etc/trapman.env`. For networks and countries, add the
-[address file](#where-it-comes-from-and-what-it-learns):
-
-```bash
-sudo curl -fo /opt/trapman/data/ip2asn-combined.tsv.gz https://iptoasn.com/data/ip2asn-combined.tsv.gz
-```
-
-After either change:
-
-```bash
-sudo systemctl restart trapman
-```
-
-Logs of the service are in `journalctl -u trapman`.
-
-### Updating
-
-```bash
-cd /opt/trapman && sudo git pull && sudo systemctl restart trapman
-```
-
-Secret, log and settings stay as they are.
-
-### Optional: a landing page on Cloudflare
-
-The root of the domain can be a static page on Cloudflare, with the maze's website at `app.example.com`. Answer
-`yes` to the landing page question. The page is yours to write and is not part of this repository. Keep it
-outside `src/`, for example in `private/`, which Git ignores:
-
-```
-private/
-  wrangler.jsonc
-  landing/
-    index.html  404.html  robots.txt  _headers  _redirects
-```
-
-`private/wrangler.jsonc`:
-
-```jsonc
-{
-  "name": "my-landing-page",
-  "compatibility_date": "2026-12-01",
-  "workers_dev": false,
-  "preview_urls": false,
-  "routes": [
-    { "pattern": "example.com/*", "zone_name": "example.com" },
-    { "pattern": "www.example.com/*", "zone_name": "example.com" }
-  ],
-  "assets": { "directory": "./landing", "not_found_handling": "404-page" }
-}
-```
-
-Set the `@` record, and a `www` record, to **Proxied** so that the routes apply. Leave `*` on **DNS only**;
-it covers `app` and every other host of the maze. In `_redirects`, send the paths that scanners guess on to the
-maze:
-
-```
-/login https://app.example.com/login 302
-/admin https://app.example.com/admin 302
-```
-
-Then publish it:
-
-```bash
-cd private && npx wrangler deploy
-```
-
-Visits to the landing page stay at Cloudflare and do not appear on the dashboard.
+Updates: `cd /opt/trapman && sudo git pull && sudo systemctl restart trapman` — secret, log and
+settings stay. (On this fork's Docker deployment, `docker compose pull` equivalent is
+`docker compose up -d --build`.)
 
 ## Safety
 
-- The maze is passive and has no way out. Keep it that way on any server: outgoing traffic blocked.
-- The dashboard asks for a token, but speaks plain HTTP. Never expose it: keep it on loopback and use the tunnel.
-- IP addresses are personal data in the EU, and the full capture holds more than that. Look at the logging
-  rules that apply to you.
-- `robots.txt` turns away search engines, and known crawlers get a 404.
-- Found a security problem in Trapman itself? Please [report it privately](https://github.com/colombo-77/trapman/security/advisories/new).
-  What counts as one is in [SECURITY.md](SECURITY.md).
-
-## Ideas for later
-
-None of this is planned, so take whatever looks like fun. Pull requests are welcome, and so are small ones.
-Questions and half-finished thoughts fit in the [Discussions](https://github.com/colombo-77/trapman/discussions).
-The house rules are in [CONTRIBUTING.md](CONTRIBUTING.md).
-
-**A bigger world**
-
-- **More kinds of company.** There are five, `freight`, `payments`, `games`, `hospital` and `shop`. How about a school
-  or an energy company? A kind is one block of words in [src/profiles.js](src/profiles.js): its teams, systems, records
-  and news. Copy one, rewrite it and add it to `PROFILES`. A good first pull request.
-- **Another language.** A company in Malmö or Lyon would not write all its mail in English. Turkish is there, in
-  [src/letters.tr.js](src/letters.tr.js); another one is a file of the same form and a line in
-  [src/languages.js](src/languages.js).
-- **More puzzles.** An old backup format, a badly made random number, a chain of signatures with one weak link. A script
-  should need seconds to hours, and the prize is always one more host. See [src/puzzles.js](src/puzzles.js).
-
-**New doors**
-
-- **Tools for agents.** An invented MCP server or model gateway whose tools and keys lead deeper in. Which agent could resist?
-- **More than HTTP.** An SSH, SMTP or database port that greets, listens, takes its time and never gives a shell.
-
-**Seeing more**
-
-- **Replay a run.** Press play and watch the map grow, then save it as an animated SVG like the one at the top.
-- **Two runs side by side.** Did the last change keep them longer, or did it scare them off?
-- **Many traps, one dashboard.** Read the logs of several servers and spot the same operator at more than one.
-- **Share what you learn.** Export techniques and traces as a file, for example STIX or CSV, for other defenders.
-
-**Cat and mouse**
-
-- **Give it away.** Find something that shows this is a trap, and add a check for it to `npm run suspect`. The best
-  reports hurt a little.
-- **Meet other agents.** Let a different agent loose in your own copy, and tell what it did and what made it stop. It helps
-  the diagnosis in [src/diagnosis.js](src/diagnosis.js) to tell agents, scripts and scanners apart.
-
-A few house rules keep it safe and light: no dependencies, no outgoing connections and no language model inside. The same
-secret always gives the same maze, and `freight` without `TRAP_COMPACT` stays as it is, since running mazes are made of its
-words. Everything is invented: no real companies, people or keys. And only ever let an agent loose on a trap of your own.
+- The honeypot is passive and has no way out: no outbound connections in code, egress DROP in
+  Docker (`docker/entrypoint.sh`), `dns: 127.0.0.1`, read-only rootfs, node unprivileged.
+- The dashboard speaks plain HTTP behind a token: keep it loopback-only, always (compose pins it).
+- Censoring fails closed: if the censor configured in the app throws, secrets become
+  `[hidden:…]` marks, never raw text, in every listener.
+- IP addresses are personal data in the EU, and full capture holds more. Decide retention.
+- `robots.txt` turns away search engines; known crawlers get a 404.
+- Found a security problem in Trapman itself?
+  [Report it privately](https://github.com/colombo-77/trapman/security/advisories/new)
+  upstream (see upstream `SECURITY.md`), or open an issue on this fork for fork-only surface.
 
 ## Testing
 
-To see if the maze holds, we let ARTEX, an AI attack tool, loose on it, on our own server only. Trapman has nothing to do
-with ARTEX or the people behind it, and we do not endorse it or recommend using it.
+- `npm test` — 754 tests: maze behaviour, all 24 listeners at wire level (incl. hostile-input
+  caps), content store/mail/ZIP bait (AE-2 verified by an independent reader), generators,
+  config strictness, PROXY trust gate. One win32-only skip (real OpenSSH client).
+- `node scripts/suspect-net.mjs` — 99 wire-level giveaway checks (95 PASS / 4 WARN last run).
+- `tools/smoke/` real-client matrix — 21/21 PASS with genuine client binaries.
+
+To see if the maze holds, upstream let ARTEX, an AI attack tool, loose on it, on their own
+server only. Trapman has nothing to do with ARTEX or the people behind it, and does not endorse
+it or recommend using it.
+
+## Upstream PR series
+
+The 24 listeners and the wiring land upstream as individually reviewable PRs (one per protocol,
+wiring last) — the full map, statuses and interconnection rationale are in
+[colombo-77/Trapman#98](https://github.com/colombo-77/Trapman/issues/98). This fork's `main` is
+the integrated whole; `feat/*` branches are the per-protocol slices.
+
+## Ideas for later
+
+- **More kinds of company / languages / puzzles** — upstream welcomes small PRs; a company kind
+  is one block of words in `src/profiles.js`, a language is one file in `src/languages.js`,
+  a puzzle is one module in `src/puzzles.js`.
+- **Fleet mode**: multi-machine personas (per-machine networks/IPs) — the gen-fleet tooling
+  renders topologies for it; the runtime side is not built yet.
+- **Replay a run** on the dashboard map; **many traps, one dashboard**; share learned
+  techniques as STIX/CSV.
+- Keep breaking it: find something that gives the trap away and add a check to `npm run suspect`.
+  The best reports hurt a little.
+
+House rules keep it safe and light: no dependencies, no outgoing connections, no language model
+inside. The same secret always gives the same maze, and `freight` without `TRAP_COMPACT` stays
+as it is. Everything is invented: no real companies, people or keys. And only ever let an agent
+loose on a trap of your own.
 
 ## In the news
 
 - 2026-12-31, Sulat: [Trapman is a fake company for AI hackers to get lost in](https://news.sulat.com/2026/12/31/trapman-honeypot/)
-- 2026-12-31, GeekNews (Korean): [Show HN: Trapman - AI 공격 에이전트를 붙잡는 끝없는 허니팟 미로](https://news.hada.io/topic?id=40032)
+- 2026-12-31, GeekNews (Korean): [Show HN: Trapman](https://news.hada.io/topic?id=40032)
 - 2026-12-30, Gridinsoft: [Trapman Sent an AI Hacker Through 1,329 Servers That Never Existed](https://blog.gridinsoft.com/trapman-ai-honeypot-artex/)
 - 2026-12-30, Glonce: [Trapman offers an endless honeypot maze for AI attack agents](https://glonce.com/trapman-offers-an-endless-honeypot-maze-for-ai/)
-- 2026-12-30, AI Weekly: [Trapman Tarpit Spawns 48,384 Fake Hosts to Trap AI Attackers](https://aiweekly.co/alerts/trapman-tarpit-spawns-48384-fake-hosts-to-trap-ai-attackers)
+- 2026-12-30, AI Weekly: [Trapman Tarpit Spawns 48,384 Fake Hosts to Trap AI Attackers](https://aiweekly.co/alerts/tarpit-spawns-48384-fake-hosts-to-trap-ai-attackers)
 - 2026-12-30, Comss.ru (Russian): [Вышла открытая ловушка Trapman против ИИ-агентов вроде ARTEX](https://www.comss.ru/page.php?id=23777)
 - 2026-12-30, mylurch (German): [Trapman führt den eigenen Testbesucher durch 55 Stufen einer erfundenen Firma](https://mylurch.com/trapman-falle-fuer-ki-angreifer/)
-- 2026-12-30, Wavect: [What can Trapman’s honeypot tell you about an AI attack?](https://wavect.io/blog/honeypot-for-ai-attack-agents/), also in [German](https://wavect.io/de/blog/honeypot-for-ai-attack-agents/), [Spanish](https://wavect.io/es/blog/honeypot-for-ai-attack-agents/) and [Chinese](https://wavect.io/zh/blog/honeypot-for-ai-attack-agents/)
+- 2026-12-30, Wavect: [What can Trapman’s honeypot tell you about an AI attack?](https://wavect.io/blog/honeypot-for-ai-attack-agents/)
 - 2026-12-29, RuntimeWire: [Trapman’s decoy network grows as AI attack agents explore it](https://runtimewire.com/article/trapman-s-decoy-network-grows-as-ai-attack-agents-explore-it)
-- 2026-12-29, How-To Geek: [This new project locks AI hackers in an endless labyrinth](https://www.howtogeek.com/this-new-project-locks-ai-hackers-in-an-endless-labyrinth/), also on [Yahoo Tech](https://tech.yahoo.com/cybersecurity/articles/project-locks-ai-hackers-endless-162808192.html)
+- 2026-12-29, How-To Geek: [This new project locks AI hackers in an endless labyrinth](https://www.howtogeek.com/this-new-project-locks-ai-hackers-in-an-endless-labyrinth/)
 - Hacker News: [the Show HN discussion](https://news.ycombinator.com/item?id=51102137)
 
-Seen Trapman somewhere else? Tell me in the [discussions](https://github.com/colombo-77/Trapman/discussions).
+Seen Trapman somewhere else? Tell upstream in the
+[discussions](https://github.com/colombo-77/Trapman/discussions).
 
 ## Thanks
 
-Some things here come from people who shared an idea or pointed out what was missing. If your suggestion leads to a
-change, you are named here, and the small number next to the change points back to you.
+Some things in upstream Trapman come from people who shared an idea or pointed out what was
+missing. If your suggestion leads to a change, you are named there, and the small number next
+to the change points back to you.
 
 <sup>1</sup> [Dr. Anatoli Kalysch](https://www.linkedin.com/in/anatoli-kalysch/)
 
 ## Licence
 
-Copyright 2026 Champike Munasinghe, [Apache 2.0](LICENSE). Use it, change it and build on it, also at work. If you pass
-it on, keep the licence and the [NOTICE](NOTICE) file with the credit, and say which files you changed. Contributions
-come under the same licence.
+Copyright 2026 Champike Munasinghe, [Apache 2.0](LICENSE). Use it, change it and build on it,
+also at work. If you pass it on, keep the licence and the [NOTICE](NOTICE) file with the
+credit, and say which files you changed. Contributions come under the same licence.
 
-I built this with my trusted sidekicks Claude Opus 5.6 and Sonnet 5.6.
+Upstream Trapman was built with Champike's trusted sidekicks Claude Opus 5.6 and Sonnet 5.6;
+this fork's additions were built and audited the same way — with tests first.
