@@ -35,6 +35,15 @@ function upstreamName(route) {
   return `v_${clean}_${effectiveListen(route)}`;
 }
 
+// Maze www host for a decoy name: drop one subdomain label when there are
+// 3+ labels (old.example.com -> www.example.com), prepend www at the apex
+// (example.com -> www.example.com). Never just slice(1) — that turns the
+// apex into www.com.
+function mazeHostFor(serverName) {
+  const parts = String(serverName).toLowerCase().split('.');
+  return parts.length > 2 ? `www.${parts.slice(1).join('.')}` : `www.${parts.join('.')}`;
+}
+
 function headerLines(kind, tls, mazeHost) {
   const lines = [
     // Decoy vhosts rewrite Host to the maze's www name: arbitrary decoy
@@ -134,9 +143,7 @@ function renderNginx(spec) {
   }
   const defaultMazeHost = (() => {
     const anyName = routes.find((r) => r.serverName)?.serverName;
-    if (!anyName) return 'www.example.com';
-    const parts = anyName.split('.');
-    return parts.length > 1 ? `www.${parts.slice(1).join('.')}` : anyName;
+    return anyName ? mazeHostFor(anyName) : 'www.example.com';
   })();
 
   // Explicit default server per http listen port, rendered first so that
@@ -164,8 +171,7 @@ function renderNginx(spec) {
     if (r.tls) lines.push(`        ssl_certificate     ${r.cert};`, `        ssl_certificate_key ${r.key};`, '        http2 on;');
     if (r.kind === 'decoy') lines.push('        limit_conn decoy_conn 5;');
     lines.push('');
-    const parts = String(r.serverName).split('.');
-    const mazeHost = r.kind === 'decoy' ? (parts.length > 1 ? `www.${parts.slice(1).join('.')}` : r.serverName) : null;
+    const mazeHost = r.kind === 'decoy' ? mazeHostFor(r.serverName) : null;
     lines.push('        location / {', ...proxyLocation(r.kind, Boolean(r.tls), upstreamName(r), '            ', mazeHost), '        }', '    }', '');
   }
 
