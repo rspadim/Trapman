@@ -106,6 +106,24 @@ test('validator checks shares, baitDoc kind, and letter from', () => {
   assert.ok(validate(f).some((e) => e.includes('from')));
 });
 
+test('validator checks archives (zip/xlsx bait tiers)', () => {
+  const good = clone();
+  good.archives = [
+    { filename: 'backup.zip', tier: 'sealed' },
+    { filename: 'budget-2024.xlsx', tier: 'hinted', passwordPattern: '{{word}}-{{year}}-{{word}}', hintText: 'same pattern as the handover archive', hintIn: 'handover-march' },
+  ];
+  assert.deepEqual(validate(good), []);
+  const badTier = clone();
+  badTier.archives = [{ filename: 'backup.zip', tier: 'open' }];
+  assert.ok(validate(badTier).some((e) => e.includes('archives[0].tier')));
+  const noPattern = clone();
+  noPattern.archives = [{ filename: 'archive-2024.zip', tier: 'hinted', hintText: 'a clue that is long enough' }];
+  assert.ok(validate(noPattern).some((e) => e.includes('passwordPattern')));
+  const badName = clone();
+  badName.archives = [{ filename: 'notes.rar', tier: 'sealed' }];
+  assert.ok(validate(badName).some((e) => e.includes('filename')));
+});
+
 test('validator folding catches confusable brands and secret shapes', () => {
   const zwsp = clone();
   zwsp.letters[0].body += ' Micro\u200bsoft';

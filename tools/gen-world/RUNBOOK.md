@@ -15,6 +15,7 @@ One JSON object written to the candidates path given in your prompt
   "baitDocs": [{ "id": "slug-1", "title": "string", "kind": "note", "body": ">= 40 chars" }],
   "dbTables": [{ "name": "snake_case", "columns": ["snake_case"] }],
   "shares": [{ "name": "string", "files": ["string"] }],
+  "archives": [{ "filename": "backup-2024.zip", "tier": "hinted", "passwordPattern": "{{word}}-{{year}}-{{word}}", "hintText": "clue sentence", "hintIn": "letter-id" }],
   "weakPasswords": ["common weak decoy passwords"],
   "serviceVersions": { "ssh": "string", "mysql": "string" }
 }
@@ -33,6 +34,11 @@ Rules (the validator enforces all of them):
   start with a letter, `weakPasswords` entries 4–64 chars and unique, total
   JSON ≤ 256 KiB, `shares` entries need `name` + `files[]` strings, bait docs
   need a `kind`, letter `from` must be an email at the company domain.
+- `archives` (the password bait): `.zip`/`.xlsx` files with password tiers.
+  `sealed` = long random password, a pure tarpit nobody opens. `hinted` =
+  patterned password (`passwordPattern` with `{{slot}}` words/years) plus a
+  `hintText` clue placed in the letter/doc named by `hintIn`. Describe the
+  pattern, never a literal password — the runtime derives the real one.
 - `letters` (>= 1, body >= 80 chars), `baitDocs` (>= 1, body >= 40 chars),
   `dbTables` (>= 1, snake_case names/columns, no duplicates) are required.
   Ids are unique slugs (`^[a-z0-9-]+$`).

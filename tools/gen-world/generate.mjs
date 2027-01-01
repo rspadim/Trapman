@@ -15,6 +15,7 @@ Return ONLY a JSON object with this shape:
   "baitDocs": [{"id": slug, "title": string, "kind": string, "body": string >= 40 chars}],
   "dbTables": [{"name": snake_case, "columns": [snake_case, ...]}],
   "shares": [{"name": string, "files": [string, ...]}],
+  "archives": [{"filename": string ending .zip or .xlsx, "tier": "sealed"|"hinted", "passwordPattern": string (hinted only), "hintText": string (hinted only)}],
   "weakPasswords": [common weak decoy passwords, 4-64 chars, unique],
   "serviceVersions": {"ssh": string, "mysql": string, "postgresql": string, "redis": string, "smb": string, "smtp": string}
 }

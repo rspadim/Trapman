@@ -116,6 +116,22 @@ export function validate(bundle) {
     });
   }
 
+  if (bundle.archives !== undefined) {
+    if (!Array.isArray(bundle.archives)) errors.push('archives: must be an array');
+    else bundle.archives.forEach((a, i) => {
+      const at = `archives[${i}]`;
+      if (!a || typeof a !== 'object') { errors.push(`${at}: not an object`); return; }
+      if (!/\.(zip|xlsx)$/i.test(a.filename || '')) errors.push(`${at}.filename: must end in .zip or .xlsx`);
+      if (!['sealed', 'hinted'].includes(a.tier)) errors.push(`${at}.tier: must be sealed or hinted`);
+      if (a.tier === 'hinted') {
+        if (typeof a.passwordPattern !== 'string' || !a.passwordPattern) errors.push(`${at}.passwordPattern: required for hinted archives`);
+        else checkSlots(a.passwordPattern, `${at}.passwordPattern`, errors);
+        if (typeof a.hintText !== 'string' || a.hintText.length < 10) errors.push(`${at}.hintText: required (>= 10 chars) for hinted archives`);
+      }
+      if (a.hintIn !== undefined && typeof a.hintIn !== 'string') errors.push(`${at}.hintIn: must be a string`);
+    });
+  }
+
   if (bundle.weakPasswords !== undefined) {
     if (!Array.isArray(bundle.weakPasswords)) errors.push('weakPasswords: must be an array');
     else {

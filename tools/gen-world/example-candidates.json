@@ -41,6 +41,11 @@
     { "name": "documents", "files": ["rota-2026.xlsx", "handover-notes-old.txt", "archive"] },
     { "name": "labels", "files": ["printer4-config.txt", "templates"] }
   ],
+  "archives": [
+    { "filename": "backup.zip", "tier": "sealed" },
+    { "filename": "archive-2024.zip", "tier": "hinted", "passwordPattern": "{{word}}-{{year}}-{{word}}", "hintText": "The old archive password follows the handover pattern: team word, year, team word.", "hintIn": "handover-march" },
+    { "filename": "budget-2024.xlsx", "tier": "hinted", "passwordPattern": "{{word}}-{{year}}-{{word}}", "hintText": "Same handover pattern as the old archive.", "hintIn": "handover-march" }
+  ],
   "weakPasswords": ["password", "letmein", "admin123", "qwerty2024", "changeme1"],
   "serviceVersions": {
     "ssh": "OpenSSH_9.6p1 Ubuntu-3ubuntu13",
