@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "defaultAction": "decoy",
+  "routes": [
+    { "serverName": "zabbix.example.test", "kind": "real", "listen": 8080, "upstream": "app:8080" },
+    { "serverName": "old.example.test", "kind": "decoy", "listen": 8080, "upstream": "honeypot:8088" }
+  ],
+  "streams": [],
+  "decoyPorts": []
+}

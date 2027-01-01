@@ -179,9 +179,67 @@ Full rationale: the "Credentials and routes" section of the root README.
   three-line manual step after generation (then `../reload.sh`).
 - The real app and the honeypot share a host kernel and a Docker
   network in this bundle. For anything beyond a lab, run the honeypot
-  in its own VM and let only the front proxy straddle the two.
+  in its own VM and let only the front proxy straddle the two
+  (next section).
 - The dashboard must never be published off loopback, in any topology.
   This tool enforces it by construction.
+
+## Real service on a second machine (VM straddle)
+
+The `app` upstream does not have to be a container in this bundle. The
+generator pins real routes to the service *name* `app`, so make that
+name resolve to your second machine and delete the placeholder service.
+
+One hard-won caveat first: the generated upstreams use nginx's
+`resolve` parameter against Docker DNS (127.0.0.11), which **ignores
+`/etc/hosts`** — an `--add-host`/`extra_hosts` entry for `app` will
+answer 502s even though plain `getent`/`wget` in the same container
+resolve it fine (verified live). What does resolve is a container DNS
+name: either run the real service as a container on a network the
+frontend shares, giving it the alias (compose does this for you):
+
+```yaml
+# the real service, as a compose service on the frontend's network:
+networks:
+  appnet:
+    aliases: [app]
+```
+
+or, for a bare second machine, rewrite that one upstream line in the
+generated `nginx.conf` to its IP (`server 192.168.10.50:8080;`) after
+generation. Then remove the placeholder `app:` service (and its
+`depends_on` entry). Nothing else changes: the validator, the generated nginx and
+the routing rules stay exactly as rendered. If the second machine
+speaks HTTPS only, flip that vhost's `proxy_pass http://app:…` to
+`https://` in the generated `nginx.conf` (with `proxy_ssl_server_name
+on;`) before reloading.
+
+The beyond-lab shape this enables — only the frontend straddles the
+two sides:
+
+```
+   real service (VM/B)          front door (VM or host)          honeypot (VM/C, isolated)
+┌──────────────────┐      ┌───────────────────────┐      ┌──────────────────────────────┐
+│ app:8080          │◄─────│ nginx                  │─────►│ maze + 24 listeners           │
+│ (your real app)   │      │ real vhost ──► app     │      │ decoy vhosts/ports land here  │
+│ accepts only from │      │ unknown ──► decoy/404  │      │ egress DROP: cannot reach     │
+│ the frontend host │      │ dashboard: loopback    │      │   the real service at all     │
+└──────────────────┘      └───────────────────────┘      └──────────────────────────────┘
+        ▲                            ▲                                ▲
+        └────────── firewall/VLAN: each side reachable only from the front door ──┘
+```
+
+What moves to your network gear in this shape: the segmentation the
+bundle used to give you with Docker networks. The honeypot's own egress
+DROP still means a compromised decoy cannot dial the real service; your
+firewall/vSwitch must make sure it cannot be reached *around* the front
+door either, and that the real service accepts traffic only from the
+frontend's address. One port still means one backend for streams (no
+vhost split without SNI routing); HTTP divides by name as before.
+
+This topology is exercised end-to-end (with container backends standing
+in for the two machines) by `test/frontdoor-integration.test.js` —
+Docker-gated, skipped when Docker is unavailable.
 
 ## Files
 
