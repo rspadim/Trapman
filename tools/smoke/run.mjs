@@ -828,6 +828,40 @@ async function main() {
         record(proto, pass ? 'pass' : 'fail', lines.join(' | '));
       }
     }
+    // ------------------------------------------------------- wireguard
+    {
+      const proto = 'wireguard';
+      const port = P('wireguard');
+      if (!port) record(proto, 'fail', 'listener did not bind');
+      else if (skipIfMissing(proto, 'wg-quick')) { /* recorded */ }
+      else {
+        try {
+          const { wireguardKeys } = await import('../../src/net/wireguard.js');
+          const keys = wireguardKeys(world);
+          const confPath = join(workdir, 'wg0.conf');
+          writeFileSync(confPath, [
+            '[Interface]', `PrivateKey = ${keys.clientPrivB64}`, `Address = ${keys.clientAIp}/32`, '',
+            '[Peer]', `PublicKey = ${keys.serverPubB64}`, `Endpoint = ${HOST}:${port}`, `AllowedIPs = ${keys.serverIp}/32, ${keys.clientBIp}/32`, '',
+            // No DNS= line: wg-quick would invoke resolvconf, which fails in this container; dig uses @serverIp explicitly.
+          ].join('\n'));
+          const up = await run('wg-quick', ['up', confPath], { timeout: 30000 });
+          if (up.code !== 0) {
+            record(proto, 'fail', `wg-quick up failed (tun unavailable in this environment?): ${attemptLine(up)}`);
+          } else {
+            try {
+              const ping = await run('ping', ['-c', '1', '-W', '3', keys.clientBIp], { timeout: 15000 });
+              const dig = await run('dig', ['@' + keys.serverIp, `noc-b.${domain}`, 'A', '+short', '+time=3'], { timeout: 15000 });
+              const pass = ping.code === 0 && (dig.stdout || '').includes(keys.clientBIp);
+              record(proto, pass ? 'pass' : 'fail', `ping peerB: ${attemptLine(ping)} | dig noc-b: ${attemptLine(dig)}`);
+            } finally {
+              await run('wg-quick', ['down', confPath], { timeout: 20000 });
+            }
+          }
+        } catch (e) {
+          record(proto, 'fail', `wireguard attempt crashed: ${e?.message || e}`);
+        }
+      }
+    }
   } finally {
     await app.close().catch(() => {});
   }

@@ -27,6 +27,9 @@ RUN apk add --no-cache \
       redis \
       freetds \
       whois \
+      wireguard-tools \
+      samba \
+      tcpdump \
       tftp-hpa
 
 WORKDIR /app
