@@ -8,7 +8,10 @@ import { Origins } from './origin.js';
 import { Capture, makeCensor } from './capture.js';
 import { Adapt } from './adapt.js';
 import { Firewall } from './firewall.js';
-import { createTrap, clientKey, plainIp } from './trap.js';
+import { createTrap, clientKey } from './trap.js';
+
+// trap.js keeps plainIp private; same definition (strip mapped-v4 prefix).
+const plainIp = (ip) => String(ip || '').replace(/^::ffff:/, '');
 import ssh from './net/ssh.js';
 import telnet from './net/telnet.js';
 import dns from './net/dns.js';
