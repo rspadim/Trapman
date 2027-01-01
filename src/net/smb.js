@@ -263,11 +263,19 @@ function derLenBytes(n) {
 const derTlv = (tag, content) => Buffer.concat([Buffer.from([tag]), derLenBytes(content.length), content]);
 const OID_SPNEGO = Buffer.from([0x06, 0x06, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x02]);
 function gssWrap(inner) { return derTlv(0x60, Buffer.concat([OID_SPNEGO, inner])); }
+const OID_NTLMSSP = Buffer.from([0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x02, 0x0a]);
 function buildNegTokenResp(state, token) {
   const parts = [];
   if (state !== null && state !== undefined) parts.push(derTlv(0xa0, derTlv(0x0a, Buffer.from([state]))));
+  // supportedMech [1]: Windows/Samba parsers expect it present alongside the
+  // responseToken in challenge responses (smbclient rejects it as an
+  // invalid SPNEGO token otherwise — verified against Samba 4.23).
+  if (token && token.length) parts.push(derTlv(0xa1, OID_NTLMSSP));
   if (token && token.length) parts.push(derTlv(0xa2, derTlv(0x04, token)));
-  return gssWrap(derTlv(0x30, Buffer.concat(parts)));
+  // Raw NegTokenResp form ([1] EXPLICIT around the SEQUENCE), as Samba
+  // sends it: smbclient's SPNEGO parser rejects the GSS 0x60-wrapped form
+  // here with NT_STATUS_INVALID_PARAMETER (verified against Samba 4.23).
+  return derTlv(0xa1, derTlv(0x30, Buffer.concat(parts)));
 }
 function derReadLen(buf, off) {
   if (off >= buf.length) throw new RangeError('der truncated');
@@ -386,14 +394,19 @@ function parseType1(buf) {
   return { flags, domain, host, version };
 }
 function buildType2(persona, challenge, clientFlags) {
-  const flags = (clientFlags & TYPE2_MASK) | NTLM.NTLM | NTLM.REQUEST_TARGET | NTLM.TARGET_INFO;
-  const targetName = utf16le(persona.domainShort);
-  const ts = Buffer.alloc(8);
-  ts.writeBigUInt64LE(persona.epochFiletime, 0);
+  // Flag/AV/version shape mirrors a real Samba/Windows Type2 (captured
+  // side-by-side): SIGN + TARGET_TYPE_SERVER + IDENTIFY bits set, target
+  // name is the server NetBIOS name, AV7 (flags) present, no timestamp AV,
+  // version 6.1.7601 rev 15. smbclient's SPNEGO/NTLM parser rejects
+  // deviations from this shape with NT_STATUS_INVALID_PARAMETER.
+  const flags = (clientFlags & TYPE2_MASK) | NTLM.NTLM | NTLM.REQUEST_TARGET | NTLM.TARGET_INFO | 0x00000010 | 0x00020000 | 0x00800000;
+  const targetName = utf16le(persona.hostShort);
+  const avFlags = Buffer.alloc(8);
+  avFlags.writeUInt32LE(2, 0);
   const info = avList([
     [2, persona.domainShort], [1, persona.hostShort],
     [4, persona.dnsDomain], [3, persona.dnsComputer],
-    [6, ts], [0, Buffer.alloc(0)],
+    [7, avFlags], [0, Buffer.alloc(0)],
   ]);
   const withVersion = (flags & NTLM.VERSION) !== 0;
   const headerLen = withVersion ? 56 : 48;
@@ -409,9 +422,9 @@ function buildType2(persona, challenge, clientFlags) {
   out.writeUInt16LE(info.length, 40); out.writeUInt16LE(info.length, 42);
   out.writeUInt32LE(infoOff, 44);
   if (withVersion) {
-    out[48] = 10; out[49] = 0;
-    out.writeUInt16LE(20348, 50);
-    out[55] = 15; // NTLM revision for Server 2022
+    out[48] = 6; out[49] = 1;
+    out.writeUInt16LE(7601, 50);
+    out[55] = 15; // NTLM revision W2K3
   }
   targetName.copy(out, headerLen);
   info.copy(out, infoOff);
@@ -1140,10 +1153,23 @@ const smb = {
           S.preSalt.copy(d, 6);
           ctxs.push([0x0001, d]);
         }
-        // Only PREAUTH is echoed. EncryptionCapabilities (0x0002) is not
-        // selected: this listener never encrypts, and echoing a cipher list
-        // (especially an invalid cipher 0) breaks smbclient at negotiate
-        // time. Signing is not a negotiate context — SecurityMode bit only.
+        if (offered.has(0x0002)) {
+          // EncryptionCapabilities: AES-128-GCM + AES-128-CCM (valid cipher
+          // ids 2 and 1; cipher 0 is invalid and smbclient rejects the whole
+          // negotiate response). The session itself stays plaintext unless
+          // the client decides otherwise per-tree.
+          const d = Buffer.alloc(6);
+          d.writeUInt16LE(2, 0);
+          d.writeUInt16LE(2, 2);
+          d.writeUInt16LE(1, 4);
+          ctxs.push([0x0002, d]);
+        }
+        if (offered.has(0x0008)) {
+          // SigningCapabilities: HMAC-SHA256 only (algorithm 0).
+          const d = Buffer.alloc(4);
+          d.writeUInt16LE(1, 0); d.writeUInt16LE(0, 2);
+          ctxs.push([0x0008, d]);
+        }
       }
       const fixed = Buffer.alloc(64);
       fixed.writeUInt16LE(65, 0);

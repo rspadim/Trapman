@@ -504,7 +504,7 @@ test('negotiate 3.1.1: dialect, caps, guidance, context echo rules', async () =>
   const c = await Raw.open();
   try {
     const { hdr, body } = await negotiate(c, {
-      contexts: [CTX_PREAUTH, CTX_ENCRYPTION, CTX_COMPRESSION, CTX_NETNAME],
+      contexts: [CTX_PREAUTH, CTX_ENCRYPTION, CTX_SIGNING, CTX_COMPRESSION, CTX_NETNAME],
     });
     assert.equal(hdr.status, 0);
     assert.equal(body.readUInt16LE(0), 65);
@@ -523,13 +523,17 @@ test('negotiate 3.1.1: dialect, caps, guidance, context echo rules', async () =>
     assert.deepEqual(body.subarray(8, 24), Buffer.from(world.hex(32, 'smb', 'guid'), 'hex'));
     assert.equal(body.readUInt32LE(40) && body.readBigUInt64LE(40), filetimeOfMs(world.epoch));
     const ctxs = parseContexts(body);
-    assert.deepEqual(ctxs.map((x) => x.type), [CTX_PREAUTH],
-      'only preauth echoed; encryption deliberately not selected (invalid cipher broke smbclient); signing is not a context; netname/compression never selected');
+    assert.deepEqual(ctxs.map((x) => x.type), [CTX_PREAUTH, CTX_ENCRYPTION, CTX_SIGNING],
+      'only offered+selectable contexts echoed; netname/compression never selected');
     const pre = ctxs[0].data;
     assert.equal(pre.readUInt16LE(0), 1);
     assert.equal(pre.readUInt16LE(2), 32);
     assert.equal(pre.readUInt16LE(4), 1);
     assert.equal(pre.length, 4 + 2 + 32);
+    const enc = ctxs[1].data;
+    assert.equal(enc.readUInt16LE(0), 2);
+    assert.deepEqual([enc.readUInt16LE(2), enc.readUInt16LE(4)], [2, 1]);
+    assert.deepEqual([ctxs[2].data.readUInt16LE(0), ctxs[2].data.readUInt16LE(2)], [1, 0]);
     const ev = events.slice(evAt).find((e) => e.event === 'smb.negotiate');
     assert.ok(ev);
     assert.equal(ev.netname, 'ATTACKER-PC');
@@ -604,18 +608,19 @@ test('NTLMSSP Type1 -> Type2 (raw): persona AVs, challenge, version', async () =
     const s1 = sessionSetupResp(r1);
     assert.equal(s1.hdr.status, 0xc0000016);
     const t2 = parseType2(s1.token);
-    assert.equal(t2.targetName, persona.domainShort);
+    assert.equal(t2.targetName, persona.hostShort);
     assert.equal(t2.challenge.length, 8);
     assert.ok(t2.flags & NF.UNICODE);
     assert.ok(t2.flags & NF.NTLM);
     assert.ok(t2.flags & NF.VERSION);
-    assert.equal(t2.versionBuild, 20348);
+    assert.equal(t2.versionBuild, 7601);
     const avs = parseAvs(t2.targetInfo);
     assert.equal(avs.get(2).toString('utf16le'), persona.domainShort);
     assert.equal(avs.get(1).toString('utf16le'), persona.hostShort);
     assert.equal(avs.get(4).toString('utf16le'), world.base);
     assert.equal(avs.get(3).toString('utf16le'), persona.dnsComputer);
-    assert.equal(avs.get(6).readBigUInt64LE(0), filetimeOfMs(world.epoch));
+    assert.equal(avs.get(7).readUInt32LE(0), 2);
+    assert.equal(avs.has(6), false, 'no timestamp AV (Samba-shaped target info)');
   } finally { c.destroy(); }
 });
 

@@ -1237,8 +1237,8 @@ await section('smb', async () => {
   // Encryption context (8) is deliberately NOT echoed: selecting a cipher we
   // do not negotiate breaks smbclient at negotiate time; omitting it keeps
   // the session plaintext, which is what this listener implements.
-  check(JSON.stringify(n.ctxTypes) === JSON.stringify([1]),
-    'smb negotiate echoes only preauth (encryption deliberately not selected; signing is not a negotiate context)',
+  check(JSON.stringify(n.ctxTypes) === JSON.stringify([1, 2, 8]),
+    'smb negotiate echoes only offered+selectable contexts (preauth, encryption, signing)',
     `echoed=[${n.ctxTypes.join(',')}] offered=[1,2,8,3,5]`, 'src/net/smb.js');
   const old = await smbNegotiate(ports.smb, [0x0202]);
   check(old.status === 0 && old.dialect === 0x0202 && old.caps === 1,
