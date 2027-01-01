@@ -1,6 +1,7 @@
 import { createServer } from 'node:net';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { makeSeed } from '../seed.js';
+import { excelBaitFor, zipBaitFor } from '../zipbait.js';
 
 // FTP (21/TCP): passive, deterministic vsFTPd-style fake. Files, dates,
 // users and bait tokens come only from ctx.world/ctx.seed. Uploads are
@@ -186,6 +187,18 @@ const ftp = {
     addFile('/about.txt', aboutText, 120);
     addFile('/docs/about.txt', aboutText, 120);
     addFile('/docs/backup-token.txt', backupText, 12);
+    const zipEntry = entryFor('/docs/backup-2024.zip', 'file', 0, 20, 'file');
+    zipEntry.bytes = zipBaitFor({
+      world: W, entryPath: '/docs/backup-2024.zip', filename: 'backup-2024.zip', innerName: 'token.txt', content: backupText,
+    });
+    zipEntry.size = zipEntry.bytes.length;
+    files.set('/docs/backup-2024.zip', zipEntry);
+    const excelRows = [['Name', 'Team', 'Login', 'ExportRef', 'Note'],
+      ...people.slice(0, 8).map((p, i) => [p.name, p.team, p.login, `EXP-${1000 + i}`, i === 0 && baitTokens[0] ? `svc token: ${baitTokens[0]}` : ''])];
+    const excelEntry = entryFor('/docs/budget-2024.xlsx', 'file', 0, 20, 'file');
+    excelEntry.bytes = excelBaitFor({ world: W, entryPath: '/docs/budget-2024.xlsx', filename: 'budget-2024.xlsx', rows: excelRows });
+    excelEntry.size = excelEntry.bytes.length;
+    files.set('/docs/budget-2024.xlsx', excelEntry);
     addFile('/docs/contacts.txt', contactsText, 30);
     addFile('/docs/notes.txt', notesText, 60);
     for (const d of dirs.keys()) children.set(d, []);
@@ -716,9 +729,11 @@ const ftp = {
           reply('RETR', 550, '550 Failed to open file.\r\n', { arg: eventArg(targetRaw), path: '/ftp', outcome: 'denied' });
           return;
         }
-        const wire = s.type === 'A'
-          ? Buffer.from(entry.content.replace(/\r\n/g, '\n').replace(/\n/g, '\r\n'), 'utf8')
-          : Buffer.from(entry.content, 'utf8');
+        const wire = Buffer.isBuffer(entry.bytes)
+          ? entry.bytes
+          : s.type === 'A'
+            ? Buffer.from(entry.content.replace(/\r\n/g, '\n').replace(/\n/g, '\r\n'), 'utf8')
+            : Buffer.from(entry.content, 'utf8');
         writeCtrl(`150 Opening ${dataModeWord()} mode data connection for ${entry.name} (${wire.length} bytes).\r\n`);
         const ds = await waitDataSocket();
         if (!ds) {

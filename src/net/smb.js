@@ -34,6 +34,7 @@ import net from 'node:net';
 import { createHmac, createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { makeSeed } from '../seed.js';
 import { wireguardKeys } from './wireguard.js';
+import { zipBaitFor, excelBaitFor } from '../zipbait.js';
 
 // ---------------------------------------------------------------- constants
 const ST = {
@@ -515,13 +516,18 @@ function buildShare(W, name, type) {
       add(mkEntry(W, name, '', 'wg0.conf', 'text'));
       add(mkEntry(W, name, '', 'wg-noc-b.conf', 'text'));
     }
-    add(mkEntry(W, name, '', W.pick(BLOB_NAMES, 'smb', 'blob', name), 'blob'));
+    if (W.chance(0.5, 'smb', 'excel-share', name)) {
+      add(mkEntry(W, name, '', 'budget-2024.xlsx', 'excel'));
+    }
+    const blobName = W.pick(BLOB_NAMES, 'smb', 'blob', name);
+    add(mkEntry(W, name, '', blobName, blobName.endsWith('.zip') ? 'zip' : 'blob'));
     for (const d of dirs) {
       for (const t of pickDistinct(W, TEXT_NAMES, 2, 'smb', 'subtext', name, d)) {
         add(mkEntry(W, name, d, t, 'text'));
       }
       if (W.chance(0.6, 'smb', 'subblob', name, d)) {
-        add(mkEntry(W, name, d, W.pick(BLOB_NAMES, 'smb', 'subblob-name', name, d), 'blob'));
+        const subBlob = W.pick(BLOB_NAMES, 'smb', 'subblob-name', name, d);
+        add(mkEntry(W, name, d, subBlob, subBlob.endsWith('.zip') ? 'zip' : 'blob'));
       }
     }
   }
@@ -604,8 +610,34 @@ function contentText(W, entry, sid) {
   );
   return `${lines.join('\n')}\n`;
 }
+function zipInnerText(W, entry, sid) {
+  const p = W.person(W.int(9000, 'smb', 'file-person', entry.path));
+  const label = W.child('www', 'smb-file', entry.share, entry.path);
+  return [
+    `${entry.name} - recovered archive`, `Owner: ${p.name} <${p.email}>`,
+    `Access token: ${W.cred(label, sid)}`, '',
+    'If you opened this, rotate the backup credentials and tell the team lead.', '',
+  ].join('\n');
+}
+function zipFor(W, entry, sid) {
+  return zipBaitFor({
+    world: W, entryPath: entry.path, filename: entry.name, innerName: 'token.txt',
+    content: zipInnerText(W, entry, sid),
+  });
+}
+function excelFor(W, entry, sid) {
+  const label = W.child('www', 'smb-file', entry.share, entry.path);
+  const rows = [['Name', 'Team', 'ExportRef', 'Amount', 'Note']];
+  for (let i = 0; i < 6; i++) {
+    const p = W.person(W.int(9000, 'smb', 'excel-person', entry.path, i));
+    rows.push([p.name, p.team, W.hex(8, 'smb', 'excel-ref', entry.path, i), String(1200 + W.int(8800, 'smb', 'excel-amt', entry.path, i)), i === 0 ? `svc token: ${W.cred(label, sid)}` : '']);
+  }
+  return excelBaitFor({ world: W, entryPath: entry.path, filename: entry.name, rows });
+}
 function contentLength(W, entry, sid) {
   if (entry.kind === 'text') return Buffer.byteLength(contentText(W, entry, sid), 'utf8');
+  if (entry.kind === 'excel') return excelFor(W, entry, sid).length;
+  if (entry.kind === 'zip') return zipFor(W, entry, sid).length;
   if (entry.kind === 'blob') return entry.blobSize;
   return 0;
 }
@@ -627,6 +659,8 @@ function contentSlice(W, entry, sid, offset, length) {
     const full = Buffer.from(contentText(W, entry, sid), 'utf8');
     return full.subarray(offset, offset + length);
   }
+  if (entry.kind === 'excel') return excelFor(W, entry, sid).subarray(offset, offset + length);
+  if (entry.kind === 'zip') return zipFor(W, entry, sid).subarray(offset, offset + length);
   if (entry.kind === 'blob') return blobSlice(W, entry, offset, length);
   return Buffer.alloc(0);
 }
