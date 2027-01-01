@@ -7,6 +7,10 @@
 
 services:
   honeypot:
+    environment:
+      # Frontend is the only ingress and sets X-Forwarded-For; trust it so
+      # honeypot telemetry keeps real client IPs behind the proxy.
+      TRAP_TRUST_PROXY: "1"
     ports: !override
       - "${HP_BIND:-127.0.0.1}:8088:8088"
       - "127.0.0.1:9091:9091"

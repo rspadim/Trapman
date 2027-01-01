@@ -24,7 +24,10 @@ function renderCompose(spec) {
     lines.push(`  ${m.name}:`);
     if (m.role === 'honeypot') {
       const pubs = publishedFor(m.name);
-      if (m.protocols && m.protocols !== 'all') lines.push(`    environment:`, `      HP_PROTOCOLS: "${m.protocols}"`);
+      const envLines = [];
+      if (m.protocols && m.protocols !== 'all') envLines.push(`      HP_PROTOCOLS: "${m.protocols}"`);
+      if (spec.machines.some((x) => x.role === 'frontend')) envLines.push('      TRAP_TRUST_PROXY: "1"');
+      if (envLines.length) lines.push('    environment:', ...envLines);
       if (pubs.length) {
         lines.push('    ports: !override');
         for (const p of pubs) lines.push(`      - "${bindPrefix(p.bind)}:${p.hostPort}:${p.containerPort}${p.proto === 'udp' ? '/udp' : ''}"`);
