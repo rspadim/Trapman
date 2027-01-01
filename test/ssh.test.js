@@ -7,6 +7,12 @@
 //   ssh -vvv -p <port> -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
 //       -o KexAlgorithms=curve25519-sha256 -o HostKeyAlgorithms=ssh-ed25519 \
 //       -o PreferredAuthentications=password <decoyUser>@127.0.0.1 whoami
+// The gated test at the bottom automates the password leg on POSIX via
+// SSH_ASKPASS_REQUIRE=force (+ setsid when present). Verified manually on
+// Windows/Git-Bash (OpenSSH 9.7 MSYS ssh, no setsid): decoy password via
+// sh askpass helper -> whoami succeeds; Windows ssh.exe fails the sh
+// helper with CreateProcessW error 193, and the WinGet sshpass.exe port
+// fed a wrong password — both are why the gated test skips on win32.
 //   ssh-keyscan -p <port> 127.0.0.1   # same SHA256 fingerprint across restarts
 //   ssh -i <decoy-key> -o IdentitiesOnly=yes <decoyUser>@127.0.0.1 hostname
 //   ssh -tt <user>@127.0.0.1          # PTY echo / resize
@@ -15,6 +21,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn, spawnSync } from 'node:child_process';
 import {
   createCipheriv, createDecipheriv, createHash, createHmac, createPublicKey,
   diffieHellman, generateKeyPairSync, randomBytes, verify as cryptoVerify,
@@ -27,9 +37,13 @@ import { makeCensor } from '../src/capture.js';
 
 const SECRET = 'ssh-test-secret-0123456789abcdef0123456789abcdef';
 const CLIENT_VERSION = 'SSH-2.0-TestClient_1.0';
-const SERVER_KEX = 'curve25519-sha256,curve25519-sha256@libssh.org,ecdh-sha2-nistp256,ecdh-sha2-nistp384,ecdh-sha2-nistp521,sntrup761x25519-sha512@openssh.com,diffie-hellman-group-exchange-sha256,diffie-hellman-group16-sha512,diffie-hellman-group18-sha512,diffie-hellman-group14-sha256';
+// Advertised kex = implemented only + the RFC 8308 "ext-info-s" indicator.
+// sntrup761/ecdh/dh are deliberately absent: stock OpenSSH prefers sntrup,
+// so offering it made default clients negotiate a kex we disconnect.
+const SERVER_KEX = 'curve25519-sha256,curve25519-sha256@libssh.org,ext-info-s';
 const SERVER_ENC = 'aes128-gcm@openssh.com,aes256-gcm@openssh.com,aes128-ctr,aes192-ctr,aes256-ctr';
 const SERVER_MAC = 'hmac-sha2-256,hmac-sha2-512';
+const SERVER_SIG_ALGS = 'ssh-ed25519,rsa-sha2-256,rsa-sha2-512,ecdsa-sha2-nistp256,sk-ssh-ed25519@openssh.com,sk-ecdsa-sha2-nistp256@openssh.com';
 
 // -- minimal independent codec ---------------------------------------------
 function sbuf(v) {
@@ -378,6 +392,14 @@ async function authPassword(client, user, pw, has = true) {
   if (p[0] === 52) return { ok: true };
   return { ok: false, ...parseFailure(p) };
 }
+// OpenSSH stock-client probe: boolean false ("change password" flag)
+// WITH the password string — sshd verifies it as a normal login attempt.
+async function authPasswordProbe(client, user, pw) {
+  client.sendPayload(authPacket(user, 'password', (w) => { w.bool(false); w.str(pw); }));
+  const p = await client.next();
+  if (p[0] === 52) return { ok: true };
+  return { ok: false, ...parseFailure(p) };
+}
 async function authKeyboardInteractive(client, user, answer) {
   client.sendPayload(authPacket(user, 'keyboard-interactive'));
   const p = await client.next(); const r = new R(p);
@@ -451,13 +473,17 @@ test('descriptor shape', () => {
   assert.equal(typeof ssh.start, 'function');
 });
 
-test('version line and KEXINIT fixture (OpenSSH 9.6 lists)', async (t) => {
+test('version line and KEXINIT fixture (implemented lists only)', async (t) => {
   const h = await startHarness(t);
   const { client, serverVersion, serverKex } = await handshake(h.port, { commentLine: true });
   h.track(client);
   assert.equal(serverVersion, 'SSH-2.0-OpenSSH_9.6p1');
   assert.match(serverVersion, /^SSH-2\.0-OpenSSH_9\.6p1\r?$/);
   assert.equal(serverKex.kex, SERVER_KEX);
+  // No unimplemented kex may be advertised (sntrup first-choice trap).
+  for (const banned of ['sntrup761', 'ecdh-', 'diffie-hellman-']) {
+    assert.equal(serverKex.kex.includes(banned), false, `kex must not advertise ${banned}`);
+  }
   assert.equal(serverKex.hostkey, 'ssh-ed25519');
   assert.equal(serverKex.encC, SERVER_ENC);
   assert.equal(serverKex.encS, SERVER_ENC);
@@ -517,6 +543,58 @@ test('password query is not counted as a failed attempt', async (t) => {
   assert.equal(ok.ok, true);
 });
 
+test('EXT_INFO: server-sig-algs sent after NEWKEYS when client offers ext-info-c', async (t) => {
+  const h = await startHarness(t);
+  const { client } = await handshake(h.port, { kex: 'curve25519-sha256,ext-info-c' });
+  h.track(client);
+  const p = await client.next(); const r = new R(p);
+  assert.equal(r.byte(), 7, 'SSH_MSG_EXT_INFO');
+  const n = r.u32();
+  const exts = {};
+  for (let i = 0; i < n; i++) exts[r.text()] = r.str().toString('utf8');
+  assert.equal(exts['server-sig-algs'], SERVER_SIG_ALGS);
+  assert.equal(exts['ping@openssh.com'], '0');
+  // No EXT_INFO is sent to clients without ext-info-c (pre-RFC flow intact
+  // in every other test); the session simply continues here.
+  await expectService(client, 'ssh-userauth');
+  const f = await authNone(client, 'alice');
+  assert.equal(f.methods, 'publickey,password,keyboard-interactive');
+});
+
+test('EXT_INFO: client message after NEWKEYS is accepted, not disconnected', async (t) => {
+  const h = await startHarness(t);
+  const { client } = await handshake(h.port);
+  h.track(client);
+  client.sendPayload(new W().byte(7).u32(1).str('ext-info-in-auth@openssh.com').str('0').done());
+  await expectService(client, 'ssh-userauth');
+  const f = await authNone(client, 'alice');
+  assert.equal(f.methods, 'publickey,password,keyboard-interactive');
+  assert.equal(JSON.stringify(h.events).includes('ext-info-in-auth@openssh.com'), true);
+});
+
+test('password probe (bool false + string, stock OpenSSH style): decoy succeeds, wrong counted', async (t) => {
+  const h = await startHarness(t);
+  const { client } = await handshake(h.port); h.track(client);
+  await expectService(client, 'ssh-userauth');
+  const wrong = await authPasswordProbe(client, 'alice', 'probe-wrong-pass');
+  assert.equal(wrong.ok, false);
+  const ok = await authPasswordProbe(client, h.decoy.user, h.decoy.password);
+  assert.equal(ok.ok, true, 'decoy password via OpenSSH-style probe accepted');
+});
+
+test('transport ping: no reply pre-auth, PONG echo post-auth', async (t) => {
+  const h = await startHarness(t);
+  const { client } = await handshake(h.port); h.track(client);
+  client.sendPayload(new W().byte(192).str('pre-auth').done());
+  // Next packet must be SERVICE_ACCEPT — a PONG here would fail the assert.
+  await expectService(client, 'ssh-userauth');
+  await loginDecoy(client, h.decoy);
+  client.sendPayload(new W().byte(192).str('hello-ping').done());
+  const p = await client.next(); const r = new R(p);
+  assert.equal(r.byte(), 193, 'SSH2_MSG_PONG');
+  assert.equal(r.str().toString('utf8'), 'hello-ping');
+});
+
 test('keyboard-interactive round trip (wrong answer fails, redacted)', async (t) => {
   const h = await startHarness(t);
   const { client } = await handshake(h.port); h.track(client);
@@ -568,6 +646,12 @@ test('decoy password login, PTY shell whoami and exit', async (t) => {
   client.sendPayload(new W().byte(94).u32(serverId).str(Buffer.from('exit\r')).done());
   const bye = await client.collectDataUntil('logout', 5000);
   assert.match(bye, /logout/);
+  // Shell logout path sends exit-status 0 before EOF/CLOSE (like exec).
+  p = await client.next(); r = new R(p);
+  assert.equal(r.byte(), 98, 'exit-status request on shell logout');
+  r.u32(); assert.equal(r.text(), 'exit-status'); r.bool(); assert.equal(r.u32(), 0);
+  p = await client.next(); assert.equal(p[0], 96, 'EOF after logout');
+  p = await client.next(); assert.equal(p[0], 97, 'CLOSE after logout');
 });
 
 test('exec hostname: data, exit-status 0, EOF, CLOSE', async (t) => {
@@ -638,6 +722,27 @@ test('AES-CTR + HMAC-SHA2 transport path', async (t) => {
   assert.equal(bad.ok, false);
 });
 
+test('cipher combos: aes256-gcm and aes256-ctr+HMAC-SHA2-512 negotiate and transport', async (t) => {
+  const h = await startHarness(t);
+  const gcm = await handshake(h.port, { encC: 'aes256-gcm@openssh.com', encS: 'aes256-gcm@openssh.com' });
+  h.track(gcm.client);
+  assert.equal(gcm.negotiated.encC, 'aes256-gcm@openssh.com');
+  assert.equal(gcm.negotiated.encS, 'aes256-gcm@openssh.com');
+  await expectService(gcm.client, 'ssh-userauth');
+  assert.equal((await authNone(gcm.client, 'bob')).methods, 'publickey,password,keyboard-interactive');
+  gcm.client.close();
+  const ctr = await handshake(h.port, {
+    encC: 'aes256-ctr', encS: 'aes256-ctr', macC: 'hmac-sha2-512', macS: 'hmac-sha2-512',
+  });
+  h.track(ctr.client);
+  assert.equal(ctr.negotiated.encC, 'aes256-ctr');
+  assert.equal(ctr.negotiated.encS, 'aes256-ctr');
+  assert.equal(ctr.negotiated.macC, 'hmac-sha2-512');
+  await expectService(ctr.client, 'ssh-userauth');
+  const bad = await authPassword(ctr.client, 'bob', 'nope-nope');
+  assert.equal(bad.ok, false);
+});
+
 test('MaxAuthTries: 6 failures then disconnect', async (t) => {
   const h = await startHarness(t);
   const { client } = await handshake(h.port); h.track(client);
@@ -690,14 +795,13 @@ test('garbage banner: close', async (t) => {
   await Promise.race([closed, new Promise((_, rej) => setTimeout(() => rej(new Error('no close')), 4000))]);
 });
 
-test('no common kex (forced group14): disconnect', async (t) => {
-  const h = await startHarness(t);
+async function expectKexDisconnect(h, kex) {
   const client = new RawClient(new net.Socket());
   h.track(client);
   await client.connect(h.port);
   await client.versionPromise;
   client.socket.write(`${CLIENT_VERSION}\r\n`);
-  client.sendPayload(buildKexInit({ kex: 'diffie-hellman-group14-sha256' }));
+  client.sendPayload(buildKexInit({ kex }));
   let sawDisconnectOrClose = false;
   try {
     for (let i = 0; i < 4 && !sawDisconnectOrClose; i++) {
@@ -706,9 +810,85 @@ test('no common kex (forced group14): disconnect', async (t) => {
       sawDisconnectOrClose = true;
     }
   } catch { sawDisconnectOrClose = true; }
-  assert.equal(sawDisconnectOrClose, true);
+  assert.equal(sawDisconnectOrClose, true, `forced ${kex} disconnects`);
+}
+
+test('no common kex (forced group14): disconnect', async (t) => {
+  const h = await startHarness(t);
+  await expectKexDisconnect(h, 'diffie-hellman-group14-sha256');
 });
 
-// NOTE(real-client smoke): see header comment. This suite intentionally uses
-// only the raw client above; run the documented `ssh -vvv` commands by hand
-// (or in a dev container with the listener started) to check interop.
+test('forced sntrup761-only kex: disconnect (not advertised, v1)', async (t) => {
+  const h = await startHarness(t);
+  await expectKexDisconnect(h, 'sntrup761x25519-sha512@openssh.com');
+});
+
+// -- gated real-client password proof ----------------------------------------
+// Drives the system OpenSSH binary with the decoy password from the test
+// world via SSH_ASKPASS_REQUIRE=force and a POSIX sh helper (wrapped in
+// setsid when available so no controlling tty is needed). Skipped when
+// ssh/sh are missing, and on win32: native Windows spawn cannot exec the
+// sh helper (Windows OpenSSH fails with CreateProcessW error 193) and
+// there is no setsid; the same flow was proven manually under Git-Bash
+// (MSYS OpenSSH 9.7 + SSH_ASKPASS_REQUIRE=force -> whoami succeeds), and
+// the WinGet sshpass.exe port fed a wrong password in this environment.
+function probeStatus(cmd, args) {
+  try { return spawnSync(cmd, args, { timeout: 5000 }).status === 0; } catch { return false; }
+}
+const HAS_SSH_BIN = probeStatus('ssh', ['-V']);
+const HAS_SETSID = process.platform !== 'win32' && probeStatus('setsid', ['true']);
+const HAS_SH = process.platform !== 'win32' && probeStatus('sh', ['-c', 'true']);
+const REAL_SSH_PASSWORD_SKIP = !HAS_SSH_BIN
+  ? 'ssh binary not found in PATH'
+  : process.platform === 'win32'
+    ? 'win32: SSH_ASKPASS sh helper / setsid unavailable under native spawn (see comment)'
+    : !HAS_SH ? 'sh not found in PATH' : false;
+
+function runRealSsh(cmd, argv, env) {
+  return new Promise((resolve, reject) => {
+    const p = spawn(cmd, argv, { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '', stderr = '';
+    const timer = setTimeout(() => { try { p.kill('SIGKILL'); } catch { /* ignore */ } }, 30000);
+    p.stdout.on('data', (d) => { stdout += d; });
+    p.stderr.on('data', (d) => { stderr += d; });
+    p.on('error', (e) => { clearTimeout(timer); reject(e); });
+    p.on('close', (code) => { clearTimeout(timer); resolve({ code, stdout, stderr }); });
+  });
+}
+
+test('real OpenSSH client: decoy password auth via SSH_ASKPASS (gated)', { skip: REAL_SSH_PASSWORD_SKIP, timeout: 60000 }, async (t) => {
+  const h = await startHarness(t);
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hp-ssh-'));
+  t.after(() => { try { fs.rmSync(tmp, { recursive: true, force: true }); } catch { /* ignore */ } });
+  const askpass = path.join(tmp, 'askpass.sh');
+  fs.writeFileSync(askpass, '#!/bin/sh\nprintf %s "$HP_SSH_DECOY_PASSWORD"\n', { mode: 0o755 });
+  const sshArgs = [
+    '-p', String(h.port),
+    '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null',
+    '-o', 'GlobalKnownHostsFile=/dev/null',
+    '-o', 'KexAlgorithms=curve25519-sha256', '-o', 'HostKeyAlgorithms=ssh-ed25519',
+    '-o', 'PreferredAuthentications=password', '-o', 'PubkeyAuthentication=no',
+    '-o', 'NumberOfPasswordPrompts=1', '-o', 'ConnectTimeout=10',
+    `${h.decoy.user}@127.0.0.1`, 'whoami',
+  ];
+  const env = {
+    ...process.env,
+    SSH_ASKPASS: askpass,
+    SSH_ASKPASS_REQUIRE: 'force',
+    HP_SSH_DECOY_PASSWORD: h.decoy.password,
+  };
+  const res = HAS_SETSID
+    ? await runRealSsh('setsid', ['ssh', ...sshArgs], env)
+    : await runRealSsh('ssh', sshArgs, env);
+  assert.equal(res.code, 0, `real ssh failed: ${res.stderr.slice(0, 400)}`);
+  assert.equal(res.stdout.trim(), h.decoy.user, 'whoami returns the decoy user');
+  const json = JSON.stringify(h.events);
+  assert.equal(json.includes(h.decoy.password), false, 'password never logged plaintext');
+  assert.equal(
+    h.events.some((e) => e.method === 'AUTH' && e.result === 'success' && e.auth_method === 'password'),
+    true, 'password auth success event recorded',
+  );
+});
+
+// NOTE(real-client smoke): see header comment for the manual `ssh -vvv`
+// commands; the rest of this suite uses only the raw client above.

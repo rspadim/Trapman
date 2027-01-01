@@ -10,7 +10,22 @@ import {
 
 export const SERVER_VERSION = 'SSH-2.0-OpenSSH_9.6p1';
 const VERSION_LINE = `${SERVER_VERSION}\r\n`;
-const KEX_LIST = 'curve25519-sha256,curve25519-sha256@libssh.org,ecdh-sha2-nistp256,ecdh-sha2-nistp384,ecdh-sha2-nistp521,sntrup761x25519-sha512@openssh.com,diffie-hellman-group-exchange-sha256,diffie-hellman-group16-sha512,diffie-hellman-group18-sha512,diffie-hellman-group14-sha256';
+// Advertise only implemented algorithms (spec section 3 negotiation rule).
+// The full OpenSSH 9.6 list was dropped: stock OpenSSH >= 9.0 clients put
+// sntrup761x25519-sha512@openssh.com first, so offering it made the
+// *default* client negotiate a kex we then disconnect (reason 3). A
+// forced sntrup/ecdh/dh client still gets no-common-kex disconnect 3 (v1).
+const KEX_LIST = 'curve25519-sha256,curve25519-sha256@libssh.org';
+// RFC 8308 section 2.1 indicator appended to the server kex list; a
+// pseudo-algorithm that must never be negotiated as the kex itself.
+const EXT_INFO_INDICATOR = 'ext-info-s';
+// RFC 8308 section 3.1 server-sig-algs: algorithm names the publickey
+// path can process without protocol error (query -> PK_OK echo, signed
+// attempt -> capture + FAILURE, malformed -> FAILURE). Only ssh-ed25519
+// can actually succeed (the planted decoy blob; signatures are never
+// verified and no decoy keys of other types exist) — cert variants,
+// ssh-rsa (SHA-1) and ssh-dss are deliberately omitted.
+const SERVER_SIG_ALGS = 'ssh-ed25519,rsa-sha2-256,rsa-sha2-512,ecdsa-sha2-nistp256,sk-ssh-ed25519@openssh.com,sk-ecdsa-sha2-nistp256@openssh.com';
 const ENC_LIST = 'aes128-gcm@openssh.com,aes256-gcm@openssh.com,aes128-ctr,aes192-ctr,aes256-ctr';
 const MAC_LIST = 'hmac-sha2-256,hmac-sha2-512';
 const IMPLEMENTED_KEX = new Set(['curve25519-sha256', 'curve25519-sha256@libssh.org']);
@@ -282,6 +297,7 @@ class Session {
     this.serverKexPayload = null; this.clientKexPayload = null;
     this.serverKexReady = new Promise((r) => { this._serverKexResolve = r; });
     this.gotClientKexInit = false; this.kexDone = false; this.clientNewkeys = false;
+    this.clientExtInfoC = false; this.clientExtInfoInAuth = false; this.extInfoReceived = false;
     this.negotiated = null; this.keyMaterial = null;
     this.inCipher = null; this.outCipher = null;
     this.ctrLenBuf = null; this.ctrPacketLen = null;
@@ -590,7 +606,7 @@ class Session {
     const cookie = randomBytes(16);
     const w = new Writer();
     w.byte(20); w.raw(cookie);
-    for (const s of [KEX_LIST, 'ssh-ed25519', ENC_LIST, ENC_LIST, MAC_LIST, MAC_LIST, 'none', 'none', '', '']) w.string(s);
+    for (const s of [`${KEX_LIST},${EXT_INFO_INDICATOR}`, 'ssh-ed25519', ENC_LIST, ENC_LIST, MAC_LIST, MAC_LIST, 'none', 'none', '', '']) w.string(s);
     w.bool(false); w.uint32(0);
     this.serverKexPayload = w.bytes();
     this.sendPayload(this.serverKexPayload);
@@ -660,6 +676,9 @@ class Session {
       case 2: return; // IGNORE
       case 4: return; // DEBUG
       case 3: return; // UNIMPLEMENTED (peer complaining) - ignore
+      case 7: return this.onExtInfo(r); // SSH_MSG_EXT_INFO (RFC 8308)
+      case 192: return this.onPing(r); // OpenSSH transport ping extension
+      case 193: { try { r.string(MAX_PACKET); } catch { /* ignore PONG body */ } return; }
       case 20: return this.onKexInit(r, payload);
       case 30: return this.onEcdhInit(r);
       case 21: return this.onNewkeys(r);
@@ -688,6 +707,9 @@ class Session {
     r.list(); r.list();
     const follows = r.remaining() >= 1 ? r.bool() : false;
 
+    // RFC 8308: "ext-info-c" in the client list licences our EXT_INFO.
+    // It is not in KEX_LIST, so it can never be negotiated as the kex.
+    this.clientExtInfoC = kex.includes('ext-info-c');
     const chosenKex = negotiate(kex, KEX_LIST.split(','));
     const chosenHostkey = negotiate(hostkey, ['ssh-ed25519']);
     const eC = negotiate(encC, ENC_LIST.split(','));
@@ -702,6 +724,7 @@ class Session {
       method: 'KEXINIT', path: '/ssh/kex', status: 0,
       kex_list: cleanText(kex.join(','), 300), enc_list: cleanText(encC.join(','), 200),
       ...(chosenKex ? { kex: chosenKex } : {}),
+      ...(this.clientExtInfoC ? { ext_info_c: true } : {}),
     });
     const failKex = (why) => { this.fail(why, 3, 'key exchange failed'); throw new ProtoError('kex-failed'); };
     if (!chosenKex || !IMPLEMENTED_KEX.has(chosenKex)) failKex('disconnect:no-common-kex');
@@ -711,7 +734,9 @@ class Session {
     if (!cC || !cS) failKex('disconnect:no-common-compression');
     this.negotiated = { kex: chosenKex, hostkey: chosenHostkey, encC: eC, encS: eS, macC: mC, macS: mS, compC: cC, compS: cS };
     // Guessed (optimistic) first kex packet handling, RFC 4253 section 7.1.
-    const guessRight = kex[0] === 'curve25519-sha256' && hostkey[0] === 'ssh-ed25519'
+    // Guessed packet is valid when kex/hostkey negotiated exactly as
+    // first-listed by the client (the @libssh.org alias negotiated as-is).
+    const guessRight = kex[0] === chosenKex && hostkey[0] === chosenHostkey
       && !!eC && !!eS && !!mC && !!mS && !!cC && !!cS;
     if (follows && !guessRight) this.skipNextKexPacket = true;
   }
@@ -775,10 +800,56 @@ class Session {
     const w = new Writer(); w.byte(21);
     this.sendPayload(w.bytes());
     this.outCipher = this.cipherStateFor(this.keyMaterial, this.negotiated.encS, this.negotiated.macS, 'out');
+    // RFC 8308 section 2.4: first EXT_INFO opportunity — the next packet
+    // after our NEWKEYS, encrypted. Only when the client offered
+    // "ext-info-c"; clients without it see exactly the pre-EXT_INFO flow.
+    if (this.clientExtInfoC) this.sendExtInfo();
     this.emit({
       method: 'NEWKEYS', path: '/ssh/kex', status: 0, kex: this.negotiated.kex,
       enc: `${this.negotiated.encC}/${this.negotiated.encS}`,
     });
+  }
+
+  sendExtInfo() {
+    // Only extensions we actually implement: server-sig-algs (above) and
+    // the transport ping (192/193). publickey-hostbound@openssh.com is
+    // deliberately omitted (certificate/hostbound verification is not
+    // implemented), as is a second in-auth EXT_INFO (RFC 8308's
+    // ext-info-in-auth@openssh.com opportunity) — one message suffices.
+    const exts = [['server-sig-algs', SERVER_SIG_ALGS], ['ping@openssh.com', '0']];
+    const w = new Writer();
+    w.byte(7); w.uint32(exts.length);
+    for (const [name, value] of exts) { w.string(name); w.string(value); }
+    this.sendMsg(w);
+    this.emit({ method: 'EXT_INFO', path: '/ssh/kex', status: 0, server_sig_algs: SERVER_SIG_ALGS });
+  }
+
+  onExtInfo(r) {
+    // Client EXT_INFO (RFC 8308 section 2.3): stock OpenSSH sends it as
+    // the packet after its NEWKEYS once we advertise "ext-info-s".
+    // Values are binary and tolerated verbatim; only names are logged.
+    const n = r.uint32();
+    if (n > 1024) throw new ProtoError('ext-info-too-many');
+    const names = [];
+    for (let i = 0; i < n; i++) {
+      const name = cleanText(r.text(512), 120);
+      r.string(MAX_PACKET); // extension value: ignored
+      names.push(name);
+      if (name === 'ext-info-in-auth@openssh.com') this.clientExtInfoInAuth = true;
+    }
+    this.extInfoReceived = true;
+    this.emit({
+      method: 'EXT_INFO', path: '/ssh/kex', status: 0, result: 'received',
+      extensions: cleanText(names.join(','), 300), ext_info_in_auth: this.clientExtInfoInAuth,
+    });
+  }
+
+  onPing(r) {
+    // OpenSSH transport ping: byte 192 + string data -> byte 193 + same
+    // string. Per OpenSSH PROTOCOL, no reply before authentication.
+    const data = r.string(MAX_BLOB);
+    if (!this.authed) return;
+    const w = new Writer(); w.byte(193); w.string(data); this.sendMsg(w);
   }
 
   onServiceRequest(r) {
@@ -840,8 +911,15 @@ class Session {
       return;
     }
     if (method === 'password') {
+      // The boolean is OpenSSH's "change password" flag, not has-password:
+      // a stock client sends false *with* the password string as its one
+      // login attempt (sshd verifies it immediately; only a true flag
+      // after SSH_MSG_USERAUTH_PASSWD_CHANGEREQ means "change"). So only
+      // false-with-no-string is a bare RFC 4252 query (FAILURE, uncounted);
+      // false-with-string and true-with-string are both real attempts
+      // (true is unreachable from OpenSSH since we never send changereq).
       const hasPw = r.bool();
-      if (!hasPw) {
+      if (!hasPw && r.remaining() === 0) {
         this.authFailure(method, { ...base, query: true });
         this.emit({ method: 'AUTH', path: '/ssh/auth', status: 401, auth_method: 'password', result: 'query', user: censorText(this.L, user, true) });
         return;
