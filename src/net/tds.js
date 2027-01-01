@@ -1,11 +1,18 @@
 // SQL Server (TDS) listener — passive honeypot, phase 3. See docs/specs/tds.md.
-// Decisions v1: PreLogin always replies ENCRYPT_NOT_SUP (strict-encryption
-// clients are a documented blind spot), Login7 is fully parsed (password only
-// length + keyed mark, never raw in events), auth is deterministic
+// Decisions: PreLogin replies ENCRYPT_NOT_SUP to OFF/NOT_SUP clients (plain
+// path, byte-identical to v1), and ENCRYPT_ON plus a secret-derived X.509
+// certificate blob to ON/REQ clients, whose TLS handshake then wraps the
+// same socket (whole session inside TLS). Login7 is fully parsed (password
+// only length + keyed mark, never raw in events), auth is deterministic
 // accept-mostly with a seed deny-set, and SQL is NEVER executed — a small
 // pattern classifier answers a few canned shapes, everything else gets an
 // empty result / generic DONE. No outbound connections, no child processes.
 import net from 'node:net';
+import { TLSSocket, createSecureContext } from 'node:tls';
+import {
+  createECDH, createHash, createHmac, createPrivateKey, createPublicKey,
+  createVerify, X509Certificate,
+} from 'node:crypto';
 import { makeSeed } from '../seed.js';
 
 // ---------- constants ----------
@@ -18,6 +25,19 @@ const DONE_FINAL = 0x0000;
 const DONE_ERROR = 0x0002;
 const DONE_COUNT = 0x0010;
 const DONE_ATTN = 0x0020;
+// PreLogin ENCRYPTION values (spec §2): OFF=0x00 ON=0x01 NOT_SUP=0x02 REQ=0x03.
+// (The task brief swapped 0x00/0x02; the spec and the v1 server reply —
+// NOT_SUP=0x02 — are authoritative.)
+const ENC_OFF = 0x00;
+const ENC_ON = 0x01;
+const ENC_NOT_SUP = 0x02;
+const ENC_REQ = 0x03;
+// Extra PreLogin-response option carrying the DER certificate when the
+// negotiated encryption is ENCRYPT_ON. Real clients ignore unknown options
+// and validate the same certificate again inside the TLS handshake; the
+// blob lets raw clients (and .NET-style hostname checks) see it up front.
+const CERT_TOKEN = 0x08;
+const TLS_HANDSHAKE_MS = 10000;
 const VERSION_TUPLES = [
   { year: '2019', ver: [15, 0, 2000, 5], date: 'Oct  7 2019 12:00:00', edition: 'Enterprise' },
   { year: '2017', ver: [14, 0, 1000, 169], date: 'Oct 29 2016 05:10:00', edition: 'Enterprise' },
@@ -64,6 +84,208 @@ function clientKey(ip) {
 function decodeUtf16(buf) {
   const b = buf.length % 2 ? buf.subarray(0, buf.length - 1) : buf;
   return b.toString('utf16le');
+}
+
+// ---------- secret-derived TLS material (pattern copied from net/smtp.js) ----------
+// Minimal X.509 v3, ECDSA P-256 + SHA-256, self-signed. Deterministic across
+// restarts for the same secret: private scalar, serial and validity window
+// all derive from the world/seed, and the signature uses RFC 6979 so the
+// certificate fingerprint is stable. Self-contained on purpose (no shared
+// simtls module yet); only validation-off clients complete the handshake.
+function derLen(n) {
+  if (n < 0x80) return Buffer.from([n]);
+  const b = [];
+  for (let v = n; v > 0; v >>= 8) b.unshift(v & 0xff);
+  return Buffer.from([0x80 | b.length, ...b]);
+}
+const tlv = (tag, content) => Buffer.concat([Buffer.from([tag]), derLen(content.length), content]);
+const derSeq = (...parts) => tlv(0x30, Buffer.concat(parts));
+const derSet = (...parts) => tlv(0x31, Buffer.concat(parts));
+const derOctet = (b) => tlv(0x04, b);
+const derBit = (b, unused = 0) => tlv(0x03, Buffer.concat([Buffer.from([unused]), b]));
+const derBool = (v) => tlv(0x01, Buffer.from([v ? 0xff : 0x00]));
+const derUtf8 = (s) => tlv(0x0c, Buffer.from(cleanText(s).slice(0, 64), 'utf8'));
+const derIntSmall = (n) => tlv(0x02, Buffer.from([n]));
+function derIntFromBuffer(b) {
+  let v = Buffer.from(b);
+  while (v.length > 1 && v[0] === 0) v = v.subarray(1);
+  if (!v.length || v[0] & 0x80) v = Buffer.concat([Buffer.from([0]), v]);
+  return tlv(0x02, v);
+}
+function derOid(dotted) {
+  const p = dotted.split('.').map(Number), out = [40 * p[0] + p[1]];
+  for (const n of p.slice(2)) {
+    const enc = [n & 0x7f], v0 = n >> 7;
+    for (let v = v0; v > 0; v >>= 7) enc.unshift(0x80 | (v & 0x7f));
+    for (let i = 0; i < enc.length - 1; i++) enc[i] |= 0x80;
+    if (enc.length > 1) enc[0] |= 0x80;
+    out.push(...enc);
+  }
+  return tlv(0x06, Buffer.from(out));
+}
+function derTime(ms) {
+  const d = new Date(ms), p = (n, w = 2) => String(n).padStart(w, '0');
+  const y = d.getUTCFullYear();
+  const body = `${p(d.getUTCMonth() + 1)}${p(d.getUTCDate())}${p(d.getUTCHours())}${p(d.getUTCMinutes())}${p(d.getUTCSeconds())}Z`;
+  return y >= 1950 && y <= 2049
+    ? tlv(0x17, Buffer.from(p(y % 100) + body, 'ascii'))
+    : tlv(0x18, Buffer.from(p(y, 4) + body, 'ascii'));
+}
+const EC_OID = '1.2.840.10045.2.1', P256_OID = '1.2.840.10045.3.1.7', SIG_OID = '1.2.840.10045.4.3.2';
+// RFC 6979 deterministic ECDSA (P-256/SHA-256): OpenSSL's signer randomises
+// k, which would change the certificate fingerprint on every restart.
+function modInv(a, m) {
+  let [oldR, r] = [((a % m) + m) % m, m], [oldS, s] = [1n, 0n];
+  while (r !== 0n) {
+    const q = oldR / r;
+    [oldR, r] = [r, oldR - q * r];
+    [oldS, s] = [s, oldS - q * s];
+  }
+  return ((oldS % m) + m) % m;
+}
+function ecdsaSignDeterministic(privBytes, order, msgBytes) {
+  const h1 = createHash('sha256').update(msgBytes).digest();
+  const z = BigInt('0x' + h1.toString('hex')) % order; // bits2octets(h1)
+  const hOct = Buffer.from(z.toString(16).padStart(64, '0'), 'hex');
+  const hmac = (key, data) => createHmac('sha256', key).update(data).digest();
+  let V = Buffer.alloc(32, 1), K = Buffer.alloc(32, 0);
+  K = hmac(K, Buffer.concat([V, Buffer.from([0]), privBytes, hOct]));
+  V = hmac(K, V);
+  K = hmac(K, Buffer.concat([V, Buffer.from([1]), privBytes, hOct]));
+  V = hmac(K, V);
+  const x = BigInt('0x' + Buffer.from(privBytes).toString('hex'));
+  for (;;) {
+    let T = Buffer.alloc(0);
+    while (T.length < 32) { V = hmac(K, V); T = Buffer.concat([T, V]); }
+    const kBuf = T.subarray(0, 32), k = BigInt('0x' + kBuf.toString('hex'));
+    if (k >= 1n && k < order) {
+      const ecdh = createECDH('prime256v1');
+      ecdh.setPrivateKey(Buffer.from(kBuf));
+      const point = ecdh.getPublicKey(null, 'uncompressed');
+      const rBuf = point.subarray(1, 33), r = BigInt('0x' + rBuf.toString('hex')) % order;
+      const s = (modInv(k, order) * ((z + r * x) % order)) % order;
+      if (r !== 0n && s !== 0n) {
+        const sBuf = Buffer.from(s.toString(16).padStart(64, '0'), 'hex');
+        return derSeq(derIntFromBuffer(Buffer.from(rBuf)), derIntFromBuffer(sBuf));
+      }
+    }
+    K = hmac(K, Buffer.concat([V, Buffer.from([0])]));
+    V = hmac(K, V);
+  }
+}
+function buildTlsMaterial(world, host, company, epochMs) {
+  try {
+    if (!world || typeof world.hex !== 'function') return null;
+    const hex64 = String(world.hex(64, 'tls-key', 'tds') || '');
+    if (!/^[0-9a-f]{64}$/i.test(hex64)) return null;
+    const order = BigInt('0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551'); // P-256 group order
+    const d = BigInt('0x' + hex64) % (order - 1n) + 1n;
+    const dBuf = Buffer.from(d.toString(16).padStart(64, '0'), 'hex');
+    const ecdh = createECDH('prime256v1');
+    ecdh.setPrivateKey(dBuf);
+    const pub = ecdh.getPublicKey(null, 'uncompressed'); // 0x04||X||Y
+    if (pub.length !== 65 || pub[0] !== 4) return null;
+    const b64url = (b) => Buffer.from(b).toString('base64url');
+    const keyObj = createPrivateKey({
+      key: { kty: 'EC', crv: 'P-256', x: b64url(pub.subarray(1, 33)), y: b64url(pub.subarray(33, 65)), d: b64url(dBuf) },
+      format: 'jwk',
+    });
+    const keyPem = keyObj.export({ format: 'pem', type: 'pkcs8' });
+    const ski = createHash('sha1').update(pub).digest();
+    const algId = derSeq(derOid(SIG_OID)); // parameters absent for ECDSA
+    const name = derSeq(
+      derSet(derSeq(derOid('2.5.4.3'), derUtf8(host))),
+      derSet(derSeq(derOid('2.5.4.10'), derUtf8(company || host))),
+    );
+    const spki = derSeq(derSeq(derOid(EC_OID), derOid(P256_OID)), derBit(pub));
+    const serialHex = String(world.hex(32, 'tls-serial', 'tds') || '');
+    const serial = /^[0-9a-f]{32}$/i.test(serialHex) ? Buffer.from(serialHex, 'hex') : createHash('sha256').update(host).digest().subarray(0, 16);
+    const ext = (oid, critical, value) => derSeq(derOid(oid), ...(critical ? [derBool(true)] : []), derOctet(value));
+    const exts = derSeq(
+      ext('2.5.29.19', true, derSeq()),                                        // basicConstraints CA:false
+      ext('2.5.29.15', true, derBit(Buffer.from([0x80]), 7)),                  // keyUsage digitalSignature
+      ext('2.5.29.37', false, derSeq(derOid('1.3.6.1.5.5.7.3.1'))),           // extKeyUsage serverAuth
+      ext('2.5.29.17', false, derSeq(tlv(0x82, Buffer.from(host, 'ascii')))), // SAN dNSName
+      ext('2.5.29.14', false, derOctet(ski)),                                  // subjectKeyIdentifier
+      ext('2.5.29.35', false, derSeq(tlv(0x80, ski))),                         // authorityKeyIdentifier
+    );
+    const DAY = 86400e3;
+    const tbs = derSeq(
+      tlv(0xa0, derIntSmall(2)), // [0] version v3
+      derIntFromBuffer(serial),
+      algId,
+      name,
+      derSeq(derTime(epochMs - 365 * DAY), derTime(epochMs + 730 * DAY)),
+      name,
+      spki,
+      tlv(0xa3, exts), // [3] extensions
+    );
+    const sig = ecdsaSignDeterministic(dBuf, order, tbs);
+    const verifier = createVerify('SHA256');
+    verifier.update(tbs);
+    if (!verifier.verify(createPublicKey(keyObj), sig)) return null;
+    const der = derSeq(tbs, algId, derBit(sig));
+    const b64 = der.toString('base64');
+    const certPem = `-----BEGIN CERTIFICATE-----\n${b64.match(/.{1,64}/g).join('\n')}\n-----END CERTIFICATE-----\n`;
+    const parsed = new X509Certificate(certPem); // validate our own DER before trusting it
+    return { key: keyPem, cert: certPem, certDer: der, fingerprint256: parsed.fingerprint256 };
+  } catch {
+    return null;
+  }
+}
+function safeDnsName(v) {
+  const d = String(v || '').toLowerCase().replace(/^[a-z][a-z0-9+.-]*:\/\//, '').replace(/:\d+$/, '').replace(/\.$/, '')
+    .replace(/[^a-z0-9.-]/g, '-').replace(/\.{2,}/g, '.').replace(/^[.-]+|[.-]+$/g, '');
+  return /^[a-z0-9-]+(\.[a-z0-9-]+)*$/.test(d) ? d : null;
+}
+function tlsHostName(worldRaw, cfg, identity) {
+  const candidates = [];
+  try { if (typeof worldRaw?.hostName === 'function') candidates.push(worldRaw.hostName('db')); } catch { /* below */ }
+  try { if (worldRaw?.base) candidates.push(`db.${worldRaw.base}`); } catch { /* below */ }
+  if (cfg?.domain) candidates.push(`db.${cfg.domain}`);
+  if (identity?.shortHost) candidates.push(`${identity.shortHost.toLowerCase()}.local`);
+  for (const c of candidates) {
+    const d = safeDnsName(c);
+    if (d) return d;
+  }
+  return 'localhost';
+}
+function epochMsFrom(candidates) {
+  for (const v of candidates) {
+    if (typeof v === 'number' && Number.isFinite(v) && v > 0) return v;
+    const t = Date.parse(v ?? '');
+    if (Number.isFinite(t)) return t;
+  }
+  return Date.UTC(2026, 0, 1); // fixed fallback keeps the fingerprint deterministic
+}
+function waitForSecureConnect(sock, ms) {
+  return new Promise((resolve, reject) => {
+    let timer = null, poll = null;
+    const done = (fn, v) => {
+      if (timer) clearTimeout(timer);
+      if (poll) clearInterval(poll);
+      sock.off('secureConnect', onOk); sock.off('error', onErr); sock.off('close', onClose);
+      fn(v);
+    };
+    const onOk = () => done(resolve);
+    const onErr = (e) => done(reject, e instanceof Error ? e : new Error('tls handshake failed'));
+    const onClose = () => done(reject, new Error('tls handshake failed'));
+    timer = setTimeout(() => done(reject, new Error('tls handshake timeout')), ms);
+    timer.unref?.();
+    sock.once('secureConnect', onOk);
+    sock.once('error', onErr);
+    sock.once('close', onClose);
+    // Same quirk as net/smtp.js upgradeTls: a TLSSocket wrapped around an
+    // already-flowing socket may complete the handshake (encrypted, with a
+    // session) without ever emitting 'secureConnect'.
+    poll = setInterval(() => {
+      if (sock.destroyed) { clearInterval(poll); return; }
+      try {
+        if (sock.encrypted && sock.getSession?.()) done(resolve);
+      } catch { /* keep waiting for the event/timeout */ }
+    }, 25);
+    poll.unref?.();
+  });
 }
 
 // ---------- token writers ----------
@@ -196,17 +418,19 @@ function parsePreLogin(payload) {
   }
   return out;
 }
-function buildPreLoginResponse(identity) {
+function buildPreLoginResponse(identity, { encryptionByte = ENC_NOT_SUP, certDer = null } = {}) {
   const [maj, min, build, sub] = identity.tuple.ver;
   const versionData = Buffer.alloc(6);
   versionData[0] = maj; versionData[1] = min;
   versionData.writeUInt16BE(build, 2); versionData.writeUInt16BE(sub, 4);
   const entries = [
     [0x00, versionData],
-    [0x01, Buffer.from([0x02])], // ENCRYPT_NOT_SUP — always, v1 (§2)
+    [0x01, Buffer.from([encryptionByte])], // NOT_SUP on the plain path; ON when TLS was negotiated
     [0x02, Buffer.from([0x00])], // INSTOPT: valid default instance
     [0x03, Buffer.alloc(0)], // THREADID: empty
     [0x04, Buffer.from([0x00])], // MARS off
+    // Cert blob only on the TLS path; the plain path stays byte-identical to v1.
+    ...(certDer && certDer.length ? [[CERT_TOKEN, certDer]] : []),
   ];
   let offset = entries.length * 5 + 1;
   const heads = [], datas = [];
@@ -527,6 +751,18 @@ const descriptor = {
     const maxConns = ctx.maxConnections ?? cfg.net?.maxConnections ?? cfg.maxActive ?? 300;
     const maxMessages = ctx.maxMessages ?? 200;
     const maxSessionMs = ctx.maxSessionMs ?? 5 * 60 * 1000;
+    const tlsHandshakeMs = ctx.tlsHandshakeMs ?? cfg.net?.tlsHandshakeMs ?? cfg.tlsHandshakeMs ?? TLS_HANDSHAKE_MS;
+    // Secret-derived TLS material, built once. A null secureContext only
+    // affects ON/REQ clients (close + event at PreLogin); the plain
+    // OFF/NOT_SUP path keeps working without a certificate.
+    const tlsHost = tlsHostName(worldRaw, cfg, identity);
+    const tlsCompany = cleanText(cfg.company || worldRaw.company || tlsHost).slice(0, 64);
+    const tlsEpochMs = epochMsFrom([worldRaw.epoch, cfg.epoch, ctx.epoch]);
+    const tlsMaterial = buildTlsMaterial({ hex: W.hex }, tlsHost, tlsCompany, tlsEpochMs);
+    const secureContext = tlsMaterial
+      ? (() => { try { return createSecureContext({ key: tlsMaterial.key, cert: tlsMaterial.cert, minVersion: 'TLSv1.2' }); } catch { return null; } })()
+      : null;
+    const tlsCertDer = secureContext ? tlsMaterial.certDer : null;
 
     const markOf = (v) => {
       try { if (typeof ctx.censor?.mark === 'function') return ctx.censor.mark(v); } catch { /* below */ }
@@ -581,8 +817,12 @@ const descriptor = {
         ts: Date.now(), proto: 'tds',
         kind: kindName, type: kindName, event: kindName,
         sid: session?.sid ?? null, ip: session?.clientKey ?? null, host: 'tds',
+        negotiatedEncryption: session?.negotiatedEncryption ?? null,
         ...extra,
       };
+    }
+    function clearHandshakeTimer(session) {
+      if (session?.handshakeTimer) { clearTimeout(session.handshakeTimer); session.handshakeTimer = null; }
     }
     function connGuid(session) {
       const h = (n, ...k) => { try { return String(W.hex(n, ...k)).padStart(n, '0'); } catch { return '0'.repeat(n); } };
@@ -602,6 +842,7 @@ const descriptor = {
       try { session.socket.setTimeout(ms > 0 ? ms : 0, () => endSession(session, 'timeout')); } catch { /* ignore */ }
     }
     function endSession(session, reason) {
+      clearHandshakeTimer(session);
       if (session.closed) { try { session.socket.destroy(); } catch { } return; }
       session.closed = true;
       session.endReason = reason || 'eof';
@@ -628,6 +869,80 @@ const descriptor = {
       } catch { try { session.socket.destroy(); } catch { } }
       finalize(session, 'auth-deny');
     }
+    // TLS upgrade after an ENCRYPT_ON PreLogin reply. Any failure is a
+    // close + event; the session is never downgraded to plaintext midway.
+    function tlsHandshakeFailed(session) {
+      clearHandshakeTimer(session);
+      if (session.tlsFailed || session.closed) {
+        try { session.tlsSocket?.destroy(); } catch { /* ignore */ }
+        try { session.socket?.destroy(); } catch { /* ignore */ }
+        return;
+      }
+      session.tlsFailed = true;
+      session.tlsPending = false;
+      session.tlsUpgrading = false;
+      malformed(session, 'tls_handshake_failed');
+      try { session.tlsSocket?.destroy(); } catch { /* ignore */ }
+    }
+    function armTlsHandshakeTimeout(session) {
+      clearHandshakeTimer(session);
+      if (!(tlsHandshakeMs > 0)) return;
+      session.handshakeTimer = setTimeout(() => {
+        session.handshakeTimer = null;
+        if (!session.closed && session.tlsPending && !session.tlsActive) tlsHandshakeFailed(session);
+      }, tlsHandshakeMs);
+      session.handshakeTimer.unref?.();
+    }
+    async function startTlsUpgrade(session) {
+      if (session.tlsUpgrading || session.tlsActive || session.closed) return;
+      session.tlsUpgrading = true;
+      clearHandshakeTimer(session); // the wait below carries its own timeout
+      const raw = session.rawSocket || session.socket;
+      let tlsSock = null;
+      try {
+        if (!secureContext) throw new Error('tls unavailable');
+        // Detach the plaintext reader; the ClientHello bytes already read
+        // into session.buf go back onto the raw socket for TLSSocket.
+        try { raw.off('data', session.onRawData); } catch { /* ignore */ }
+        try { raw.pause(); } catch { /* ignore */ }
+        const leftover = session.buf;
+        session.buf = Buffer.alloc(0);
+        if (leftover.length) {
+          if (leftover[0] !== 0x16 || (leftover.length >= 2 && leftover[1] !== 0x03)) throw new Error('not a ClientHello');
+          try { raw.unshift(leftover); } catch { /* ignore */ }
+        }
+        tlsSock = new TLSSocket(raw, { isServer: true, secureContext, requestCert: false });
+        session.tlsSocket = tlsSock;
+        await waitForSecureConnect(tlsSock, tlsHandshakeMs > 0 ? tlsHandshakeMs : TLS_HANDSHAKE_MS);
+        if (session.closed) { try { tlsSock.destroy(); } catch { /* ignore */ } return; }
+        session.tlsActive = true;
+        session.tlsPending = false;
+        session.tlsUpgrading = false;
+        session.socket = tlsSock;
+        // Same session handlers, now speaking decrypted TDS framing.
+        try {
+          tlsSock.on('data', session.onRawData);
+          tlsSock.on('end', session.onEnd);
+          tlsSock.on('error', session.onError);
+          tlsSock.on('close', session.onClose);
+        } catch { /* ignore */ }
+        armTimeout(session);
+        try { tlsSock.resume(); } catch { /* ignore */ }
+        let tlsVersion = null, cipher = null;
+        try { tlsVersion = tlsSock.getProtocol(); } catch { /* ignore */ }
+        try { cipher = tlsSock.getCipher?.()?.name || null; } catch { /* ignore */ }
+        emitTo(baseEvent(session, 'tds_tls', {
+          negotiatedEncryption: 'on', tlsVersion, cipher,
+          certFingerprint: tlsMaterial?.fingerprint256 || null,
+        }));
+        pump(session);
+      } catch {
+        session.tlsUpgrading = false;
+        try { tlsSock?.destroy(); } catch { /* ignore */ }
+        tlsHandshakeFailed(session);
+      }
+    }
+
     function errTokenFor(info) {
       return errorToken(0xaa, {
         number: info.error.number, state: info.error.state, cls: info.error.cls,
@@ -644,11 +959,37 @@ const descriptor = {
     async function handlePreLogin(session, payload) {
       let parsed;
       try { parsed = parsePreLogin(payload); } catch (e) { malformed(session, e.reason || 'malformed_prelogin'); return; }
+      const requested = parsed.encryption;
+      session.requestedEncryption = requested;
+      const wantsTls = requested === ENC_ON || requested === ENC_REQ;
+      if (wantsTls && (!secureContext || !tlsCertDer)) {
+        // Never downgrade silently mid-exchange: no NOT_SUP reply, close.
+        session.negotiatedEncryption = 'on';
+        emitTo(baseEvent(session, 'tds_prelogin', {
+          version: parsed.version, encryption: requested, requestedEncryption: requested,
+          negotiatedEncryption: 'on', tlsError: 'cert_failed',
+          instance: parsed.instance, mars: parsed.mars, fedauthrequired: parsed.fedauthrequired,
+        }));
+        malformed(session, 'tls_cert_failed');
+        return;
+      }
+      session.negotiatedEncryption = wantsTls ? 'on' : 'notsup';
       emitTo(baseEvent(session, 'tds_prelogin', {
-        version: parsed.version, encryption: parsed.encryption,
+        version: parsed.version, encryption: requested, requestedEncryption: requested,
+        negotiatedEncryption: session.negotiatedEncryption,
         instance: parsed.instance, mars: parsed.mars, fedauthrequired: parsed.fedauthrequired,
       }));
-      send(session, 0x04, buildPreLoginResponse(identity));
+      if (wantsTls) {
+        session.tlsPending = true;
+        send(session, 0x04, buildPreLoginResponse(identity, { encryptionByte: ENC_ON, certDer: tlsCertDer }));
+        armTlsHandshakeTimeout(session);
+      } else {
+        // OFF / NOT_SUP / absent: plaintext path, byte-identical to v1.
+        send(session, 0x04, buildPreLoginResponse(identity));
+      }
+      // Resume parsing bytes pipelined behind this PreLogin (a ClientHello
+      // on the TLS path, the next TDS packet on the plain path).
+      pump(session);
     }
 
     async function handleLogin(session, payload) {
@@ -803,6 +1144,12 @@ const descriptor = {
       if (session.closed) return;
       session.messages++;
       if (session.messages > maxMessages || Date.now() - session.startedAt > maxSessionMs) { endSession(session, 'limit'); return; }
+      // After an ENCRYPT_ON reply, plaintext TDS messages are a downgrade
+      // attempt: close + event instead of capturing a plaintext login.
+      if (session.negotiatedEncryption === 'on' && !session.tlsActive) {
+        malformed(session, 'tls_expected');
+        return;
+      }
       if (type === 0x12) return handlePreLogin(session, payload);
       if (type === 0x10) return handleLogin(session, payload);
       if (type === 0x01) { if (!session.authed) return unauthenticated(session); return handleBatch(session, payload); }
@@ -825,6 +1172,17 @@ const descriptor = {
     function pump(session) {
       while (!session.closed && !session.socket.destroyed) {
         const buf = session.buf;
+        if (session.tlsUpgrading) return; // ClientHello is inside TLSSocket now
+        if (session.tlsPending && !session.tlsActive) {
+          if (buf.length === 0) return;
+          if (buf[0] !== 0x16 || (buf.length >= 2 && buf[1] !== 0x03)) {
+            tlsHandshakeFailed(session);
+            return;
+          }
+          if (buf.length < 2) return; // fragmented ClientHello prefix; wait for more
+          startTlsUpgrade(session).catch(() => tlsHandshakeFailed(session));
+          return;
+        }
         if (!session.firstSeen && buf.length >= 2 && buf[0] === 0x16 && buf[1] === 0x03) {
           emitTo(baseEvent(session, 'tds_prelogin', { kind: 'tls_first' }));
           emitTo(baseEvent(session, 'tds_malformed', { reason: 'tls_first' }));
@@ -861,6 +1219,9 @@ const descriptor = {
           .then(() => handleMessage(session, msgType, payload))
           .catch(() => { if (!session.closed) endSession(session, 'error'); });
         try { if (typeof ctx.registerInflight === 'function') ctx.registerInflight(session.queue); } catch { /* ignore */ }
+        // Pause after PreLogin: the handler decides plain vs TLS and
+        // re-pumps, so pipelined bytes are never framed the wrong way.
+        if (msgType === 0x12) return;
       }
     }
 
@@ -879,10 +1240,14 @@ const descriptor = {
       if (!sid) { try { sid = W.hex(8, 'sid', ckey); } catch { sid = '00000000'; } }
       const counter = connCounter++;
       const session = {
-        socket, sid: String(sid), ip, clientKey: ckey, counter,
+        socket, rawSocket: socket, tlsSocket: null,
+        sid: String(sid), ip, clientKey: ckey, counter,
         buf: Buffer.alloc(0), messageParts: [], messageBytes: 0, messageType: 0,
         queue: Promise.resolve(), closed: false, finalized: false,
         firstSeen: false, authed: false,
+        requestedEncryption: null, negotiatedEncryption: null,
+        tlsPending: false, tlsActive: false, tlsFailed: false, tlsUpgrading: false,
+        handshakeTimer: null, onRawData: null, onEnd: null, onError: null, onClose: null,
         rawUser: '', user: '', domain: '', sessionDb: identity.defaultDatabase,
         requestedDatabase: '', language: 'us_english',
         packetSize: DEFAULT_PACKET, spid: 0,
@@ -893,15 +1258,21 @@ const descriptor = {
       if (sessions.size >= maxConns) { try { socket.destroy(); } catch { } return; }
       sessions.add(session);
       armTimeout(session);
-      socket.on('data', (chunk) => {
+      // Named handlers so the TLS upgrade can detach the plaintext reader
+      // from the raw socket and re-attach the same logic to the TLSSocket.
+      session.onRawData = (chunk) => {
         session.bytesIn += chunk.length;
         session.buf = session.buf.length ? Buffer.concat([session.buf, chunk]) : chunk;
         if (session.buf.length > MAX_BUFFER) { malformed(session, 'oversize'); return; }
         try { pump(session); } catch { endSession(session, 'error'); }
-      });
-      socket.on('end', () => { if (!session.closed) { session.closed = true; finalize(session, 'eof'); } sessions.delete(session); try { socket.destroy(); } catch { } });
-      socket.on('error', () => { if (!session.closed) { session.closed = true; } finalize(session, session.endReason || 'eof'); });
-      socket.on('close', () => { sessions.delete(session); if (!session.closed) session.closed = true; finalize(session, session.endReason || 'eof'); });
+      };
+      session.onEnd = () => { if (!session.closed) { session.closed = true; finalize(session, 'eof'); } sessions.delete(session); clearHandshakeTimer(session); try { session.socket.destroy(); } catch { } };
+      session.onError = () => { if (!session.closed) { session.closed = true; } finalize(session, session.endReason || 'eof'); };
+      session.onClose = () => { sessions.delete(session); clearHandshakeTimer(session); if (!session.closed) session.closed = true; finalize(session, session.endReason || 'eof'); };
+      socket.on('data', session.onRawData);
+      socket.on('end', session.onEnd);
+      socket.on('error', session.onError);
+      socket.on('close', session.onClose);
     });
     server.on('error', () => { /* listen errors surface via the listen promise below */ });
 
@@ -924,6 +1295,7 @@ const descriptor = {
         if (timer) clearTimeout(timer);
         for (const s of [...sessions]) {
           s.closed = true;
+          clearHandshakeTimer(s);
           try { s.socket.destroy(); } catch { }
           finalize(s, s.endReason || 'server-close');
         }

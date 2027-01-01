@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
+import tls from 'node:tls';
+import { X509Certificate } from 'node:crypto';
 import tds from '../src/net/tds.js';
 import { makeSeed } from '../src/seed.js';
 import { makeWorld } from '../src/world.js';
@@ -237,9 +239,27 @@ class Client {
     this.socket = net.connect(port, '127.0.0.1');
     this.socket.setTimeout(5000, () => this.socket.destroy());
     this.closePromise = new Promise((r) => this.socket.once('close', () => { this.closed = true; r(); }));
-    this.socket.on('data', (d) => { this.buf = Buffer.concat([this.buf, d]); this.pump(); });
+    this._onData = (d) => { this.buf = Buffer.concat([this.buf, d]); this.pump(); };
+    this.socket.on('data', this._onData);
     this.socket.on('error', () => {});
     this.socket.on('close', () => this.pump());
+  }
+  // Wrap the live socket as a TLS client (validation off: self-signed cert),
+  // then keep feeding decrypted bytes into the same TDS framing reader.
+  async wrapTls() {
+    const raw = this.socket;
+    raw.off('data', this._onData);
+    const tlsSock = tls.connect({ socket: raw, rejectUnauthorized: false });
+    this.socket = tlsSock;
+    tlsSock.on('error', () => {});
+    tlsSock.on('close', () => this.pump());
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('client TLS handshake timeout')), 5000);
+      tlsSock.once('secureConnect', () => { clearTimeout(timer); resolve(); });
+      tlsSock.once('error', (e) => { clearTimeout(timer); reject(e); });
+    });
+    tlsSock.on('data', this._onData);
+    return tlsSock;
   }
   pump() { const w = this.waiters.splice(0); for (const r of w) r(); }
   async read(n) {
@@ -326,31 +346,115 @@ test('descriptor shape and closeFn contract', async () => {
   await close(); // idempotent
 });
 
-test('PreLogin always replies ENCRYPT_NOT_SUP, VERSION first, event captured', async () => {
+test('PreLogin OFF/NOT_SUP replies ENCRYPT_NOT_SUP, VERSION first, event captured', async () => {
+  await withTds({}, async ({ port, events }) => {
+    // Client bytes per spec §2: OFF=0x00, NOT_SUP=0x02. Both keep the plain
+    // v1 path byte-identical (no cert option); ON/REQ are covered below.
+    for (const req of [0x00, 0x02]) {
+      const c = new Client(port);
+      const { packets, options } = await prelogin(c, { encryption: req, instance: 'SQLEXPRESS', mars: 1 });
+      assert.equal(packets.length, 1);
+      assert.equal(packets[0].type, 0x04);
+      assert.equal(packets[0].spid, 0);
+      assert.equal(options[0].token, 0x00, 'VERSION first');
+      assert.ok([14, 15, 16].includes(options[0].data[0]), 'seed-picked SQL major');
+      assert.equal(options[0].data[1], 0);
+      const enc = options.find((o) => o.token === 0x01);
+      assert.equal(enc.data[0], 0x02, `ENCRYPT_NOT_SUP for client request 0x${req.toString(16)}`);
+      assert.equal(options.find((o) => o.token === 0x08), undefined, 'no cert blob on the plain path');
+      const inst = options.find((o) => o.token === 0x02);
+      assert.equal(inst.length, 1); assert.equal(inst.data[0], 0x00);
+      const thread = options.find((o) => o.token === 0x03);
+      assert.equal(thread.length, 0);
+      const mars = options.find((o) => o.token === 0x04);
+      assert.equal(mars.data[0], 0x00);
+      const ev = events.filter((e) => e.type === 'tds_prelogin').at(-1);
+      assert.ok(ev);
+      assert.equal(ev.version, '15.0.2000.5');
+      assert.equal(ev.encryption, req);
+      assert.equal(ev.negotiatedEncryption, 'notsup');
+      assert.equal(ev.instance, 'SQLEXPRESS');
+      assert.equal(ev.mars, 1);
+      await c.destroy();
+    }
+  });
+});
+
+test('ON/REQ clients: ENCRYPT_ON + cert, Login7 and batch inside TLS', async () => {
+  await withTds({}, async ({ port, events, world }) => {
+    // World decoy credential is always accepted, so one handshake per request.
+    const credPw = world.cred('db', '0123abcd');
+    assert.ok(typeof credPw === 'string' && credPw.length > 4);
+    let firstCert = null, firstFingerprint = null;
+    for (const req of [0x03, 0x01]) { // REQ, then ON
+      const c = new Client(port);
+      const { packets, options } = await prelogin(c, { encryption: req });
+      assert.equal(packets.length, 1);
+      assert.equal(packets[0].type, 0x04);
+      assert.equal(options[0].token, 0x00, 'VERSION first');
+      const enc = options.find((o) => o.token === 0x01);
+      assert.equal(enc.data[0], 0x01, `ENCRYPT_ON for client request 0x${req.toString(16)}`);
+      const cert = options.find((o) => o.token === 0x08);
+      assert.ok(cert && cert.length > 0, 'cert blob present in PreLogin');
+      assert.equal(cert.data[0], 0x30, 'cert blob is DER (SEQUENCE)');
+      const x509 = new X509Certificate(Buffer.from(cert.data));
+      assert.match(x509.subject, /CN=/, 'cert CN from world host');
+      if (!firstCert) { firstCert = Buffer.from(cert.data); firstFingerprint = x509.fingerprint256; }
+      else {
+        assert.ok(cert.data.equals(firstCert), 'same cert within one listener run');
+        assert.equal(x509.fingerprint256, firstFingerprint);
+      }
+      const preEv = events.filter((e) => e.type === 'tds_prelogin').at(-1);
+      assert.equal(preEv.encryption, req);
+      assert.equal(preEv.negotiatedEncryption, 'on');
+      await c.wrapTls();
+      c.send(buildLogin7({ user: 'tlsalice', password: credPw, database: 'master' }));
+      const res = await c.readMessage();
+      assert.deepEqual(kindsOf(res.tokens), ['LOGINACK', 'ENVCHANGE', 'ENVCHANGE', 'ENVCHANGE', 'ENVCHANGE', 'DONE']);
+      const loginEv = events.filter((e) => e.type === 'tds_login').at(-1);
+      assert.ok(loginEv);
+      assert.equal(loginEv.user, 'tlsalice');
+      assert.equal(loginEv.result, 'accept');
+      assert.equal(loginEv.negotiatedEncryption, 'on');
+      assert.equal(loginEv.passwordLen, credPw.length);
+      assert.equal(typeof loginEv.passwordMark, 'string');
+      assert.ok(loginEv.passwordMark.length > 0);
+      assert.ok(events.some((e) => e.type === 'tds_tls' && e.negotiatedEncryption === 'on'), 'tls handshake event');
+      // Batch inside the same TLS session.
+      const q = await query(c, 'SELECT 1');
+      assert.deepEqual(rowsOf(q.tokens), [[1]]);
+      await c.destroy();
+    }
+    // Same secret across restarts -> identical cert blob and fingerprint.
+    await withTds({}, async ({ port: port2 }) => {
+      const c2 = new Client(port2);
+      const pre2 = await prelogin(c2, { encryption: 0x03 });
+      const cert2 = pre2.options.find((o) => o.token === 0x08);
+      assert.ok(cert2 && cert2.length > 0);
+      assert.ok(cert2.data.equals(firstCert), 'cert deterministic across restarts');
+      assert.equal(new X509Certificate(Buffer.from(cert2.data)).fingerprint256, firstFingerprint);
+      await c2.destroy();
+    });
+  });
+});
+
+test('ON client sending garbage instead of ClientHello: close + event, listener alive', async () => {
   await withTds({}, async ({ port, events }) => {
     const c = new Client(port);
-    const { packets, options } = await prelogin(c, { encryption: 0x01, instance: 'SQLEXPRESS', mars: 1 });
-    assert.equal(packets.length, 1);
-    assert.equal(packets[0].type, 0x04);
-    assert.equal(packets[0].spid, 0);
-    assert.equal(options[0].token, 0x00, 'VERSION first');
-    assert.ok([14, 15, 16].includes(options[0].data[0]), 'seed-picked SQL major');
-    assert.equal(options[0].data[1], 0);
-    const enc = options.find((o) => o.token === 0x01);
-    assert.equal(enc.data[0], 0x02, 'ENCRYPT_NOT_SUP even when client asked ON');
-    const inst = options.find((o) => o.token === 0x02);
-    assert.equal(inst.length, 1); assert.equal(inst.data[0], 0x00);
-    const thread = options.find((o) => o.token === 0x03);
-    assert.equal(thread.length, 0);
-    const mars = options.find((o) => o.token === 0x04);
-    assert.equal(mars.data[0], 0x00);
-    const ev = events.find((e) => e.type === 'tds_prelogin');
-    assert.ok(ev);
-    assert.equal(ev.version, '15.0.2000.5');
-    assert.equal(ev.encryption, 0x01);
-    assert.equal(ev.instance, 'SQLEXPRESS');
-    assert.equal(ev.mars, 1);
-    await c.destroy();
+    const { options } = await prelogin(c, { encryption: 0x03 });
+    assert.equal(options.find((o) => o.token === 0x01).data[0], 0x01, 'ENCRYPT_ON');
+    const t0 = Date.now();
+    c.send(Buffer.from('this is not a TLS ClientHello at all......'));
+    await c.closePromise;
+    assert.ok(Date.now() - t0 < 4000, 'closed promptly, no hang');
+    assert.ok(
+      events.some((e) => e.type === 'tds_malformed' && e.reason === 'tls_handshake_failed' && e.negotiatedEncryption === 'on'),
+      'tls_handshake_failed event recorded',
+    );
+    assert.ok(!events.some((e) => e.type === 'tds_login'), 'no login captured from the garbage session');
+    // Listener still alive on the plain path.
+    const { c: c2 } = await findAccept(port, { user: 'alice' });
+    await c2.destroy();
   });
 });
 
