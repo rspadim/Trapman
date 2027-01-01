@@ -1089,4 +1089,4 @@ const smtp = {
 };
 
 export default smtp;
-export { smtp };
+export { smtp, buildTlsMaterial };

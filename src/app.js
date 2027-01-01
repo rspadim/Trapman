@@ -15,7 +15,7 @@ const plainIp = (ip) => String(ip || '').replace(/^::ffff:/, '');
 import ssh from './net/ssh.js';
 import telnet from './net/telnet.js';
 import dns from './net/dns.js';
-import smtp from './net/smtp.js';
+import smtp, { buildTlsMaterial } from './net/smtp.js';
 import pop3 from './net/pop3.js';
 import imap from './net/imap.js';
 import smb from './net/smb.js';
@@ -70,8 +70,9 @@ export async function startApp(cfg, secret, { persist = true } = {}) {
   // Net listeners share the one world/telemetry/capture (sid, censor marks and
   // log shape match HTTP), so a visitor is one session across protocols.
   const censor = makeCensor(world);
+  // No generic tarpit.delay: modules probe it first and would lose their
+  // own label-specific ranges (auth failures are meant to take seconds).
   const tarpit = {
-    delay: async () => { if (cfg.delayMs > 0) await new Promise((r) => setTimeout(r, 15 + Math.random() * cfg.delayMs)); },
     // Dual signature: listeners probe after(ms, fn) or after(fn, ms); accept both.
     after: (a, b) => new Promise((r) => {
       const [ms, fn] = typeof a === 'function' ? [b, a] : [a, b];
@@ -85,8 +86,14 @@ export async function startApp(cfg, secret, { persist = true } = {}) {
     try { netStats.observe(e); } catch { /* stats never break a listener */ }
     telemetry.record(e);
   };
+  const mailTls = (() => {
+    try {
+      const epochMs = Number.isFinite(world.epoch) ? world.epoch : (Date.parse(cfg.epoch || '') || Date.now());
+      return buildTlsMaterial(world, `mail.${cfg.domain}`, cfg.company, epochMs);
+    } catch { return null; }
+  })();
   const ctxFor = (name) => ({
-    cfg, config: cfg, name, world, seed: makeSeed(secret), censor, telemetry, capture,
+    cfg, config: cfg, name, world, seed: makeSeed(secret), censor, telemetry, capture, tlsMaterial: mailTls,
     delayMs: cfg.delayMs, idleMs: cfg.net?.idleMs,
     events: { emit: emitFor(name), record: emitFor(name) }, emit: emitFor(name),
     sidFor: (ip) => world.hex(8, 'sid', clientKey(plainIp(ip))),

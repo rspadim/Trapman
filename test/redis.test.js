@@ -370,7 +370,8 @@ test('RESP3: HELLO map, HGETALL map, SMEMBERS set, null underscore', async () =>
     // Downgrade back to RESP2.
     const hello2 = await c.cmd('HELLO', '2');
     assert.equal(hello2.type, 'array');
-    assert.equal(hello2.value.length, 7);
+    assert.equal(hello2.value.length, 14);
+    assert.equal(bulkStr(hello2.value[0]), 'server');
     c.close();
   });
 });

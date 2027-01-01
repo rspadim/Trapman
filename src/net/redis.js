@@ -756,7 +756,7 @@ export const redisListener = {
     const PERSONA = {
       version: wPick(['7.2.4', '7.2.3', '7.0.15'], 'redis', 'version'),
       gcc: wPick(['12.2.0', '11.4.0', '13.2.0'], 'redis', 'gcc'),
-      os: `Linux ${wPick(['6.1', '6.5', '6.8'], 'redis', 'os')}.0-${100 + wInt(900, 'redis', 'os-build')}-generic x86_64`,
+      os: `Linux ${wPick(['4.15.0-20-generic', '5.4.0-42-generic', '5.15.0-91-generic', '6.1.0-18-amd64', '4.19.0-16-amd64'], 'kernel-persona')} x86_64`,
       buildId: wHex(16, 'redis', 'build-id'),
       pid: 1000 + wInt(60000, 'redis', 'pid'),
       replid: wHex(40, 'redis', 'replid'),
@@ -1424,7 +1424,7 @@ export const redisListener = {
         [bulkNode('role'), bulkNode('master')],
         [bulkNode('modules'), version === 3 ? setNode([]) : arrNode([])],
       ];
-      return R(version === 3 ? mapNode(pairs) : arrNode(pairs.map(([, v]) => v)));
+      return R(version === 3 ? mapNode(pairs) : arrNode(pairs.flat()));
     };
     const clientHelpText = [
       'CLIENT <subcommand> [arg ...]',

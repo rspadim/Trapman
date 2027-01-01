@@ -403,7 +403,7 @@ export const pop3 = {
         if (sasl.type === 'login-user') {
           const user = decode(line);
           sasl = { type: 'login-pass', user };
-          reply('AUTH', '334 UGFzc3dvcmQ6\r\n', { cmd: 'AUTH LOGIN', status: 200, user: normalizeLogin(user) || undefined });
+          reply('AUTH', '+ UGFzc3dvcmQ6\r\n', { cmd: 'AUTH LOGIN', status: 200, user: normalizeLogin(user) || undefined });
           return;
         }
         if (sasl.type === 'login-pass') {
@@ -484,17 +484,17 @@ export const pop3 = {
                 await handleSaslLine(initial);
               } else {
                 sasl = { type: 'plain' };
-                reply('AUTH', '334 \r\n', { cmd: 'AUTH PLAIN', status: 200 });
+                reply('AUTH', '+ \r\n', { cmd: 'AUTH PLAIN', status: 200 });
               }
               return;
             }
             if (mech === 'LOGIN') {
               if (initial !== null) {
                 sasl = { type: 'login-pass', user: Buffer.from(initial, 'base64').toString('utf8') };
-                reply('AUTH', '334 UGFzc3dvcmQ6\r\n', { cmd: 'AUTH LOGIN', status: 200 });
+                reply('AUTH', '+ UGFzc3dvcmQ6\r\n', { cmd: 'AUTH LOGIN', status: 200 });
               } else {
                 sasl = { type: 'login-user' };
-                reply('AUTH', '334 VXNlcm5hbWU6\r\n', { cmd: 'AUTH LOGIN', status: 200 });
+                reply('AUTH', '+ VXNlcm5hbWU6\r\n', { cmd: 'AUTH LOGIN', status: 200 });
               }
               return;
             }

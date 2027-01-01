@@ -433,12 +433,10 @@ test('auth: caching fast-path ok, events carry HMAC mark not raw scramble, captu
   assert.equal(cap.attrs.custom_key, 'kept-in-capture-only');
 });
 
-test('auth: caching denied -> 0x01 0x03 then ERR 1045 (28000, using password: YES), close', async (t) => {
+test('auth: caching denied -> ERR 1045 directly (28000, using password: YES), no AuthMoreData, close', async (t) => {
   const { port, events } = await startServer(t);
   const { client, info } = await connectClient(port);
   client.send(buildAuthResponse({ user: 'root', scramble: cachingScramble('wrongpass', info.salt) }), 1);
-  const md = await client.readPacket();
-  assert.deepEqual([...md.payload], [0x01, 0x03]);
   const errPkt = await client.readPacket();
   assert.equal(errPkt.payload[0], 0xff);
   const err = parseErr(errPkt.payload);
@@ -464,6 +462,23 @@ test('auth: native direct ok (20-byte scramble, OK without AuthMoreData)', async
   assert.equal(authEv.result, 'ok');
   assert.equal(authEv.plugin, 'mysql_native_password');
   assert.equal(authEv.switchUsed, false);
+});
+
+test('auth: dummy_fallback_auth empty response switches to mysql_native_password', async (t) => {
+  const { port, events } = await startServer(t);
+  const { client, info } = await connectClient(port);
+  client.send(buildAuthResponse({ user: 'alice', scramble: Buffer.alloc(0), plugin: 'dummy_fallback_auth' }), 1);
+  const sw = await client.readPacket();
+  assert.equal(sw.payload[0], 0xfe);
+  const nul = sw.payload.indexOf(0, 1);
+  assert.equal(sw.payload.toString('utf8', 1, nul), 'mysql_native_password');
+  client.send(nativeScramble('alicepw456', info.salt), 3);
+  const okPkt = await client.readPacket();
+  assert.equal(okPkt.payload[0], 0x00);
+  t.after(() => client.destroy());
+  const authEv = events.find((e) => e.event === 'mysql.auth');
+  assert.equal(authEv.result, 'ok');
+  assert.equal(authEv.switchUsed, true);
 });
 
 test('auth: AuthSwitchRequest to mysql_native_password reuses handshake salt', async (t) => {
@@ -513,8 +528,6 @@ test('auth: unknown user denied; empty password variants use NO and skip fast pa
   {
     const { client, info } = await connectClient(port);
     client.send(buildAuthResponse({ user: 'nosuch', scramble: cachingScramble('whatever', info.salt) }), 1);
-    const md = await client.readPacket();
-    assert.deepEqual([...md.payload], [0x01, 0x03]);
     const err = parseErr((await client.readPacket()).payload);
     assert.equal(err.code, 1045);
     assert.match(err.message, /using password: YES/);

@@ -292,13 +292,13 @@ test('AUTH PLAIN (initial and continuation) and AUTH LOGIN', async (t) => {
 
   const c2 = await connectClient(port);
   t.after(() => c2.destroy());
-  assert.match(await c2.cmd('AUTH PLAIN'), /^334 /);
+  assert.match(await c2.cmd('AUTH PLAIN'), /^\+/);
   assert.equal(await c2.cmd(b64(plain)), '+OK Logged in.');
 
   const c3 = await connectClient(port);
   t.after(() => c3.destroy());
-  assert.equal(await c3.cmd('AUTH LOGIN'), '334 VXNlcm5hbWU6');
-  assert.equal(await c3.cmd(b64(login)), '334 UGFzc3dvcmQ6');
+  assert.equal(await c3.cmd('AUTH LOGIN'), '+ VXNlcm5hbWU6');
+  assert.equal(await c3.cmd(b64(login)), '+ UGFzc3dvcmQ6');
   assert.equal(await c3.cmd(b64(pw)), '+OK Logged in.');
   assert.ok(lastEvent((e) => e.method === 'AUTH' && e.authOk && e.user === login));
 

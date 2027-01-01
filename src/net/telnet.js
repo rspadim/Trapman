@@ -123,7 +123,7 @@ export default {
     const machineRaw = call(world.hostName, 'srv');
     const machine = (typeof machineRaw === 'string' && machineRaw.trim() ? machineRaw.trim() : `srv.${base}`).replace(/\.$/, '');
     const short = machine.split('.')[0] || 'srv';
-    const version = pickVal(VERSIONS, 'telnet', 'banner');
+    const version = pickVal(VERSIONS, 'kernel-persona');
     const company = typeof world.company === 'string' && world.company ? world.company
       : (typeof cfg.company === 'string' ? cfg.company : '');
     const epochMs = Number.isFinite(world.epoch) ? world.epoch

@@ -5,7 +5,7 @@
 // ever opens an outbound connection.
 import { createServer } from 'node:net';
 import { TLSSocket } from 'node:tls';
-import { createHash, createPrivateKey, createECDH, createSign, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, createPrivateKey, createECDH, randomBytes, timingSafeEqual } from 'node:crypto';
 import { makeMailStore, decoyPw as mailDecoyPw } from '../mailstore.js';
 
 const NAME = 'imap';
@@ -90,6 +90,48 @@ function pem(label, der) {
   const b64 = der.toString('base64').match(/.{1,64}/g).join('\n');
   return `-----BEGIN ${label}-----\n${b64}\n-----END ${label}-----\n`;
 }
+// RFC 6979 deterministic ECDSA (P-256/SHA-256), same construction as smtp.js:
+// OpenSSL's randomised signer would change the cert fingerprint every restart.
+function modInv(a, m) {
+  let [oldR, r] = [((a % m) + m) % m, m], [oldS, s] = [1n, 0n];
+  while (r !== 0n) {
+    const q = oldR / r;
+    [oldR, r] = [r, oldR - q * r];
+    [oldS, s] = [s, oldS - q * s];
+  }
+  return ((oldS % m) + m) % m;
+}
+function ecdsaSignDeterministic(privBytes, order, msgBytes) {
+  const h1 = createHash('sha256').update(msgBytes).digest();
+  const z = BigInt('0x' + h1.toString('hex')) % order;
+  const hOct = Buffer.from(z.toString(16).padStart(64, '0'), 'hex');
+  const hmac = (key, data) => createHmac('sha256', key).update(data).digest();
+  let V = Buffer.alloc(32, 1), K = Buffer.alloc(32, 0);
+  K = hmac(K, Buffer.concat([V, Buffer.from([0]), privBytes, hOct]));
+  V = hmac(K, V);
+  K = hmac(K, Buffer.concat([V, Buffer.from([1]), privBytes, hOct]));
+  V = hmac(K, V);
+  const x = BigInt('0x' + Buffer.from(privBytes).toString('hex'));
+  for (;;) {
+    let T = Buffer.alloc(0);
+    while (T.length < 32) { V = hmac(K, V); T = Buffer.concat([T, V]); }
+    const kBuf = T.subarray(0, 32), k = BigInt('0x' + kBuf.toString('hex'));
+    if (k >= 1n && k < order) {
+      const ecdh = createECDH('prime256v1');
+      ecdh.setPrivateKey(Buffer.from(kBuf));
+      const point = ecdh.getPublicKey(null, 'uncompressed');
+      const rBuf = point.subarray(1, 33), r = BigInt('0x' + rBuf.toString('hex')) % order;
+      const s = (modInv(k, order) * ((z + r * x) % order)) % order;
+      if (r !== 0n && s !== 0n) {
+        const sBuf = Buffer.from(s.toString(16).padStart(64, '0'), 'hex');
+        return derSeq(derInt(rBuf), derInt(sBuf));
+      }
+    }
+    K = hmac(K, Buffer.concat([V, Buffer.from([0])]));
+    V = hmac(K, V);
+  }
+}
+
 function buildTls(world, mailHost, company, epochMs) {
   if (!world?.hex) throw new Error('world.hex required for deterministic TLS key');
   const ORDER = BigInt('0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551');
@@ -110,15 +152,17 @@ function buildTls(world, mailHost, company, epochMs) {
   );
   const ski = createHash('sha1').update(pub).digest();
   const ext = (oidNums, valueDer, critical = false) => derSeq(derOid(oidNums), ...(critical ? [tlv(0x01, Buffer.from([0xff]))] : []), derOctet(valueDer));
+  // Extension order and serial length match smtp.js exactly, so the mail
+  // services present the SAME certificate (stable fingerprint) on this host.
   const exts = derSeq(
     ext([2, 5, 29, 19], derSeq(), true),
-    ext([2, 5, 29, 17], derSeq(tlv(0x82, Buffer.from(mailHost, 'ascii')))),
     ext([2, 5, 29, 15], derBit(Buffer.from([0x80]), 7), true),
     ext([2, 5, 29, 37], derSeq(derOid([1, 3, 6, 1, 5, 5, 7, 3, 1]))),
+    ext([2, 5, 29, 17], derSeq(tlv(0x82, Buffer.from(mailHost, 'ascii')))),
     ext([2, 5, 29, 14], derOctet(ski)),
     ext([2, 5, 29, 35], derSeq(tlv(0x80, ski))),
   );
-  const serial = Buffer.from(world.hex(16, 'tls-serial', 'mail') || '01', 'hex');
+  const serial = Buffer.from(world.hex(32, 'tls-serial', 'mail') || '01', 'hex');
   const tbs = derSeq(
     derExplicit(0, derInt(Buffer.from([2]))),
     derInt(serial),
@@ -129,9 +173,7 @@ function buildTls(world, mailHost, company, epochMs) {
     spki,
     derExplicit(3, exts),
   );
-  const signer = createSign('SHA256');
-  signer.update(tbs); signer.end();
-  const sig = signer.sign(priv);
+  const sig = ecdsaSignDeterministic(dBuf, ORDER, tbs);
   const cert = pem('CERTIFICATE', derSeq(tbs, sigAlg, derBit(sig)));
   return { key, cert };
 }

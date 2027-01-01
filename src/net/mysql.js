@@ -2286,7 +2286,7 @@ async function start(ctx = {}) {
       }
       if (!account && offered.length > 0) result = 'unknown-user';
       emitAuth({ pluginUsed, switched, offeredLen: offered.length, result, authOk });
-      if (pluginUsed === 'caching_sha2_password' && offered.length > 0) {
+      if (pluginUsed === 'caching_sha2_password' && offered.length > 0 && authOk) {
         sendPayload(session, Buffer.from([0x01, 0x03]));
       }
       await authTarpitSleep();
@@ -2315,7 +2315,12 @@ async function start(ctx = {}) {
     async function initialAuth(info, account) {
       const len = info.scramble.length;
       const named = info.pluginName || '';
-      if (len === 0) { await verifyAndFinish(info, account, account?.plugin || 'caching_sha2_password', false); return; }
+      if (len === 0) {
+        // MariaDB clients that cannot do caching_sha2 send an empty response
+        // with plugin dummy_fallback_auth and expect an AuthSwitchRequest.
+        if (named === 'dummy_fallback_auth') { requestSwitch('mysql_native_password', info, account); return; }
+        await verifyAndFinish(info, account, account?.plugin || 'caching_sha2_password', false); return;
+      }
       if (account) {
         if (account.plugin === 'mysql_native_password') {
           if (len === 20 || named === 'mysql_native_password') { await verifyAndFinish(info, account, 'mysql_native_password', false); return; }

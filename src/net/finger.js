@@ -100,7 +100,7 @@ const finger = {
     const base = clean(String(world.base || cfg.domain || ctx.domain || 'example.local').replace(/:\d+$/, '').replace(/\.$/, '').toLowerCase(), 80) || 'example.local';
     const machineRaw = clean(call(typeof world.hostName === 'function' ? world.hostName.bind(world) : null, 'srv'), 120);
     const machine = (machineRaw || `srv.${base}`).replace(/\.$/, '');
-    const version = pickVal(VERSIONS, 'banner', 'finger');
+    const version = pickVal(VERSIONS, 'kernel-persona');
     const epochMs = Number.isFinite(world.epoch) ? world.epoch
       : (Date.parse(cfg.epoch || '') || Date.UTC(2026, 11, 20));
     const pad2 = (n) => String(n).padStart(2, '0');
