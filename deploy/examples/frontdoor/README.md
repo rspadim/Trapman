@@ -21,9 +21,12 @@ Per-protocol routing examples — which mode each listener should use
 (reverse HTTP, stream passthrough, or direct publish) with copy-paste
 snippets and client checks: [`protocols.md`](protocols.md).
 
-Worked example with a real monitoring stack behind the door:
+Worked examples, both kept:
 [`zabbix/`](zabbix/README.md) — disposable Zabbix (pinned versions)
-as the protected service, honeypot as everything else.
+as the protected service, honeypot as everything else; and
+[`mitm-https/`](mitm-https/README.md) — the same decoy idea for
+HTTPS catch-all SNI via mitmproxy (lab variant; for owned domains
+the plain nginx reverse proxy above is the recommended shape).
 
 Prefer generating the bundle from a routing spec instead of editing
 this example by hand? [`tools/honeypot-proxy/`](../../../tools/honeypot-proxy/README.md)
