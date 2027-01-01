@@ -43,7 +43,12 @@ test('render is byte-identical for same (world, slug, sid), sid-sensitive on tok
   for (const d of a.docs()) {
     assert.equal(a.render(d.slug, 'abcd1234'), b.render(d.slug, 'abcd1234'), `${d.slug} across worlds`);
     assert.equal(a.render(d.slug, 'abcd1234'), a.render(d.slug, 'abcd1234'), `${d.slug} repeat`);
-    assert.ok(a.render(d.slug, 'abcd1234').startsWith(`${d.title}\n`), `${d.slug} title line`);
+    // First line is the filled title: no raw {{slot}} may leak (listing
+    // titles fill with sid '', renders with the session sid, so slot values
+    // can differ between the two — the text around them cannot).
+    const firstLine = a.render(d.slug, 'abcd1234').split('\n')[0];
+    assert.ok(!firstLine.includes('{{') && !firstLine.includes('}}'), `${d.slug} title line has no raw slot`);
+    assert.ok(!d.title.includes('{{'), `${d.slug} catalogue title has no raw slot`);
     assert.ok(a.render(d.slug, 'abcd1234').endsWith('\n'), `${d.slug} trailing newline`);
   }
   const tokenDoc = a.docs().find((d) => d.kind === 'token') ?? a.docs().find((d) => d.slug === 'wg-access');
@@ -283,7 +288,9 @@ test('default construction loads the promoted src/content/world-corpus.json', ()
   assert.deepEqual(store.docs().find((d) => d.slug === 'grant-cycle-handover'),
     { slug: 'grant-cycle-handover', title: 'Q3 small-grant cycle handover and the old ledger export', kind: 'letter' });
   assert.equal(store.docs().find((d) => d.slug === 'legacy-grant-ledger-note')?.kind, 'bait');
-  assert.equal(store.titleOf('volunteer-onboarding-batch'), 'Onboarding batch {{batch_id}}: mentor sign-offs and training notes');
+  const onboardingTitle = store.titleOf('volunteer-onboarding-batch');
+  assert.match(onboardingTitle, /^Onboarding batch [0-9a-f]+: mentor sign-offs and training notes$/);
+  assert.ok(!onboardingTitle.includes('{{'), 'catalogue titles never leak raw slots');
 
   const letter = store.render('grant-cycle-handover', 'abcd1234');
   assert.equal(letter, store.render('grant-cycle-handover', 'abcd1234'), 'promoted letter deterministic');
@@ -292,8 +299,8 @@ test('default construction loads the promoted src/content/world-corpus.json', ()
   assert.ok(tokenOf(letter), 'promoted letter carries a per-session token');
 
   const onboarding = store.render('volunteer-onboarding-batch', 'abcd1234');
-  const onboardingBody = onboarding.slice(onboarding.indexOf('\n\n'));
-  assert.ok(!onboardingBody.includes('{{'), 'promoted letter body slots filled (title is raw subject)');
+  assert.ok(!onboarding.includes('{{'), 'promoted letter title and body slots filled');
+  assert.match(onboarding.split('\n')[0], /^Onboarding batch [0-9a-f]+: mentor sign-offs and training notes$/);
 
   const bait = store.render('legacy-grant-ledger-note', 'abcd1234');
   assert.ok(bait.startsWith('Legacy grant ledger handover (retired)\n'));

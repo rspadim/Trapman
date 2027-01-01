@@ -113,11 +113,22 @@ const ftp = {
     const contentStore = contentStoreOn
       ? makeContentStore((ctx.world && typeof ctx.world === 'object' && (ctx.world.hex || ctx.world.person || ctx.world.int)) ? ctx.world : W, { cfg })
       : null;
-    const effectiveSize = (e, sid) => {
-      if (contentStore && e && e.docSlug) {
-        try { return Buffer.byteLength(contentStore.render(e.docSlug, sid), 'utf8'); } catch { /* fall through */ }
+    // Size of the bytes RETR would send in the session's transfer type:
+    // TYPE A converts LF to CRLF on the wire, so SIZE/MLST must report the
+    // converted length there, not the LF length.
+    const effectiveSize = (e, sid, type) => {
+      if (!e) return 0;
+      if (Buffer.isBuffer(e.bytes)) return e.bytes.length;
+      let text = null;
+      if (contentStore && e.docSlug) {
+        try { text = contentStore.render(e.docSlug, sid); } catch { text = null; }
       }
-      return e ? e.size : 0;
+      if (text === null && typeof e.content === 'string') text = e.content;
+      if (text !== null) {
+        const wire = type === 'A' ? text.replace(/\r\n/g, '\n').replace(/\n/g, '\r\n') : text;
+        return Buffer.byteLength(wire, 'utf8');
+      }
+      return e.size || 0;
     };
     const tarpit = ctx.tarpit || null;
 
@@ -234,6 +245,15 @@ const ftp = {
     addFile('/finance/budget-2024.xlsx', 'restricted', 30).restricted = true;
     addFile('/docs/contacts.txt', contactsText, 30);
     addFile('/docs/notes.txt', notesText, 60).flaky = true;
+    // Flag on: every catalogue document (corpus included) is also listed
+    // under its canonical /docs/<slug>.txt name, the same name HTTP serves,
+    // so the corpus is reachable here and not only via legacy filenames.
+    if (contentStore) {
+      for (const d of contentStore.docs()) {
+        const p = `/docs/${d.slug}.txt`;
+        if (!files.has(p)) addFile(p, '', 30).docSlug = d.slug;
+      }
+    }
     for (const d of dirs.keys()) children.set(d, []);
     const parentOf = (path) => (path === '/' ? '/' : (path.slice(0, path.lastIndexOf('/')) || '/'));
     const baseName = (path) => (path === '/' ? '/' : path.slice(path.lastIndexOf('/') + 1));
@@ -356,8 +376,14 @@ const ftp = {
     // ---- censor / marks: keyed-HMAC marks only, never a raw password ----
     const censor = ctx.censor && typeof ctx.censor === 'object' ? ctx.censor : null;
     const censorText = (s, login = false) => {
-      const v = callW(censor?.text, String(s), login);
-      return typeof v === 'string' ? v : String(s);
+      const str = String(s);
+      // Fail closed: a configured censor that throws (or returns junk) must
+      // not leak the raw string into events — fall back to a hidden mark.
+      if (typeof censor?.text === 'function') {
+        const v = callW(censor.text, str, login);
+        return typeof v === 'string' ? v : markSecret(str);
+      }
+      return str;
     };
     const markSecret = (v) => {
       const m = callW(censor?.mark, String(v));
@@ -596,11 +622,11 @@ const ftp = {
       }
       const listLine = (e) => {
         const kind = e.type === 'dir' ? 'drwxr-xr-x' : '-rw-r--r--';
-        return `${kind} ${e.type === 'dir' ? 2 : 1} ${e.owner} ${e.group} ${String(effectiveSize(e, s.sid)).padStart(6)} ${fmtListDate(e.mtimeMs)} ${e.name}`;
+        return `${kind} ${e.type === 'dir' ? 2 : 1} ${e.owner} ${e.group} ${String(effectiveSize(e, s.sid, s.type)).padStart(6)} ${fmtListDate(e.mtimeMs)} ${e.name}`;
       };
       const mlsdLine = (e) => (e.type === 'dir'
         ? `Type=dir;Modify=${fmtMdtm(e.mtimeMs)};Perm=el; ${e.name}`
-        : `Type=file;Size=${effectiveSize(e, s.sid)};Modify=${fmtMdtm(e.mtimeMs)};Perm=radfl; ${e.name}`);
+        : `Type=file;Size=${effectiveSize(e, s.sid, s.type)};Modify=${fmtMdtm(e.mtimeMs)};Perm=radfl; ${e.name}`);
 
       // ---- passive data channel (inbound only) ----
       const ipv4Of = (v) => {
@@ -797,8 +823,12 @@ const ftp = {
           return;
         }
         if (entry.flaky) {
-          const attempt = (retrAttempts.get(entry.path) || 0) + 1;
-          retrAttempts.set(entry.path, attempt);
+          // Per-session attempt ordinal: one visitor's aborts must not shift
+          // another visitor's outcomes for the same file.
+          const flakyKey = `${s.sid}:${entry.path}`;
+          const attempt = (retrAttempts.get(flakyKey) || 0) + 1;
+          retrAttempts.set(flakyKey, attempt);
+          if (retrAttempts.size > 10000) retrAttempts.delete(retrAttempts.keys().next().value);
           if (intVal(100, 'ftp', 'flaky', entry.path, attempt) < 35) {
             const frac = 20 + intVal(60, 'ftp', 'flaky-frac', entry.path, attempt);
             const partial = wire.subarray(0, Math.floor((wire.length * frac) / 100));
@@ -1100,7 +1130,7 @@ const ftp = {
           if (!arg) { reply('SIZE', 501, '501 SIZE requires an argument.\r\n', { ...myUser, outcome: 'malformed' }); return; }
           const e = lookup(resolvePath(arg));
           if (!e || e.type !== 'file' || isRestricted(e)) reply('SIZE', 550, '550 Could not get file size.\r\n', { ...myUser, arg: eventArg(arg), outcome: 'denied' });
-          else reply('SIZE', 213, `213 ${effectiveSize(e, s.sid)}\r\n`, { ...myUser, arg: eventArg(arg), path: `/ftp${e.path}`, outcome: 'ok' });
+          else reply('SIZE', 213, `213 ${effectiveSize(e, s.sid, s.type)}\r\n`, { ...myUser, arg: eventArg(arg), path: `/ftp${e.path}`, outcome: 'ok' });
           return;
         }
         if (verb === 'MDTM') {

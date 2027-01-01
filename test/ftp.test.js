@@ -568,6 +568,19 @@ test('TRAP_CONTENTSTORE=1: RETR of a docs file is the store rendering for this s
   assert.equal((await c.cmd('RETR readme.txt')).code, 150);
   assert.equal((await c.reply()).code, 226);
   assert.ok((await data2.text()).includes('vsFTPd 3.0.3'));
+  // Listings expose the whole catalogue by its canonical names, corpus
+  // included, with sizes matching the rendered bytes for this sid.
+  const listData = await pasvData(c);
+  t.after(() => listData.destroy());
+  assert.equal((await c.cmd('LIST /docs')).code, 150);
+  assert.equal((await c.reply()).code, 226);
+  const listing = await listData.text();
+  for (const d of store.docs()) assert.ok(listing.includes(`${d.slug}.txt`), `LIST shows ${d.slug}.txt`);
+  const mlst = await c.cmd('MLST /docs/grant-cycle-handover.txt');
+  assert.equal(mlst.code, 250);
+  const sizeM = /Size=(\d+)/.exec(mlst.lines.join('\n'));
+  assert.ok(sizeM, 'MLST reports a size');
+  assert.equal(Number(sizeM[1]), Buffer.byteLength(store.render('grant-cycle-handover', sid), 'utf8'));
 });
 
 test('restricted dirs deny CWD/RETR/LIST/SIZE/MLST with 550', async (t) => {

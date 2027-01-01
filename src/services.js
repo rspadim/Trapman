@@ -595,8 +595,12 @@ export function makeServices(world, adapt = null) {
       const dm = /^\/docs\/([a-z0-9-]+)\.txt$/.exec(ctx.path);
       if (dm && DOCS.hasDoc(dm[1])) {
         const slug = dm[1];
-        const attempt = (docAttempts.get(slug) || 0) + 1;
-        docAttempts.set(slug, attempt);
+        // Per-session ordinal, like FTP: strangers must not shift this
+        // visitor's flaky 503 outcomes.
+        const docKey = `${ctx.sid}:${slug}`;
+        const attempt = (docAttempts.get(docKey) || 0) + 1;
+        docAttempts.set(docKey, attempt);
+        if (docAttempts.size > 10000) docAttempts.delete(docAttempts.keys().next().value);
         if (int(100, 'http-flaky', slug, attempt) < 30) {
           return { status: 503, type: 'text/plain; charset=utf-8', body: 'Service temporarily unavailable\n', headers: { 'Retry-After': '2' } };
         }

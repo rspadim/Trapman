@@ -15,8 +15,9 @@
 // entries (tests); omitted (undefined) sync-loads
 // src/content/world-corpus.json relative to this module and silently falls
 // back to built-in only on any read/parse/shape failure — never throws.
-// Corpus docs win slug collisions with the built-in catalogue; docForPath
-// keeps its built-in-only mapping either way.
+// Corpus docs win slug collisions with the built-in catalogue; a path that
+// names a slug directly (<slug>.txt) resolves to it on every surface, while
+// legacy surface filenames keep their keyword mapping in docForPath.
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 
@@ -149,9 +150,13 @@ export function makeContentStore(worldOrCtx, maybeOpts = {}) {
     else { mergedPos.set(entry.slug, mergedDocs.length); mergedDocs.push(pub); }
   }
   const mergedMap = new Map(mergedDocs.map((d) => [d.slug, d]));
-  function docs() { return mergedDocs.map((d) => ({ slug: d.slug, title: d.title, kind: d.kind })); }
+  // Titles are listing metadata (no session yet): fill any {{slot}} with the
+  // empty-sid derivation so a menu never shows a raw template placeholder.
+  // render() fills with the real sid, so a rendered title line can differ
+  // from the menu title only in slot values, never in leftover braces.
+  function docs() { return mergedDocs.map((d) => ({ slug: d.slug, title: fillText(d.title, d.slug, ''), kind: d.kind })); }
   function hasDoc(slug) { return mergedMap.has(String(slug ?? '').trim().toLowerCase()); }
-  function titleOf(slug) { const d = mergedMap.get(String(slug ?? '').trim().toLowerCase()); return d ? d.title : null; }
+  function titleOf(slug) { const d = mergedMap.get(String(slug ?? '').trim().toLowerCase()); return d ? fillText(d.title, d.slug, '') : null; }
 
   // Deterministic slug for a share path on any surface. Filename keywords
   // map to the obvious document (so backup-token.txt is the backup doc
@@ -160,6 +165,11 @@ export function makeContentStore(worldOrCtx, maybeOpts = {}) {
   function docForPath(share, path) {
     const s = String(share ?? '').trim().toLowerCase();
     const p = String(path ?? '').trim().replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
+    // A path that literally names a document (<slug>.txt) is that document
+    // on every surface, corpus docs included; legacy filenames below keep
+    // their keyword mapping for the built-in shares.
+    const stem = p.split('/').pop().replace(/\.txt$/, '');
+    if (mergedMap.has(stem)) return stem;
     const hay = `${s}/${p}`;
     if (/(^|[^a-z0-9])wg([^a-z0-9]|$)/.test(hay) || hay.includes('wireguard')) return 'wg-access';
     if (hay.includes('backup')) return 'backup-instructions';
@@ -242,7 +252,7 @@ export function makeContentStore(worldOrCtx, maybeOpts = {}) {
     const owner = safePerson(W.int(9000, 'contentstore', 'person', slug));
     const body = fillText(entry.body, slug, sid).replace(/\n+$/, '');
     const lines = [
-      entry.title,
+      fillText(entry.title, slug, sid),
       `Owner: ${owner.name} <${owner.email}>`,
       `Team: ${owner.team}`,
       `Updated: ${safeDate(45, 'updated', slug)}`,
@@ -294,7 +304,7 @@ export function makeContentStore(worldOrCtx, maybeOpts = {}) {
         ];
     }
   }
-  function render(slug, sid) {
+  function renderComputed(slug, sid) {
     const key0 = String(slug ?? '').trim().toLowerCase();
     const corpusEntry = corpusDocs.get(key0);
     if (corpusEntry) return renderCorpus(corpusEntry, sid);
@@ -324,6 +334,21 @@ export function makeContentStore(worldOrCtx, maybeOpts = {}) {
       'Keep this copy with the team archive; printed copies go out of date quickly.',
     );
     return `${lines.join('\n')}\n`;
+  }
+
+  // Render cache: documents are pure functions of (slug, sid) for a fixed
+  // world, and listings (FTP LIST/SIZE, SMB lengths) re-render the same
+  // (slug, sid) constantly. Bounded FIFO; cleared wholesale past the cap.
+  const RENDER_CACHE_MAX = 1024;
+  const renderCache = new Map();
+  function render(slug, sid) {
+    const key = `${String(slug ?? '').trim().toLowerCase()}\0${sid ?? ''}`;
+    const hit = renderCache.get(key);
+    if (hit !== undefined) return hit;
+    const out = renderComputed(slug, sid);
+    if (renderCache.size >= RENDER_CACHE_MAX) renderCache.clear();
+    renderCache.set(key, out);
+    return out;
   }
 
   return { docs, docForPath, render, hasDoc, titleOf };
