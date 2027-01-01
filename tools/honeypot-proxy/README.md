@@ -93,8 +93,10 @@ curl -H 'Host: nobody.example'  http://127.0.0.1/   # default server (decoy or 4
   with the `resolve` parameter + Docker DNS (`127.0.0.11`) so the
   generated config also passes a standalone `nginx -t`.
 - **Real blocks** forward `X-Real-IP`, `X-Forwarded-For`,
-  `X-Forwarded-Proto` and use short timeouts (5s/30s/60s), a 16m body
-  cap and `limit_conn real_conn 50`.
+  `X-Forwarded-Proto` (plus `Upgrade`/`Connection` for websockets),
+  keep upstream keepalive pooling, and use long timeouts
+  (5s connect / 300s read+send). No rate or connection limits at all:
+  a shared office/NAT address must never be punished for being popular.
 - **Decoy blocks** (and the default server) skip
   `X-Forwarded-Proto`, use long decoy-friendly timeouts
   (10s/300s/300s), a 1m body cap and `limit_conn decoy_conn 5` — a
@@ -165,11 +167,16 @@ Full rationale: the "Credentials and routes" section of the root README.
   and WireGuard is a UDP VPN tunnel — none of these survive a plain
   nginx stream proxy. Publish them exactly as the root `compose.yml`
   does (or not at all).
-- **Stream routes lose the source IP.** Without PROXY protocol there
-  is no way to forward the client address across a stream block: the
-  honeypot sees the frontend's IP for SSH etc. (HTTP routes still pass
-  the real IP via `X-Real-IP`/`X-Forwarded-For`.) Adding PROXY protocol
-  later is possible; it is not rendered today.
+- **Stream routes lose the source IP by default.** The honeypot sees
+  the frontend's IP for SSH etc. (HTTP routes still pass the real IP
+  via `X-Real-IP`/`X-Forwarded-For`.) To keep real IPs on streams too,
+  the honeypot side is ready — add `proxy_protocol on;` to the stream
+  `server` blocks in the generated `nginx.conf`, set
+  `HP_PROXY_PROTOCOL=1` on the honeypot service, and pin
+  `HP_PROXY_TRUST` to the frontend's subnet. Claimed IPs are honoured
+  only from trusted peers; never enable this on ports that are also
+  published directly. The generator does not emit this yet — it is a
+  three-line manual step after generation (then `../reload.sh`).
 - The real app and the honeypot share a host kernel and a Docker
   network in this bundle. For anything beyond a lab, run the honeypot
   in its own VM and let only the front proxy straddle the two.
@@ -183,3 +190,9 @@ Full rationale: the "Credentials and routes" section of the root README.
 - `validate-routes.mjs` — spec validator (`validateRoutes(spec, {allowlist})`, CLI exit 0/1/2).
 - `gen-proxy.mjs` — deterministic renderer (`renderProxy(spec)` → `{compose, nginx}`, CLI `--input/--out-dir`).
 - `reload.sh` — `nginx -t`-gated reload of the running frontend.
+
+For the protocol-by-protocol version of this (which listeners take a
+stream route, which must stay direct-published, and the client command
+that verifies each path), see
+[`deploy/examples/frontdoor/protocols.md`](../../deploy/examples/frontdoor/protocols.md) —
+the same front door written by hand, with snippets per protocol.
