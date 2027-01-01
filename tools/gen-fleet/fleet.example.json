@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "network": { "name": "fleet", "driver": "bridge" },
+  "machines": [
+    { "name": "app", "role": "real", "image": "nginx:alpine", "internalPort": 80 },
+    { "name": "frontend", "role": "frontend" },
+    { "name": "honeypot", "role": "honeypot", "protocols": "all" }
+  ],
+  "published": [
+    { "machine": "frontend", "bind": "external", "hostPort": 80, "containerPort": 80, "proto": "tcp" },
+    { "machine": "frontend", "bind": "external", "hostPort": 443, "containerPort": 443, "proto": "tcp" },
+    { "machine": "frontend", "bind": "external", "hostPort": 22, "containerPort": 22, "proto": "tcp" },
+    { "machine": "honeypot", "bind": "external", "hostPort": 2222, "containerPort": 22, "proto": "tcp" },
+    { "machine": "honeypot", "bind": "external", "hostPort": 6379, "containerPort": 6379, "proto": "tcp" },
+    { "machine": "honeypot", "bind": "loopback", "hostPort": 9091, "containerPort": 9091, "proto": "tcp" }
+  ],
+  "vhosts": [
+    { "serverName": "example.com", "kind": "real", "upstream": "app:80" },
+    { "serverName": "old.example.com", "kind": "decoy", "upstream": "honeypot:8088" }
+  ],
+  "streams": [
+    { "listen": 22, "to": "honeypot:22" }
+  ]
+}

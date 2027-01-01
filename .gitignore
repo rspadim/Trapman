@@ -6,5 +6,7 @@ node_modules/
 tools/gen-world/world-corpus.json
 tools/gen-world/candidates.json
 tools/gen-world/.prompt.txt
+tools/gen-fleet/.fleet-prompt.txt
+tools/fleet/out/
 tools/gen-world/refs-snapshots/
 test-run.log
