@@ -155,6 +155,9 @@ class Reader {
     this.sock.removeListener('end', this._onGone);
     this.sock.removeListener('close', this._onGone);
     this.sock.removeListener('error', this._onGone);
+    const leftover = this.buffer;
+    this.buffer = Buffer.alloc(0);
+    return leftover;
   }
   unread(buf) { this.buffer = Buffer.concat([Buffer.from(buf), this.buffer]); }
   async readLine(maxBytes) {
@@ -641,11 +644,15 @@ export default {
           if (session.tls) return { word: await reply('BAD', 'Already using TLS'), extra: { tag } };
           if (session.user) return { word: await reply('BAD', 'Already authenticated'), extra: { tag } };
           if (!tlsCred) return { word: await reply('NO', 'STARTTLS not available', 'UNAVAILABLE'), extra: { tag, tls: 'failed' } };
-          if (session.reader.buffer.length > 0) { session.tlsFailed = true; try { session.socket.destroy(); } catch { /* ignore */ } return { word: 'BAD', close: true, extra: { tag } }; }
           await reply('OK', 'Begin TLS negotiation');
           let tlsSock;
           try {
-            session.reader.detach();
+            const leftover = session.reader.detach();
+            // Pipelined ClientHello bytes already read: hand them to the TLS
+            // socket instead of destroying the session (SMTP does the same);
+            // other pipelined plaintext closes like Postfix does.
+            if (leftover?.length && leftover[0] !== 0x16) throw new Error('plaintext after STARTTLS');
+            if (leftover?.length) { try { session.socket.unshift(leftover); } catch { /* ignore */ } }
             tlsSock = new TLSSocket(session.socket, { isServer: true, key: tlsCred.key, cert: tlsCred.cert, minVersion: 'TLSv1.2', handshakeTimeout: 10000 });
           } catch { session.tlsFailed = true; try { session.socket.destroy(); } catch { /* ignore */ } return { word: 'NO', close: true, extra: { tag } }; }
           try {
