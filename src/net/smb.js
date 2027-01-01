@@ -35,6 +35,7 @@ import { createHmac, createHash, randomBytes, timingSafeEqual } from 'node:crypt
 import { makeSeed } from '../seed.js';
 import { wireguardKeys } from './wireguard.js';
 import { zipBaitFor, excelBaitFor } from '../zipbait.js';
+import { makeContentStore } from '../contentstore.js';
 
 // ---------------------------------------------------------------- constants
 const ST = {
@@ -586,6 +587,10 @@ function wireguardConf(W, which) {
 function contentText(W, entry, sid) {
   if (entry.name === 'wg0.conf') return wireguardConf(W, 'a');
   if (entry.name === 'wg-noc-b.conf') return wireguardConf(W, 'b');
+  // Opt-in shared content store (TRAP_CONTENTSTORE=1): plain text documents
+  // render from the store, byte-identical across surfaces for the same sid.
+  // WireGuard configs above, and zip/excel/blob/pipe entries, never do.
+  if (W.contentStore) return W.contentStore.render(W.contentStore.docForPath(entry.share, entry.path), sid);
   const p = W.person(W.int(9000, 'smb', 'file-person', entry.path));
   const label = W.child('www', 'smb-file', entry.share, entry.path);
   const token = W.cred(label, sid);
@@ -820,6 +825,13 @@ const smb = {
       : (ctx.config && typeof ctx.config === 'object' ? ctx.config : {});
     const world = ctx.world || null;
     const W = makeAdapter(world, cfg);
+    // Shared content store behind TRAP_CONTENTSTORE (cfg.contentStore) only;
+    // off by default so contentText keeps its legacy rendering byte-identical.
+    const contentStoreOn = [cfg.contentStore, ctx.contentStore].some((v) => v === true || v === 1 || v === '1');
+    if (contentStoreOn) {
+      const storeWorld = (world && typeof world === 'object' && (world.hex || world.int || world.person)) ? world : W;
+      W.contentStore = makeContentStore(storeWorld, { cfg });
+    }
     const persona = personaOf(W);
     const pool = usersPool(W);
     const shares = buildShares(W);

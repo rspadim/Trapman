@@ -6,6 +6,7 @@ import { loadConfig } from '../src/config.js';
 import { makeSeed } from '../src/seed.js';
 import { makeWorld } from '../src/world.js';
 import { makeCensor } from '../src/capture.js';
+import { makeContentStore } from '../src/contentstore.js';
 
 const SECRET = 'gopher-test-secret-gopher-test-secret';
 const DOMAIN = 'example.test';
@@ -281,4 +282,26 @@ test('minimal fake ctx (plain cfg, no world/seed) still serves the root menu', a
   }
   assert.ok(items.some((i) => i.display.includes('Stub Co')));
   assert.ok(events.some((e) => e.proto === 'gopher' && e.itemType === '1'));
+});
+
+test('TRAP_CONTENTSTORE=1: docs files render from the store for this sid', async (t) => {
+  const h = await makeHarness(t, { TRAP_CONTENTSTORE: '1' });
+  const store = makeContentStore(h.world, { cfg: h.cfg });
+  // Mirror Gopher sid derivation: world/seed hex(8, 'sid', clientKeyOf(ip)).
+  const sid = h.world.hex(8, 'sid', '127.0.0.1');
+  const slug = store.docForPath('gopher', 'docs/honeytoken.txt');
+  assert.equal(slug, 'backup-instructions');
+
+  const docs = parseMenu((await request(h.port, CRLF('docs'))).lines);
+  const honeyItem = docs.find((i) => i.selector === 'docs/honeytoken.txt');
+  assert.ok(honeyItem, 'legacy honeytoken selector stays in the menu');
+  assert.equal(honeyItem.display, store.titleOf(slug), 'menu title comes from the store');
+
+  const expectedWire = store.render(slug, sid).replace(/\n/g, '\r\n');
+  const res = await request(h.port, CRLF('docs/honeytoken.txt'));
+  assert.equal(res.text, expectedWire, 'legacy selector serves the store rendering');
+  const bySlug = await request(h.port, CRLF(`docs/${slug}.txt`));
+  assert.equal(bySlug.text, expectedWire, 'docs/<slug>.txt serves the same document');
+  const ev = lastEvent(h.events, (e) => e.selector === 'docs/honeytoken.txt');
+  assert.equal(ev.sid, sid);
 });

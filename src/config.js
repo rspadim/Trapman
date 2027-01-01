@@ -26,7 +26,7 @@ function number(env, key, def, min, max, whole = false) {
 
 // "true" used to count as off without a word. It is refused and not taken for a 1, as
 // that would turn a running maze into another one.
-const SWITCHES = ['TRAP_TRUST_PROXY', 'TRAP_CAPTURE', 'TRAP_ADAPT', 'TRAP_COMPACT', 'TRAP_FIREWALL'];
+const SWITCHES = ['TRAP_TRUST_PROXY', 'TRAP_CAPTURE', 'TRAP_ADAPT', 'TRAP_COMPACT', 'TRAP_FIREWALL', 'TRAP_CONTENTSTORE'];
 
 export function loadConfig(env = process.env) {
   for (const key of SWITCHES) if (!/^(1|0|false|no|off)?$/i.test(env[key] ?? '')) throw new Error(`${key} must be 1, or empty for off`);
@@ -115,6 +115,7 @@ export function loadConfig(env = process.env) {
     // Off by default: the full record holds personal data of whoever sends it.
     capture: env.TRAP_CAPTURE === '1', maxCaptureBytes: number(env, 'TRAP_MAX_CAPTURE_MB', 2000, 1, 100000) * 1024 * 1024,
     adapt: env.TRAP_ADAPT === '1', compact: env.TRAP_COMPACT === '1', firewall: env.TRAP_FIREWALL === '1',
+    contentStore: env.TRAP_CONTENTSTORE === '1',
     asnFile: env.TRAP_ASN_FILE || join(dataDir, 'ip2asn-combined.tsv.gz'),
     secret: env.TRAP_SECRET || null, net,
   };

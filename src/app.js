@@ -56,6 +56,7 @@ export async function startApp(cfg, secret, { persist = true } = {}) {
   // Optional: without a readable file the maze runs, only without network names.
   await origins.load(cfg.asnFile).catch((e) => console.error(`Address data not loaded: ${e.message}`));
   const world = makeWorld(makeSeed(secret), cfg);
+  world.contentStoreEnabled = cfg.contentStore === true;
   const adapt = new Adapt({ world, on: cfg.adapt, times: cfg.adaptTimes });
   const telemetry = new Telemetry({ dir: persist ? cfg.dataDir : null, maxLogBytes: cfg.maxLogBytes, origins, restore: (ev) => adapt.restore(ev) });
   await telemetry.load();

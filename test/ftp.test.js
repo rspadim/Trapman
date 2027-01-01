@@ -8,6 +8,7 @@ import { makeSeed } from '../src/seed.js';
 import { makeWorld } from '../src/world.js';
 import { makeCensor } from '../src/capture.js';
 import ftp, { decoyPw } from '../src/net/ftp.js';
+import { makeContentStore } from '../src/contentstore.js';
 
 const SECRET = 'ftp-test-secret-ftp-test-secret-0123456789';
 const STOR_CAP = 1024 * 1024;
@@ -536,4 +537,34 @@ test('closeFn is idempotent, drain drops open sessions, and the port refuses aft
     s.once('error', () => resolve(true));
   });
   assert.equal(refused, true);
+});
+
+test('TRAP_CONTENTSTORE=1: RETR of a docs file is the store rendering for this sid', async (t) => {
+  const m = makeCtx({ TRAP_CONTENTSTORE: '1' });
+  const close2 = await ftp.start(m.ctx);
+  t.after(async () => { await close2(); });
+  const c = await connectClient(close2.port);
+  t.after(() => c.destroy());
+  await loginAnon(c);
+  assert.equal((await c.cmd('TYPE I')).code, 200);
+  const store = makeContentStore(m.world, { cfg: m.cfg });
+  const slug = store.docForPath('ftp', '/docs/backup-token.txt');
+  // Mirror FTP sid derivation: no ctx.sidFor/clientKey, so
+  // sid = world.hex(8, 'sid', clientKeyOf('127.0.0.1')).
+  const sid = m.world.hex(8, 'sid', '127.0.0.1');
+  const expected = store.render(slug, sid);
+  const sizeReply = await c.cmd('SIZE docs/backup-token.txt');
+  assert.equal(sizeReply.code, 213);
+  assert.equal(Number(sizeReply.text.split(' ')[1]), Buffer.byteLength(expected, 'utf8'));
+  const data = await pasvData(c);
+  t.after(() => data.destroy());
+  assert.equal((await c.cmd('RETR docs/backup-token.txt')).code, 150);
+  assert.equal((await c.reply()).code, 226);
+  assert.equal(await data.text(), expected);
+  // Root build-time files stay static when the flag is on.
+  const data2 = await pasvData(c);
+  t.after(() => data2.destroy());
+  assert.equal((await c.cmd('RETR readme.txt')).code, 150);
+  assert.equal((await c.reply()).code, 226);
+  assert.ok((await data2.text()).includes('vsFTPd 3.0.3'));
 });

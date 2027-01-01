@@ -13,6 +13,7 @@ import { makeSeed } from '../src/seed.js';
 import { makeWorld } from '../src/world.js';
 import { makeCensor } from '../src/capture.js';
 import smb, { __internals } from '../src/net/smb.js';
+import { makeContentStore } from '../src/contentstore.js';
 
 const SECRET = 'test-secret-test-secret-test-secret';
 const cfg0 = loadConfig({ TRAP_DOMAIN: 'tarnwick.localhost', TRAP_DELAY_MS: '0', TRAP_EPOCH: '2026-12-20' });
@@ -1489,4 +1490,40 @@ test('drain destroys idle sessions instead of waiting out drainMs', async () => 
   assert.ok(ms < 400, `drain took ${ms}ms with an idle session open`);
   assert.ok(sock.destroyed || (await new Promise((r) => { sock.once('close', () => r(true)); sock.once('error', () => r(true)); setTimeout(() => r(sock.destroyed), 1000); })));
   await h.close();
+});
+
+test('TRAP_CONTENTSTORE=1: text entries render from the shared content store', async () => {
+  const close1 = await smb.start(ctxFor({ contentStore: true }));
+  const c = await Raw.open(close1.port);
+  try {
+    await negotiate(c);
+    const { s3 } = await authFlow(c, { user: verifiedLogin, domain: DOMAIN, password: weakPw });
+    assert.equal(s3.hdr.status, 0);
+    const session = s3.hdr.session;
+    const share = __internals.shareNames(world)[0];
+    const tree = await treeConnect(c, session, `\\\\${persona.hostShort}\\${share}`, 130);
+    assert.equal(tree.hdr.status, 0);
+    const treeId = tree.hdr.tree;
+    const sid = world.hex(8, 'sid', '127.0.0.1');
+    const store = makeContentStore(world, { cfg: cfg0 });
+    // README.txt is a text entry in every share root.
+    let r = await c.request(msg2(0x0005, createBody('README.txt', { disposition: 1 }), { mid: 131, session, tree: treeId }));
+    assert.equal(parseHdr2(r).status, 0, 'create README.txt');
+    const fid = Number(r.readBigUInt64LE(64 + 64));
+    r = await c.request(msg2(0x0008, readBody(fid, 0, 65536), { mid: 132, session, tree: treeId }));
+    assert.equal(parseHdr2(r).status, 0);
+    const rb = r.subarray(64);
+    const data = r.subarray(rb[2], rb[2] + rb.readUInt32LE(4));
+    const slug = store.docForPath(share, 'README.txt');
+    const expected = Buffer.from(store.render(slug, sid), 'utf8');
+    assert.deepEqual(data, expected, 'flag-on text bytes come from the store');
+    // Token-bearing docs carry the token line shape in the same rendering.
+    const tokenDoc = store.docs().find((d) => d.kind === 'token');
+    if (tokenDoc) assert.match(store.render(tokenDoc.slug, sid), /^Access token: \S+$/m);
+    // Flag off (default server above) still serves the legacy template.
+    assert.notDeepEqual(Buffer.from(__internals.contentText(world, share, 'README.txt', sid), 'utf8'), expected);
+  } finally {
+    c.destroy();
+    await close1();
+  }
 });

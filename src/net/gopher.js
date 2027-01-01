@@ -6,6 +6,7 @@
 import net from 'node:net';
 import { createHash, randomUUID } from 'node:crypto';
 import { makeSeed } from '../seed.js';
+import { makeContentStore } from '../contentstore.js';
 
 const MAX_LINE_BYTES = 1024; // serveOnce first-line cap (cheap-text section 0)
 const MAX_SELECTOR_CHARS = 255; // RFC 1436 selector limit
@@ -126,6 +127,17 @@ export const gopher = {
       };
     }
 
+    // Shared content store behind TRAP_CONTENTSTORE (cfg.contentStore) only;
+    // off by default so the docs/ files below keep their legacy lines.
+    const contentStoreOn = [cfg.contentStore, ctx.contentStore].some((v) => v === true || v === 1 || v === '1');
+    const contentStore = contentStoreOn
+      ? makeContentStore((world && (world.hex || world.int)) ? world : {
+        hex: hexVal, int: intVal, pick: pickVal, epoch, base,
+        person: (n) => personAt('contentstore', n),
+        date: (daysBack, ...k) => new Date(epoch - intVal(Math.max(1, Math.floor(daysBack * 86400)), 'contentstore', 'date', ...k) * 1000).toISOString().replace('.000', ''),
+      }, { cfg })
+      : null;
+
     // ---- deterministic tree: sites, hosts, docs, files ----------------------
     function sitesList() {
       let raw = call(world.sites);
@@ -221,10 +233,25 @@ export const gopher = {
       ];
     }
     function docsMenu() {
-      return [
-        info(`${company} documents`),
-        ...DOCS.map((d) => item('0', d.title, `docs/${d.file}`)),
-      ];
+      if (!contentStore) {
+        return [
+          info(`${company} documents`),
+          ...DOCS.map((d) => item('0', d.title, `docs/${d.file}`)),
+        ];
+      }
+      // Flag on: legacy docs/ selectors keep their paths but take store
+      // titles, and slugs not covered by a legacy file are listed directly.
+      const seen = new Set();
+      const items = DOCS.map((d) => {
+        const slug = contentStore.docForPath('gopher', `docs/${d.file}`);
+        seen.add(slug);
+        return item('0', contentStore.titleOf(slug) || d.title, `docs/${d.file}`);
+      });
+      for (const d of contentStore.docs()) {
+        if (seen.has(d.slug)) continue;
+        items.push(item('0', d.title, `docs/${d.slug}.txt`));
+      }
+      return [info(`${company} documents`), ...items];
     }
     function searchMenu(query) {
       const q = cleanField(query, 120);
@@ -238,9 +265,17 @@ export const gopher = {
       ];
     }
 
-    function fileLines(canonical) {
+    function fileLines(canonical, sid = '') {
       const seg = canonical.split('/');
       const contact = personAt('contact', 0);
+      // Flag on: docs/ text files render from the shared content store with
+      // this session's sid (byte-identical to FTP/SMB for the same slug).
+      // A docs/<slug>.txt selector names its document directly.
+      if (contentStore && canonical.startsWith('docs/')) {
+        const stem = canonical.slice('docs/'.length).replace(/\.txt$/i, '');
+        const slug = contentStore.hasDoc(stem) ? stem : contentStore.docForPath('gopher', canonical);
+        return contentStore.render(slug, sid).replace(/\n$/, '').split('\n');
+      }
       if (canonical === 'about.txt') {
         return [
           `About ${company}`,
@@ -368,7 +403,7 @@ export const gopher = {
     const menuResult = (items) => ({ kind: 'menu', itemType: '1', found: true, status: 200, outcome: 'ok', items });
     const errorResult = (message, outcome = 'not-found', status = 404) => ({ kind: 'error', itemType: '3', found: false, status, outcome, message });
 
-    function resolveSelector(canonical) {
+    function resolveSelector(canonical, sid = '') {
       if (canonical === '') return menuResult(rootMenu());
       if (canonical === 'search') return { kind: 'search', itemType: '7', found: true, status: 200, outcome: 'ok', items: searchMenu('') };
       if (canonical === 'sites') return menuResult(sitesMenu());
@@ -385,7 +420,7 @@ export const gopher = {
         const hosts = hostsFor('root', 6), i = Number(seg[1]);
         if (hosts[i]) return menuResult(hostMenu(`hosts/${i}`, hosts[i], 'hosts', 'Host directory'));
       }
-      const lines = fileLines(canonical);
+      const lines = fileLines(canonical, sid);
       if (lines) return { kind: 'file', itemType: '0', found: true, status: 200, outcome: 'ok', lines };
       return errorResult('Error: that selector is not available on this server.');
     }
@@ -567,7 +602,7 @@ export const gopher = {
             && (parsed.query !== '' || normalized === 'search');
           if (normalized === null) result = errorResult('Error: that selector is not available on this server.');
           else if (isSearch) result = { kind: 'search', itemType: '7', found: true, status: 200, outcome: 'ok', items: searchMenu(parsed.query) };
-          else result = resolveSelector(normalized);
+          else result = resolveSelector(normalized, sid);
         }
         const canonical = normalizeSelector(parsed.selectorRaw) || '';
         const fields = {

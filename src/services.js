@@ -4,6 +4,7 @@
 //   - no final prize: tokens open one more service, never an admin role or a shell
 //   - every address handed out stays inside the maze's own domain
 import { makeEstate } from './estate.js';
+import { makeContentStore } from './contentstore.js';
 import { makeFlaws } from './flaws.js';
 import { GEAR } from './company.js';
 import { makePuzzles } from './puzzles.js';
@@ -30,6 +31,7 @@ const pageNo = (q, max) => Math.max(1, num(q.get('page'), 1, max));
 export function makeServices(world, adapt = null) {
   const { int, pick, chance, hex, profile, themes: THEMES } = world;
   const ITEMS = `/v1/${profile.item}s`, V = world.vary;
+  const DOCS = world.contentStoreEnabled ? makeContentStore(world) : null;
 
   // Hands out the next host, with or without a credential for it.
   function clue(ctx, slot, withCred = true) {
@@ -586,6 +588,12 @@ export function makeServices(world, adapt = null) {
   const flaw = makeFlaws(world, { json, page, link, list, num, known, sealed, esc, nav, sources: () => ['app', code.about('git', 'web/portal').noun].map((f) => `../src/${f}.ts`) });
   const answer = (ctx) => {
     if (ctx.path === '/assets/site.css') return V ? { ...CSS, body: V.css(ctx.host.label) } : CSS;
+    // Shared documents (TRAP_CONTENTSTORE=1): the same bytes SMB/FTP/Gopher
+    // serve, rendered for this HTTP session. Off by default: no route at all.
+    if (DOCS && ctx.method === 'GET' && ctx.host.role === 'portal') {
+      const dm = /^\/docs\/([a-z0-9-]+)\.txt$/.exec(ctx.path);
+      if (dm && DOCS.hasDoc(dm[1])) return text(DOCS.render(dm[1], ctx.sid));
+    }
     // Switches, access points and printers have nothing to give, whatever is asked.
     if (V && Object.hasOwn(GEAR, ctx.host.role)) return { status: 403, ...V.gear(ctx.host.label, GEAR[ctx.host.role]) };
     if (Object.hasOwn(GEAR, ctx.host.role)) return json({ device: ctx.host.label, type: GEAR[ctx.host.role], error: 'forbidden', message: 'Management access only from the management network', request_id: ctx.requestId }, 403);

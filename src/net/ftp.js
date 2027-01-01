@@ -2,6 +2,7 @@ import { createServer } from 'node:net';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { makeSeed } from '../seed.js';
 import { excelBaitFor, zipBaitFor } from '../zipbait.js';
+import { makeContentStore } from '../contentstore.js';
 
 // FTP (21/TCP): passive, deterministic vsFTPd-style fake. Files, dates,
 // users and bait tokens come only from ctx.world/ctx.seed. Uploads are
@@ -106,6 +107,18 @@ const ftp = {
     const domain = String(cfg.domain || ctx.domain || 'example.local').toLowerCase().replace(/:\d+$/, '');
     const W = buildWorld(ctx, cfg, domain);
     const base = W.base;
+    // Shared content store behind TRAP_CONTENTSTORE (cfg.contentStore) only;
+    // off by default so RETR keeps its build-time static contents unchanged.
+    const contentStoreOn = [cfg.contentStore, ctx.contentStore].some((v) => v === true || v === 1 || v === '1');
+    const contentStore = contentStoreOn
+      ? makeContentStore((ctx.world && typeof ctx.world === 'object' && (ctx.world.hex || ctx.world.person || ctx.world.int)) ? ctx.world : W, { cfg })
+      : null;
+    const effectiveSize = (e, sid) => {
+      if (contentStore && e && e.docSlug) {
+        try { return Buffer.byteLength(contentStore.render(e.docSlug, sid), 'utf8'); } catch { /* fall through */ }
+      }
+      return e ? e.size : 0;
+    };
     const tarpit = ctx.tarpit || null;
 
     // ---- deterministic persona ----
@@ -178,7 +191,13 @@ const ftp = {
     function addFile(path, content, daysBack = 30) {
       const text = String(content);
       const e = entryFor(path, 'file', Buffer.byteLength(text), daysBack, 'file');
-      e.content = text; files.set(path, e); return e;
+      e.content = text;
+      // Flag on: /docs/*.txt documents are store-backed (rendered per RETR
+      // with the session sid); root readme/about stay build-time static.
+      if (contentStore && path.startsWith('/docs/') && path.toLowerCase().endsWith('.txt')) {
+        e.docSlug = contentStore.docForPath('ftp', path);
+      }
+      files.set(path, e); return e;
     }
     addDir('/', 900);
     addDir('/docs', 500);
@@ -554,11 +573,11 @@ const ftp = {
       }
       const listLine = (e) => {
         const kind = e.type === 'dir' ? 'drwxr-xr-x' : '-rw-r--r--';
-        return `${kind} ${e.type === 'dir' ? 2 : 1} ${e.owner} ${e.group} ${String(e.size).padStart(6)} ${fmtListDate(e.mtimeMs)} ${e.name}`;
+        return `${kind} ${e.type === 'dir' ? 2 : 1} ${e.owner} ${e.group} ${String(effectiveSize(e, s.sid)).padStart(6)} ${fmtListDate(e.mtimeMs)} ${e.name}`;
       };
       const mlsdLine = (e) => (e.type === 'dir'
         ? `Type=dir;Modify=${fmtMdtm(e.mtimeMs)};Perm=el; ${e.name}`
-        : `Type=file;Size=${e.size};Modify=${fmtMdtm(e.mtimeMs)};Perm=radfl; ${e.name}`);
+        : `Type=file;Size=${effectiveSize(e, s.sid)};Modify=${fmtMdtm(e.mtimeMs)};Perm=radfl; ${e.name}`);
 
       // ---- passive data channel (inbound only) ----
       const ipv4Of = (v) => {
@@ -729,11 +748,14 @@ const ftp = {
           reply('RETR', 550, '550 Failed to open file.\r\n', { arg: eventArg(targetRaw), path: '/ftp', outcome: 'denied' });
           return;
         }
+        const sourceText = (contentStore && entry.docSlug)
+          ? contentStore.render(entry.docSlug, s.sid)
+          : entry.content;
         const wire = Buffer.isBuffer(entry.bytes)
           ? entry.bytes
           : s.type === 'A'
-            ? Buffer.from(entry.content.replace(/\r\n/g, '\n').replace(/\n/g, '\r\n'), 'utf8')
-            : Buffer.from(entry.content, 'utf8');
+            ? Buffer.from(sourceText.replace(/\r\n/g, '\n').replace(/\n/g, '\r\n'), 'utf8')
+            : Buffer.from(sourceText, 'utf8');
         writeCtrl(`150 Opening ${dataModeWord()} mode data connection for ${entry.name} (${wire.length} bytes).\r\n`);
         const ds = await waitDataSocket();
         if (!ds) {
@@ -1008,7 +1030,7 @@ const ftp = {
           if (!arg) { reply('SIZE', 501, '501 SIZE requires an argument.\r\n', { ...myUser, outcome: 'malformed' }); return; }
           const e = lookup(resolvePath(arg));
           if (!e || e.type !== 'file') reply('SIZE', 550, '550 Could not get file size.\r\n', { ...myUser, arg: eventArg(arg), outcome: 'denied' });
-          else reply('SIZE', 213, `213 ${e.size}\r\n`, { ...myUser, arg: eventArg(arg), path: `/ftp${e.path}`, outcome: 'ok' });
+          else reply('SIZE', 213, `213 ${effectiveSize(e, s.sid)}\r\n`, { ...myUser, arg: eventArg(arg), path: `/ftp${e.path}`, outcome: 'ok' });
           return;
         }
         if (verb === 'MDTM') {
