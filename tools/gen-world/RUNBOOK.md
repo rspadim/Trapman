@@ -1,0 +1,54 @@
+# Runbook: generate a fictional world bundle
+
+You are generating content for a honeypot. Invent everything. No real
+companies, brands, people, domains, products-as-employers, or secrets.
+
+## What to produce
+
+One JSON object written to the candidates path given in your prompt
+(e.g. `tools/gen-world/candidates.json`) with this shape:
+
+```json
+{
+  "company": { "name": "string", "industry": "string", "domain": "fictional.test" },
+  "letters": [{ "id": "slug-1", "subject": "string", "from": "a@companydomain", "body": ">= 80 chars" }],
+  "baitDocs": [{ "id": "slug-1", "title": "string", "kind": "note", "body": ">= 40 chars" }],
+  "dbTables": [{ "name": "snake_case", "columns": ["snake_case"] }],
+  "shares": [{ "name": "string", "files": ["string"] }],
+  "weakPasswords": ["common weak decoy passwords"],
+  "serviceVersions": { "ssh": "string", "mysql": "string" }
+}
+```
+
+Rules (the validator enforces all of them):
+
+- `company.domain` ends in `.test`, `.example`, `.localhost`, `.invalid` or
+  `.local`. Every email address uses exactly that domain.
+- No real brand names anywhere in any string. No private keys, tokens or
+  cloud-key-shaped strings.
+- Letter/doc bodies may contain `{{slot}}` placeholders (lowercase snake_case
+  inside double braces). Slots must be balanced and well-formed.
+- `letters` (>= 1, body >= 80 chars), `baitDocs` (>= 1, body >= 40 chars),
+  `dbTables` (>= 1, snake_case names/columns, no duplicates) are required.
+  Ids are unique slugs (`^[a-z0-9-]+$`).
+- Content: plausible operational text for the fictional company — handover
+  notes, rotas, maintenance warnings, scheduling exports. Vary length and
+  tone between items. `tools/gen-world/example-candidates.json` is a valid
+  sample to imitate structurally (write different content).
+
+## Loop
+
+1. Read `tools/gen-world/validate.mjs` if any rule above is unclear.
+2. Write the candidates JSON to the path from your prompt.
+3. Run: `node tools/gen-world/validate.mjs <candidates-path>`
+4. If it prints errors, fix the JSON and repeat. Maximum 5 rounds.
+5. Stop when it prints `OK`. Reply with a one-line summary (company name,
+   counts). Do not print the whole JSON.
+
+## Constraints
+
+- Write ONLY the candidates file. Reading files is fine; editing anything
+  else is not.
+- No network access, no package installs, no commits, no other commands
+  besides the validator.
+- If you cannot satisfy the validator in 5 rounds, stop and say why.

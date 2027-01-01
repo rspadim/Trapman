@@ -1,0 +1,95 @@
+{
+  "comment": "Templates only: adjust flags here when a harness changes its headless syntax. {prompt} is appended as the final argument; {model} is substituted inside modelArgs when --model is given. Less-common harnesses (amp, cline, continue, kiro) ship best-effort templates — fix the flags here if yours differs.",
+  "harnesses": [
+    {
+      "name": "opencode",
+      "run": ["opencode", "run"],
+      "modelArgs": ["--model", "{model}"]
+    },
+    {
+      "name": "claude",
+      "run": ["claude", "-p"],
+      "modelArgs": ["--model", "{model}"]
+    },
+    {
+      "name": "codex",
+      "run": ["codex", "exec"],
+      "modelArgs": ["--model", "{model}"]
+    },
+    {
+      "name": "gemini",
+      "run": ["gemini", "-p"],
+      "modelArgs": ["--model", "{model}"]
+    },
+    {
+      "name": "qwen",
+      "run": ["qwen", "-p"],
+      "modelArgs": ["--model", "{model}"]
+    },
+    {
+      "name": "copilot",
+      "run": ["copilot", "-p"],
+      "modelArgs": ["--model", "{model}"]
+    },
+    {
+      "name": "cursor-agent",
+      "run": ["cursor-agent"],
+      "modelArgs": ["--model", "{model}"]
+    },
+    {
+      "name": "goose",
+      "run": ["goose", "run", "-t"],
+      "modelArgs": []
+    },
+    {
+      "name": "amp",
+      "run": ["amp", "--execute"],
+      "modelArgs": []
+    },
+    {
+      "name": "cline",
+      "run": ["cline"],
+      "modelArgs": []
+    },
+    {
+      "name": "crush",
+      "run": ["crush", "run"],
+      "modelArgs": ["--model", "{model}"]
+    },
+    {
+      "name": "pi",
+      "run": ["pi", "-p"],
+      "modelArgs": ["--model", "{model}"]
+    },
+    {
+      "name": "droid",
+      "run": ["droid", "exec"],
+      "modelArgs": ["--model", "{model}"]
+    },
+    {
+      "name": "openclaw",
+      "run": ["openclaw", "agent", "--message"],
+      "modelArgs": []
+    },
+    {
+      "name": "continue",
+      "run": ["cn"],
+      "modelArgs": []
+    },
+    {
+      "name": "kiro",
+      "run": ["kiro-cli", "chat", "--no-interactive"],
+      "modelArgs": []
+    },
+    {
+      "name": "aider",
+      "run": ["aider", "--message"],
+      "modelArgs": ["--model", "{model}"]
+    },
+    {
+      "name": "deepseek",
+      "run": ["deepseek", "run"],
+      "modelArgs": ["--model", "{model}"]
+    }
+  ]
+}

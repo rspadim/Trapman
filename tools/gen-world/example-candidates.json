@@ -1,0 +1,53 @@
+{
+  "company": {
+    "name": "Alderport Freight Lines",
+    "industry": "freight and port logistics",
+    "domain": "alderport.test"
+  },
+  "letters": [
+    {
+      "id": "handover-march",
+      "subject": "March handover for the north quay terminal",
+      "from": "ops.lead@alderport.test",
+      "body": "Hi {{name}},\n\nThe north quay terminal changes over on the first Monday of next month. The shared mailbox on {{host}} keeps the rota, and the old scheduling export is still in the documents share under the archive folder. Please do not reuse the winter password list: the accounts team rotated everything after the audit.\n\nIf the label printer jams again, call the depot number in the directory instead of opening a ticket. Tickets from the quay queue were closed without reading last quarter.\n\nThanks,\noperations"
+    },
+    {
+      "id": "printer-warning",
+      "subject": "Label printer 4 is out of toner again",
+      "from": "depot.admin@alderport.test",
+      "body": "Team,\n\nPrinter 4 by the cold-store door is printing pale labels. A replacement cartridge is in the cage by scanner 2; sign it out on the paper sheet, not in the system, because the system stock count has been wrong since the migration.\n\nAlso, the forklift rota moved to the shared drive. The link in last month's mail points to the old folder and will mislead you.\n\n— depot admin"
+    }
+  ],
+  "baitDocs": [
+    {
+      "id": "handover-note",
+      "title": "Handover note (old system)",
+      "kind": "note",
+      "body": "Old scheduling system, decommissioned last year. DB accounts were shared per shift and never rotated. The nightly export used the same login as the terminal label service. Ask the records office where the printed binder went."
+    },
+    {
+      "id": "schema-sketch",
+      "title": "Database sketch, shipments service",
+      "kind": "schema",
+      "body": "Shipments service stores waybills and customer codes. The customers table keeps a legacy PIN column that nobody has cleaned up. Reports read from replicas, so writes still go to the primary named in the config folder."
+    }
+  ],
+  "dbTables": [
+    { "name": "shipments", "columns": ["id", "code", "customer_code", "weight_kg", "status"] },
+    { "name": "customers", "columns": ["id", "code", "name", "legacy_pin", "credit_limit"] },
+    { "name": "waybill_events", "columns": ["id", "shipment_id", "event", "created_at"] }
+  ],
+  "shares": [
+    { "name": "documents", "files": ["rota-2026.xlsx", "handover-notes-old.txt", "archive"] },
+    { "name": "labels", "files": ["printer4-config.txt", "templates"] }
+  ],
+  "weakPasswords": ["password", "letmein", "admin123", "qwerty2024", "changeme1"],
+  "serviceVersions": {
+    "ssh": "OpenSSH_9.6p1 Ubuntu-3ubuntu13",
+    "mysql": "8.0.36",
+    "postgresql": "15.6 (Ubuntu 15.6-1.pgdg24.04+1)",
+    "redis": "7.2.4",
+    "smb": "SMB2",
+    "smtp": "Postfix smtpd"
+  }
+}
