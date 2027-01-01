@@ -160,7 +160,24 @@ const ident = {
     };
     const censorText = (s) => {
       let out = String(s);
-      try { if (typeof ctx.censor?.text === 'function') out = String(ctx.censor.text(out)); } catch { /* keep raw */ }
+      let hasCensor = false;
+      try {
+        if (typeof ctx.censor?.text === 'function') { hasCensor = true; out = String(ctx.censor.text(out)); }
+      } catch {
+        if (hasCensor) {
+          let hex10 = null;
+          for (const src of [W, ctx.seed]) {
+            if (typeof src?.hex === 'function') {
+              try {
+                const h = String(src.hex(10, 'censor', String(s))).toLowerCase().replace(/[^0-9a-f]/g, '').slice(0, 10);
+                if (h.length === 10) { hex10 = h; break; }
+              } catch { /* fall through */ }
+            }
+          }
+          if (!hex10) hex10 = createHash('sha256').update(JSON.stringify(['ident-fallback', secretish, 'censor', String(s)])).digest('hex').slice(0, 10);
+          out = `[hidden:${hex10}]`;
+        }
+      }
       return cleanQuery(out);
     };
     const clientKeyFn = typeof ctx.clientKey === 'function' ? ctx.clientKey

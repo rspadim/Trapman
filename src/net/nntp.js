@@ -208,7 +208,7 @@ const nntp = {
     }
     const censorText = (s) => {
       const v = String(s ?? '');
-      try { if (censor && typeof censor.text === 'function') return String(censor.text(v)).slice(0, 300); } catch { /* fall through */ }
+      try { if (censor && typeof censor.text === 'function') return String(censor.text(v)).slice(0, 300); } catch { return markSecret(v).slice(0, 300); }
       return v.replace(/(password|passwd|pwd|secret)(\s*[:=]\s*)(\S+)/gi,
         (all, k, gap) => `${k}${gap}[hidden]`)
         .replace(/[\x00-\x1f\x7f]/g, '?').slice(0, 300);

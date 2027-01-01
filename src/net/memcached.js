@@ -175,7 +175,7 @@ const memcached = {
     let censor = (ctx.censor && typeof ctx.censor === 'object') ? ctx.censor : null;
     const censorText = (s, max = 128) => {
       let out;
-      try { out = censor && typeof censor.text === 'function' ? String(censor.text(String(s))) : String(s); } catch { out = String(s); }
+      try { out = censor && typeof censor.text === 'function' ? String(censor.text(String(s))) : String(s); } catch { out = passMark(String(s)); }
       return cleanCtrl(out, max);
     };
     const passMark = (v) => {

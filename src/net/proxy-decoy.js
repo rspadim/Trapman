@@ -318,7 +318,7 @@ const descriptor = {
     const censorText = (s, max = 128) => {
       let out;
       try { out = censorObj && typeof censorObj.text === 'function' ? String(censorObj.text(String(s))) : String(s); }
-      catch { out = String(s); }
+      catch { out = markSecret(String(s)); }
       return cleanCtrl(out, max);
     };
     const markSecret = (v) => {

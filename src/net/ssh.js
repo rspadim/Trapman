@@ -162,7 +162,7 @@ function censorText(L, v, login = false) {
   const s = String(v ?? '');
   try {
     if (typeof L.ctx.censor?.text === 'function') return cleanText(L.ctx.censor.text(s, login), 500);
-  } catch { /* ignore */ }
+  } catch { return markOf(L, s); }
   if (login && s.includes('@')) {
     const at = s.indexOf('@'), local = s.slice(0, at);
     if (local && !/^(git|root|\d{1,5}|\W+)$/i.test(local)) return markOf(L, local.toLowerCase()) + s.slice(at);

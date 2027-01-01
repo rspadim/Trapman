@@ -182,52 +182,96 @@ function buildTls(world, mailHost, company, epochMs) {
 // Buffered socket reader: line mode and exact-byte (literal) mode share one
 // buffer, so pipelining and literals containing CRLF both work.
 class Reader {
-  constructor(sock, onActivity) {
-    this.sock = sock; this.buffer = Buffer.alloc(0); this.closed = false;
+  // Incoming bytes queue as chunks and are consolidated only when a read
+  // actually needs a contiguous view: appending is O(1) per packet instead
+  // of a Buffer.concat copy per packet (quadratic on a large pipelined
+  // literal). maxBuffer is a hard ceiling on queued bytes: past it the
+  // socket is destroyed, so a pre-auth client cannot grow memory by
+  // streaming without ever completing a line/literal.
+  constructor(sock, onActivity, maxBuffer = 8 * 1024 * 1024) {
+    this.sock = sock; this.chunks = []; this.buffered = 0; this.closed = false;
+    this.maxBuffer = Number.isFinite(maxBuffer) && maxBuffer > 0 ? maxBuffer : 8 * 1024 * 1024;
     this.waiters = new Set(); this.onActivity = onActivity;
-    this._onData = (chunk) => { this.onActivity?.(); this.buffer = this.buffer.length ? Buffer.concat([this.buffer, chunk]) : Buffer.from(chunk); this._wake(); };
+    this._onData = (chunk) => {
+      this.onActivity?.();
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (this.buffered + buf.length > this.maxBuffer) {
+        this.closed = true; this._wake();
+        try { sock.destroy(); } catch { /* already gone */ }
+        return;
+      }
+      this.chunks.push(buf); this.buffered += buf.length; this._wake();
+    };
     this._onGone = () => { this.closed = true; this._wake(); };
     sock.on('data', this._onData);
     sock.on('end', this._onGone); sock.on('close', this._onGone); sock.on('error', this._onGone);
   }
   _wake() { for (const r of this.waiters) r(); this.waiters.clear(); }
   _wait() { return new Promise((r) => this.waiters.add(r)); }
+  _materialize() {
+    if (this.chunks.length === 0) return Buffer.alloc(0);
+    if (this.chunks.length === 1) return this.chunks[0];
+    const all = Buffer.concat(this.chunks, this.buffered);
+    this.chunks = [all];
+    return all;
+  }
+  _take(n) {
+    const all = this._materialize();
+    const out = Buffer.from(all.subarray(0, n));
+    const rest = all.subarray(n);
+    this.chunks = rest.length ? [rest] : [];
+    this.buffered = rest.length;
+    return out;
+  }
   detach() {
     this.sock.removeListener('data', this._onData);
     this.sock.removeListener('end', this._onGone);
     this.sock.removeListener('close', this._onGone);
     this.sock.removeListener('error', this._onGone);
-    const leftover = this.buffer;
-    this.buffer = Buffer.alloc(0);
+    const leftover = this._materialize();
+    this.chunks = []; this.buffered = 0;
     return leftover;
   }
-  unread(buf) { this.buffer = Buffer.concat([Buffer.from(buf), this.buffer]); }
+  unread(buf) {
+    const b = Buffer.from(buf);
+    this.chunks.unshift(b); this.buffered += b.length;
+  }
+  _tooLong() { const e = new Error('line too long'); e.code = 'LINE_TOO_LONG'; return e; }
+  _eof() { const e = new Error('eof'); e.code = 'EOF'; return e; }
   async readLine(maxBytes) {
     for (;;) {
-      const i = this.buffer.indexOf(0x0a);
+      const all = this._materialize();
+      const i = all.indexOf(0x0a);
       if (i >= 0) {
-        let line = this.buffer.subarray(0, i);
+        if (i > maxBytes) throw this._tooLong();
+        let line = all.subarray(0, i);
         if (line.length && line[line.length - 1] === 0x0d) line = line.subarray(0, -1);
-        this.buffer = this.buffer.subarray(i + 1);
-        return Buffer.from(line);
+        const out = Buffer.from(line);
+        const rest = all.subarray(i + 1);
+        this.chunks = rest.length ? [rest] : []; this.buffered = rest.length;
+        return out;
       }
-      if (this.buffer.length > maxBytes) { const e = new Error('line too long'); e.code = 'LINE_TOO_LONG'; throw e; }
-      if (this.closed) { const e = new Error('eof'); e.code = 'EOF'; throw e; }
+      if (this.buffered > maxBytes) throw this._tooLong();
+      if (this.closed) throw this._eof();
       await this._wait();
     }
   }
   async readLineWithTimeout(maxBytes, timeoutMs) {
     const deadline = Date.now() + timeoutMs;
     for (;;) {
-      const i = this.buffer.indexOf(0x0a);
+      const all = this._materialize();
+      const i = all.indexOf(0x0a);
       if (i >= 0) {
-        let line = this.buffer.subarray(0, i);
+        if (i > maxBytes) throw this._tooLong();
+        let line = all.subarray(0, i);
         if (line.length && line[line.length - 1] === 0x0d) line = line.subarray(0, -1);
-        this.buffer = this.buffer.subarray(i + 1);
-        return Buffer.from(line);
+        const out = Buffer.from(line);
+        const rest = all.subarray(i + 1);
+        this.chunks = rest.length ? [rest] : []; this.buffered = rest.length;
+        return out;
       }
-      if (this.buffer.length > maxBytes) { const e = new Error('line too long'); e.code = 'LINE_TOO_LONG'; throw e; }
-      if (this.closed) { const e = new Error('eof'); e.code = 'EOF'; throw e; }
+      if (this.buffered > maxBytes) throw this._tooLong();
+      if (this.closed) throw this._eof();
       const remain = deadline - Date.now();
       if (remain <= 0) return null;
       let timer = null;
@@ -236,13 +280,11 @@ class Reader {
     }
   }
   async readExact(n) {
-    while (this.buffer.length < n) {
-      if (this.closed) { const e = new Error('eof'); e.code = 'EOF'; throw e; }
+    while (this.buffered < n) {
+      if (this.closed) throw this._eof();
       await this._wait();
     }
-    const out = this.buffer.subarray(0, n);
-    this.buffer = this.buffer.subarray(n);
-    return Buffer.from(out);
+    return this._take(n);
   }
 }
 
@@ -255,15 +297,17 @@ class CmdError extends Error {
 function expandPlaceholders(s, literals) {
   return String(s).replace(/\x01(\d+)\x02/g, (_, i) => (literals[Number(i)] ?? Buffer.alloc(0)).toString('latin1'));
 }
+const MAX_TOKEN_DEPTH = 32;
 function tokenize(str, literals) {
   let i = 0; const n = str.length;
   const skip = () => { while (i < n && (str[i] === ' ' || str[i] === '\t')) i++; };
-  function parseOne() {
+  function parseOne(depth = 0) {
+    if (depth > MAX_TOKEN_DEPTH) throw new CmdError('BAD', 'Too deeply nested');
     skip(); if (i >= n) return null;
     const c = str[i];
     if (c === '(') {
       i++; const items = [];
-      for (;;) { skip(); if (i >= n) throw new CmdError('BAD', 'Unbalanced parenthesis'); if (str[i] === ')') { i++; break; } items.push(parseOne()); }
+      for (;;) { skip(); if (i >= n) throw new CmdError('BAD', 'Unbalanced parenthesis'); if (str[i] === ')') { i++; break; } items.push(parseOne(depth + 1)); }
       return { kind: 'list', items, value: '' };
     }
     if (c === '"') {
@@ -294,8 +338,15 @@ function tokenize(str, literals) {
 }
 const tokVal = (t) => (t ? String(t.value ?? '') : '');
 function flattenValues(tokens) {
+  // Iterative: nesting depth is bounded by the tokenizer, but never trust
+  // a caller-constructed tree enough to recurse on attacker depth.
   const out = [];
-  for (const t of tokens || []) { if (t.kind === 'list') out.push(...flattenValues(t.items)); else out.push(t); }
+  const stack = [...(tokens || [])].reverse();
+  while (stack.length) {
+    const t = stack.pop();
+    if (t && t.kind === 'list') for (let k = t.items.length - 1; k >= 0; k--) stack.push(t.items[k]);
+    else out.push(t);
+  }
   return out;
 }
 
@@ -441,7 +492,14 @@ export default {
     const emitFn = typeof ctx.emit === 'function' ? ctx.emit : (ctx.events?.emit || ctx.events?.record || ctx.telemetry?.record || ctx.record || null);
     const captureFn = typeof ctx.capture === 'function' ? ctx.capture : (ctx.capture?.record || null);
     const censorObj = ctx.censor || null;
-    const censorText = (v) => { try { return censorObj?.text ? censorObj.text(String(v ?? '')) : String(v ?? ''); } catch { return String(v ?? ''); } };
+    // Fail closed when a censor is configured but throws: a raw secret must
+    // never fall through to the log. (No censor configured = standalone use,
+    // value passes as-is, same as the other listeners.)
+    const censorText = (v, login = false) => {
+      const s = String(v ?? '');
+      if (!censorObj?.text) return s;
+      try { return censorObj.text(s, login); } catch { return `[hidden:${createHash('sha256').update(s).digest('hex').slice(0, 10)}]`; }
+    };
     const passMark = (pw) => {
       if (!pw) return '';
       try { if (world.isToken && world.isToken(pw)) return pw; } catch { /* ignore */ }
@@ -512,6 +570,7 @@ export default {
     // -- logical line reader (handles synchronising literals) ----------------
     async function readLogical(session) {
       const segments = []; const literals = [];
+      let literalBytes = 0;
       let line = await session.reader.readLine(lineMax);
       let firstLine = null;
       for (;;) {
@@ -526,9 +585,13 @@ export default {
         }
         if (!isLiteral) { segments.push({ text }); break; }
         const size = Number(m[1]);
-        if (!Number.isSafeInteger(size) || size > maxLiteral) {
+        // Per-literal cap above, plus a per-command ceiling: retention is
+        // cumulative across literals, so count and total bytes both count
+        // against maxLiteral (a pre-auth APPEND loop must not OOM us).
+        if (!Number.isSafeInteger(size) || size > maxLiteral || literalBytes + size > maxLiteral || literals.length >= 64) {
           const e = new Error('literal too big'); e.code = 'LITERAL_TOO_BIG'; e.firstLine = firstLine; throw e;
         }
+        literalBytes += size;
         segments.push({ text: text.slice(0, m.index) });
         if (!m[2]) await writeRaw(session, '+ Ready for literal data\r\n');
         const lit = await session.reader.readExact(size);
@@ -579,7 +642,7 @@ export default {
         session.idleTimer.unref?.();
       };
       session.armIdle = armIdle;
-      session.reader = new Reader(sock, armIdle);
+      session.reader = new Reader(sock, armIdle, Math.max(4 * 1024 * 1024, maxLiteral * 2 + lineMax));
       if (absoluteMs > 0) { session.absTimer = setTimeout(() => { try { session.socket.destroy(); } catch { /* ignore */ } }, absoluteMs); session.absTimer.unref?.(); }
       armIdle();
       const emit = (ev) => {
@@ -589,7 +652,7 @@ export default {
       const emitCmd = (method, word, extra = {}) => {
         if (!floodOk(session, method)) return;
         const status = word === 'OK' ? 200 : word === 'BAD' ? 400 : 500;
-        const detail = { cmd: extra.cmd || method, tag: extra.tag, user: extra.user ?? (session.user ? censorText(session.user) : undefined),
+        const detail = { cmd: extra.cmd || method, tag: extra.tag, user: censorText(extra.user ?? session.user ?? '', true) || undefined,
           passMark: extra.passMark, authOk: extra.authOk, attempt: extra.attempt, mailbox: extra.mailbox || session.selected?.name || 'INBOX',
           uids: extra.uids, search: extra.search, dataBytes: extra.dataBytes, dataSha256: extra.dataSha256, subject: extra.subject,
           issuer: extra.issuer };
@@ -709,7 +772,7 @@ export default {
           session.socket = tlsSock;
           session.tls = true;
           session.user = null; session.box = null; session.person = null; session.selected = null; session.boxNow = null; session.authAttempts = 0;
-          session.reader = new Reader(tlsSock, session.armIdle);
+          session.reader = new Reader(tlsSock, session.armIdle, Math.max(4 * 1024 * 1024, maxLiteral * 2 + lineMax));
           return { word: 'OK', extra: { tag, tls: 'starttls' } };
         }
         case 'LOGIN': {

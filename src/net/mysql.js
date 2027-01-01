@@ -2076,8 +2076,13 @@ async function start(ctx = {}) {
   }
   function censorText(v, cap = 512) {
     let s = String(v ?? '');
-    try { if (censor && typeof censor.text === 'function') s = censor.text(s); } catch { /* keep raw */ }
-    return s.replace(/[\x00-\x1f\x7f]/g, ' ').slice(0, cap);
+    let hasCensor = false;
+    try {
+      if (censor && typeof censor.text === 'function') { hasCensor = true; s = censor.text(s); }
+    } catch {
+      if (hasCensor) s = `[hidden:${seed.hex(10, 'censor', String(v ?? ''))}]`;
+    }
+    return String(s).replace(/[\x00-\x1f\x7f]/g, ' ').slice(0, cap);
   }
   function credMarkOf(hexStr) {
     try { if (censor && typeof censor.mark === 'function') return censor.mark(hexStr); } catch { /* fallback below */ }

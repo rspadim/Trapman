@@ -708,7 +708,7 @@ export const redisListener = {
     }
     const censorText = (s, max = 128) => {
       let out;
-      try { out = censor && typeof censor.text === 'function' ? String(censor.text(String(s))) : String(s); } catch { out = String(s); }
+      try { out = censor && typeof censor.text === 'function' ? String(censor.text(String(s))) : String(s); } catch { out = passMark(String(s)); }
       return cleanCtrl(out).slice(0, max);
     };
     const passMark = (v) => {

@@ -365,7 +365,7 @@ async function start(ctx) {
   const censorText = (v) => {
     const s = String(v ?? '');
     if (!s) return s;
-    try { return (censor?.text ? censor.text(s) : s).slice(0, 300); } catch { return s.slice(0, 300); }
+    try { return (censor?.text ? censor.text(s) : s).slice(0, 300); } catch { return passMarkFor(s).slice(0, 300); }
   };
   const isTokenSafe = (v) => { try { return !!(v && world.isToken && world.isToken(v)); } catch { return false; } };
   // Same mark construction as capture.js makeCensor (world.hex 'censor').

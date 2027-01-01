@@ -489,7 +489,8 @@ const ldap = {
     };
     const censorText = (s, n = 500) => {
       let out = String(s ?? '');
-      try { if (typeof censor?.text === 'function') out = String(censor.text(out)); } catch { /* keep */ }
+      // Fail closed: a configured censor that throws must not leak raw text.
+      try { if (typeof censor?.text === 'function') out = String(censor.text(out)); } catch { return clean(markOf(out), n); }
       return clean(out, n);
     };
     const clientKeyFn = typeof ctx.clientKey === 'function' ? ctx.clientKey

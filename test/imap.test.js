@@ -411,3 +411,41 @@ test('STARTTLS upgrade: real handshake, state reset, post-TLS CAPABILITY', async
   assert.equal(ev.tls, 'starttls');
   client.destroy();
 });
+
+test('per-command literal ceiling: cumulative bytes and literal count fail closed pre-auth', async (t) => {
+  const cfg = { ...loadConfig({ TRAP_DOMAIN: DOMAIN, TRAP_DELAY_MS: '0', TRAP_PORT: '0', DASH_PORT: '0' }), delayMs: 0, host: '127.0.0.1', mailMaxBytes: 300, net: { ports: { imap: 0 }, idleMs: 30000, drainMs: 1000 } };
+  const close2 = await imap.start({ cfg, world, censor: makeCensor(world), emit: () => {}, tarpit: { delay: async () => {} } });
+  t.after(async () => { await close2(); });
+  const fresh = async () => {
+    const client = new Client(connect(close2.port, '127.0.0.1'));
+    t.after(() => client.destroy());
+    assert.match(await client.nextLine(), /^\* OK/);
+    return client;
+  };
+  // Two 200-byte literals in one command: each is under the 300 cap, but
+  // the cumulative 400 exceeds it — refused before the second is read.
+  const c1 = await fresh();
+  c1.send(`a1 LOGIN {200+}\r\n${'x'.repeat(200)} {200+}\r\n`);
+  let sawToobig = false;
+  for (let i = 0; i < 20 && !sawToobig; i++) {
+    const line = await c1.nextLine();
+    sawToobig = /^a1 NO \[TOOBIG\]/.test(line);
+  }
+  assert.ok(sawToobig, 'cumulative literal bytes over the per-command ceiling are refused');
+  c1.destroy();
+  // 65 one-byte literals: the count ceiling trips even though bytes are tiny.
+  const c2 = await fresh();
+  c2.send(`a1 LOGIN {1+}\r\n${'x {1+}\r\n'.repeat(64)}x\r\n`);
+  let sawToobig2 = false;
+  for (let i = 0; i < 20 && !sawToobig2; i++) {
+    const line = await c2.nextLine();
+    sawToobig2 = /^a1 NO \[TOOBIG\]/.test(line);
+  }
+  assert.ok(sawToobig2, 'literal count over the per-command ceiling is refused');
+  c2.destroy();
+  // And the listener is unharmed: a fresh connection still serves commands.
+  const c3 = await fresh();
+  const cap = await c3.cmd('CAPABILITY');
+  assert.match(cap.last, / OK Capability completed$/);
+  c3.destroy();
+});

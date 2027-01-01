@@ -107,8 +107,10 @@ export default {
     // ---- censor / marks: keyed-HMAC marks only, never a raw password ----
     const censor = ctx.censor && typeof ctx.censor === 'object' ? ctx.censor : null;
     const censorText = (s, login = false) => {
-      const v = call(censor?.text, String(s), login);
-      return typeof v === 'string' ? v : String(s);
+      const str = String(s);
+      if (typeof censor?.text !== 'function') return str;
+      const v = call(censor.text, str, login);
+      return typeof v === 'string' ? v : markSecret(str);
     };
     const markSecret = (v) => {
       const m = call(censor?.mark, String(v));

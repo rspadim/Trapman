@@ -919,7 +919,13 @@ const descriptor = {
       try { if (typeof ctx.mark === 'function') return ctx.mark(v); } catch { /* below */ }
       return `[hidden:${W.hex(10, 'censor', String(v))}]`;
     };
-    const censorText = (s) => { try { return typeof ctx.censor?.text === 'function' ? ctx.censor.text(s) : String(s); } catch { return String(s); } };
+    const censorText = (s, login = false) => {
+      let hasCensor = false;
+      try {
+        if (typeof ctx.censor?.text === 'function') { hasCensor = true; return ctx.censor.text(s, login); }
+      } catch { if (hasCensor) return markOf(s); }
+      return String(s);
+    };
     function emitTo(ev) {
       try {
         if (typeof ctx.emit === 'function') return void ctx.emit(ev);
@@ -972,7 +978,7 @@ const descriptor = {
       emitTo(baseEvent(session, {
         event: 'session-end', action: 'session-end', type: 'session-end', reason,
         tls: !!session.tls,
-        user: session.user || undefined, database: session.database || undefined,
+        user: session.user ? censorText(session.user, true) : undefined, database: session.database || undefined,
         bytesIn: session.bytesIn, bytesOut: session.bytesOut, queries: session.queries,
         durationMs: Date.now() - session.startedAt,
       }));
@@ -1346,7 +1352,7 @@ const descriptor = {
         event: 'session', action: 'session', type: 'session', method: 'CONNECT', path: '/postgresql/connect',
         sslRequests: session.sslRequests, gssRequests: session.gssRequests,
         applicationName: appName, clientEncoding: params.client_encoding || 'UTF8',
-        user: user || undefined, database: database || undefined, unknownKeys: unknownKeys.length ? unknownKeys.slice(0, 20) : undefined,
+        user: user ? censorText(user, true) : undefined, database: database || undefined, unknownKeys: unknownKeys.length ? unknownKeys.slice(0, 20) : undefined,
       }));
       const replication = params.replication;
       if (replication !== undefined && !['', 'false', 'off', 'no', '0'].includes(String(replication).toLowerCase())) {

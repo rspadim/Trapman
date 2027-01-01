@@ -862,8 +862,15 @@ const wireguard = {
     let censor = (ctx.censor && typeof ctx.censor === 'object') ? ctx.censor : null;
     if (!censor && W) { try { censor = makeCensor(W); } catch { censor = null; } }
     const censorText = (s, max = 128) => {
-      let out;
-      try { out = censor && typeof censor.text === 'function' ? String(censor.text(String(s))) : String(s); } catch { out = String(s); }
+      let out = String(s);
+      let hasCensor = false;
+      try {
+        if (censor && typeof censor.text === 'function') { hasCensor = true; out = String(censor.text(String(s))); }
+      } catch {
+        if (hasCensor) {
+          try { out = `[hidden:${wHex(10, 'censor', String(s))}]`; } catch { out = '[hidden:wireguard]'; }
+        }
+      }
       return cleanCtrl(out, max);
     };
     // HMAC-style mark for the client static key: same value -> same mark,

@@ -136,7 +136,7 @@ export const pop3 = {
       } catch { /* ignore */ }
     };
     const censorText = (s) => {
-      try { if (ctx.censor && typeof ctx.censor.text === 'function') return String(ctx.censor.text(s)).slice(0, 300); } catch { /* ignore */ }
+      try { if (ctx.censor && typeof ctx.censor.text === 'function') return String(ctx.censor.text(s)).slice(0, 300); } catch { return markSecret(String(s)).slice(0, 300); }
       return String(s).slice(0, 300);
     };
     // Same mark makeCensor produces (capture.js): [hidden:<hex(10,'censor',v)>].

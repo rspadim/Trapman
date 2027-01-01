@@ -446,7 +446,7 @@ const whois = {
       const clean = sanitizeText(s);
       try {
         if (censor && typeof censor.text === 'function') return sanitizeText(censor.text(clean));
-      } catch { /* fall through to the plainly sanitized text */ }
+      } catch { return `[hidden:${typeof world.hex === 'function' ? world.hex(10, 'censor', clean) : 'whois'}]`; }
       return clean;
     };
     const clientKeyFn = typeof ctx.clientKey === 'function' ? ctx.clientKey
