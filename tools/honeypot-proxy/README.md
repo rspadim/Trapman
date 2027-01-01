@@ -126,8 +126,9 @@ cd tools/honeypot-proxy/out
 `nginx -s reload`.
 
 Tuning is per audience: real routes keep generous timeouts/body size,
-websocket upgrades and a high request budget, so normal clients see no
-difference from connecting directly. Decoy routes throttle bursty
+websocket upgrades and no edge throttling at all (no rate or connection
+limits on real routes — a shared office/NAT IP must never be punished),
+so normal clients see no difference from connecting directly. Decoy routes throttle bursty
 explorers at the edge (low request rate, long timeouts, tiny connection
 cap) on top of the honeypot's own delays.
 

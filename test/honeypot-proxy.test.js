@@ -96,7 +96,10 @@ test('renderProxy is deterministic and contains real, decoy, stream and default 
   assert.match(a.nginx, /server_tokens off;/);
   assert.match(a.nginx, /limit_req_zone .*zone=decoy_req:10m rate=10r\/s;/);
   assert.match(a.nginx, /limit_req zone=decoy_req burst=20 nodelay;/);
-  assert.match(a.nginx, /limit_req zone=real_req burst=100 nodelay;/);
+  assert.doesNotMatch(a.nginx, /limit_req zone=real_req/);
+  assert.doesNotMatch(a.nginx, /limit_conn real_conn/);
+  assert.match(a.nginx, /keepalive 32;/);
+  assert.match(a.nginx, /http2 on;/);
   assert.match(a.nginx, /proxy_set_header Upgrade \$http_upgrade;/);
   assert.match(a.compose, /TRAP_TRUST_PROXY: "1"/);
   // explicit default server first on port 80, defaulting to the decoy
@@ -108,7 +111,7 @@ test('renderProxy is deterministic and contains real, decoy, stream and default 
   assert.match(a.nginx, /ssl_certificate\s+\/etc\/nginx\/certs\/fullchain\.pem;/);
   // decoy tuning differs from real tuning
   assert.match(a.nginx, /proxy_read_timeout 300s;/);
-  assert.match(a.nginx, /proxy_read_timeout 60s;/);
+  assert.match(a.nginx, /proxy_read_timeout 300s;/);
   // compose bundle: frontend + placeholder app + honeypot, dashboard loopback-only
   assert.match(a.compose, /frontend:/);
   assert.match(a.compose, /\.\/nginx\.conf:\/etc\/nginx\/nginx\.conf:ro/);
