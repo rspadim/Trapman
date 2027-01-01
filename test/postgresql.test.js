@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
+import tls from 'node:tls';
 import { createHash } from 'node:crypto';
 import pg from '../src/net/postgresql.js';
 import { makeSeed } from '../src/seed.js';
@@ -29,6 +30,7 @@ async function withPg(opts, fn) {
     idleMs: 0,
     ...(opts.authMethod ? { identity: { authMethod: opts.authMethod } } : {}),
     ...(opts.identity ? { identity: opts.identity } : {}),
+    ...(opts.tls === false ? { tls: false } : {}),
   };
   const close = await pg.start(ctx);
   try { return await fn({ port: close.port, events, captured, delays, world, close }); }
@@ -83,9 +85,9 @@ function tagOf(msgs) { const m = msgs.find((x) => x.type === 'C'); return m ? pa
 function errOf(msgs) { const m = msgs.find((x) => x.type === 'E'); return m ? parseError(m.payload) : null; }
 
 class Client {
-  constructor(port) {
+  constructor(port, sock = null) {
     this.buf = Buffer.alloc(0); this.waiters = []; this.closed = false; this.received = 0;
-    this.socket = net.connect(port, '127.0.0.1');
+    this.socket = sock || net.connect(port, '127.0.0.1');
     this.socket.setTimeout(5000, () => this.socket.destroy());
     this.closePromise = new Promise((r) => this.socket.once('close', () => { this.closed = true; r(); }));
     this.socket.on('data', (d) => { this.received += d.length; this.buf = Buffer.concat([this.buf, d]); this.pump(); });
@@ -150,12 +152,12 @@ test('descriptor shape', () => {
   assert.equal(typeof pg.start, 'function');
 });
 
-test('SSL/GSS -> N, startup split across chunks, bounded prestart loop', async () => {
+test('GSS -> N, startup split across chunks, bounded prestart loop (GSS)', async () => {
   await withPg({ authMethod: 'cleartext' }, async ({ port }) => {
     const c = new Client(port);
     c.send(prestart(80877104)); // GSSENCRequest
     assert.equal(await c.readByte(), 0x4e);
-    c.send(prestart(80877103)); // SSLRequest
+    c.send(prestart(80877104)); // GSSENCRequest again: still declines, stays in prestart
     assert.equal(await c.readByte(), 0x4e);
     const frame = startupFrame({ user: 'alice', database: 'appdb' });
     const third = Math.ceil(frame.length / 3);
@@ -168,11 +170,105 @@ test('SSL/GSS -> N, startup split across chunks, bounded prestart loop', async (
     const msgs = await c.readUntil('Z');
     assert.equal(msgs.at(-1).type, 'Z');
     await c.destroy();
-    // Bounded loop: 4 x N, 5th closes.
+    // Bounded loop: 4 x N (GSS), 5th closes.
     const c2 = new Client(port);
-    for (let i = 0; i < 4; i++) { c2.send(prestart(80877103)); assert.equal(await c2.readByte(), 0x4e); }
-    c2.send(prestart(80877103));
+    for (let i = 0; i < 4; i++) { c2.send(prestart(80877104)); assert.equal(await c2.readByte(), 0x4e); }
+    c2.send(prestart(80877104));
     await c2.closePromise;
+  });
+});
+
+test('SSL -> S when TLS disabled falls back to N and plaintext startup still works', async () => {
+  await withPg({ authMethod: 'cleartext', tls: false }, async ({ port }) => {
+    const c = new Client(port);
+    c.send(prestart(80877103)); // SSLRequest
+    assert.equal(await c.readByte(), 0x4e); // 'N'
+    c.send(startupFrame({ user: 'alice', database: 'appdb' }));
+    const first = await c.readMessage();
+    assert.equal(first.type, 'R'); assert.equal(first.payload.readInt32BE(0), 3);
+    c.send(msg('p', cstr('password')));
+    assert.equal((await c.readUntil('Z')).at(-1).type, 'Z');
+    await c.destroy();
+  });
+});
+
+// Raw socket -> SSLRequest -> 'S' -> tls.connect over the same socket.
+// Returns { client, cert } with the Client framed over the TLSSocket.
+async function tlsClient(port, servername = 'db.tarnwick.localhost') {
+  const raw = net.connect(port, '127.0.0.1');
+  raw.setTimeout(5000, () => raw.destroy());
+  await new Promise((res, rej) => { raw.once('connect', res); raw.once('error', rej); });
+  raw.write(prestart(80877103));
+  const accepted = await new Promise((res, rej) => {
+    const timer = setTimeout(() => rej(new Error('timeout waiting for S')), 5000);
+    raw.once('data', (d) => { clearTimeout(timer); res(d[0]); });
+    raw.once('error', (e) => { clearTimeout(timer); rej(e); });
+  });
+  assert.equal(accepted, 0x53, "SSLRequest answered 'S'");
+  const sock = tls.connect({ socket: raw, rejectUnauthorized: false, servername });
+  sock.on('error', () => {});
+  await new Promise((res, rej) => { sock.once('secureConnect', res); sock.once('error', rej); });
+  const client = new Client(port, sock);
+  return { client, sock, cert: sock.getPeerCertificate() };
+}
+
+test('TLS upgrade: SSLRequest -> S, StartupMessage+cleartext auth+query inside TLS', async () => {
+  // Harness world domain is loadConfig's default tarnwick.localhost.
+  await withPg({ authMethod: 'cleartext' }, async ({ port, events, world }) => {
+    const { client: c, cert } = await tlsClient(port);
+    assert.equal(cert.subject.CN, 'db.tarnwick.localhost');
+    assert.match(cert.subjectaltname || '', /db\.tarnwick\.localhost/);
+    assert.match(cert.fingerprint256 || '', /^[0-9A-F]{2}(:[0-9A-F]{2}){31}$/);
+    const msgs = await login(c, { user: 'alice', database: 'appdb', password: 'password' });
+    assert.deepEqual(msgs.map((m) => m.type), ['R', ...Array(13).fill('S'), 'K', 'Z']);
+    const qmsgs = await query(c, 'SELECT version()');
+    assert.deepEqual(qmsgs.map((m) => m.type), ['T', 'D', 'C', 'Z']);
+    assert.ok(parseDataRow(qmsgs[1].payload)[0].startsWith('PostgreSQL '));
+    assert.ok(events.some((e) => e.event === 'tls-upgrade' && e.tls === true), JSON.stringify(events.filter((e) => e.event?.includes?.('tls'))));
+    assert.ok(events.some((e) => e.action === 'ssl-request' && e.tls === 'available'), JSON.stringify(events.map((e) => e.action)));
+    void world;
+    await c.destroy();
+  });
+});
+
+test('TLS upgrade: MD5 auth inside TLS completes and queries work', async () => {
+  await withPg({ authMethod: 'md5' }, async ({ port }) => {
+    const { client: c } = await tlsClient(port);
+    const msgs = await login(c, { user: 'bob', database: 'shop', password: 'postgres' });
+    assert.deepEqual(msgs.map((m) => m.type), ['R', ...Array(13).fill('S'), 'K', 'Z']);
+    const qmsgs = await query(c, 'SELECT 1');
+    assert.deepEqual(rowsOf(qmsgs), [['1']]);
+    await c.destroy();
+  });
+});
+
+test('TLS cert deterministic: same secret across restarts -> same fingerprint/CN', async () => {
+  const fingerprints = [];
+  for (let restart = 0; restart < 2; restart++) {
+    await withPg({ authMethod: 'cleartext', secret: SECRET }, async ({ port }) => {
+      const { client: c, cert } = await tlsClient(port);
+      fingerprints.push({ fp: cert.fingerprint256, cn: cert.subject.CN, san: cert.subjectaltname });
+      await c.destroy();
+    });
+  }
+  assert.equal(fingerprints[0].fp, fingerprints[1].fp);
+  assert.equal(fingerprints[0].cn, 'db.tarnwick.localhost');
+  assert.equal(fingerprints[0].san, fingerprints[1].san);
+});
+
+test('TLS failure (plaintext after S) closes session, clean error event, server survives', async () => {
+  await withPg({ authMethod: 'cleartext' }, async ({ port, events }) => {
+    const c = new Client(port);
+    c.send(prestart(80877103));
+    assert.equal(await c.readByte(), 0x53); // 'S' granted, then garbage instead of ClientHello
+    c.send(Buffer.from('this is not a TLS ClientHello at all........'));
+    await c.closePromise;
+    await sleep(30);
+    assert.ok(events.some((e) => e.event === 'tls-failed') || events.some((e) => e.event === 'session-end'));
+    // Server still alive for plain clients.
+    const { c: c2 } = await authedClient(port, { password: 'admin' });
+    assert.equal((await query(c2, 'SELECT 1')).at(-1).type, 'Z');
+    await c2.destroy();
   });
 });
 

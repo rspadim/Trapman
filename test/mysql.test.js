@@ -1,6 +1,7 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { connect } from 'node:net';
+import tls from 'node:tls';
 import { createHash } from 'node:crypto';
 import listener from '../src/net/mysql.js';
 import { loadConfig } from '../src/config.js';
@@ -190,7 +191,7 @@ function parseHandshake(hs) {
     consumed: pEnd + 1, totalLen: p.length,
   };
 }
-const CAP = { PROTOCOL_41: 0x200, SECURE_CONNECTION: 0x8000, CONNECT_WITH_DB: 0x8, PLUGIN_AUTH: 0x80000, CONNECT_ATTRS: 0x100000, LENENC: 0x200000, MULTI: 0x10000 };
+const CAP = { PROTOCOL_41: 0x200, SECURE_CONNECTION: 0x8000, CONNECT_WITH_DB: 0x8, PLUGIN_AUTH: 0x80000, CONNECT_ATTRS: 0x100000, LENENC: 0x200000, MULTI: 0x10000, SSL: 0x800 };
 function lenencInt(n) {
   if (n < 251) return Buffer.from([n]);
   const b = Buffer.alloc(3); b[0] = 0xfc; b.writeUInt16LE(n, 1); return b;
@@ -320,6 +321,58 @@ async function ping(client) {
   return parseOk(p.payload);
 }
 
+// --- TLS upgrade client ------------------------------------------------------
+// Handshake (plain) -> 32-byte SSL Connection Request (seq 1, CLIENT_SSL)
+// -> tls.connect over the same socket -> HandshakeResponse41 (seq 2) inside
+// TLS -> server replies continue at seq 3.
+function buildSslRequest(flags = CAP.PROTOCOL_41 | CAP.SSL | CAP.SECURE_CONNECTION | CAP.PLUGIN_AUTH | CAP.LENENC) {
+  const b = Buffer.alloc(32);
+  b.writeUInt32LE(flags >>> 0, 0);
+  b.writeUInt32LE(0x01000000, 4);
+  b[8] = 0xff;
+  return b;
+}
+function writePacket(sock, payload, seq) {
+  const head = Buffer.alloc(4);
+  head.writeUIntLE(payload.length, 0, 3);
+  head[3] = seq & 0xff;
+  sock.write(Buffer.concat([head, payload]));
+}
+async function readOnePacket(sock) {
+  let buf = Buffer.alloc(0);
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { cleanup(); reject(new Error('packet timeout')); }, 5000);
+    const cleanup = () => { clearTimeout(timer); sock.off('data', onData); sock.off('error', onErr); sock.off('close', onClose); };
+    const onData = (d) => {
+      buf = Buffer.concat([buf, d]);
+      if (buf.length >= 4) {
+        const len = buf.readUIntLE(0, 3);
+        if (buf.length >= 4 + len) {
+          const pkt = { seq: buf[3], payload: Buffer.from(buf.subarray(4, 4 + len)) };
+          cleanup();
+          resolve(pkt);
+        }
+      }
+    };
+    const onErr = (e) => { cleanup(); reject(e); };
+    const onClose = () => { cleanup(); reject(new Error('closed')); };
+    sock.on('data', onData); sock.on('error', onErr); sock.on('close', onClose);
+  });
+}
+async function connectTlsClient(port) {
+  const sock = connect(port, '127.0.0.1');
+  await new Promise((res, rej) => { sock.once('connect', res); sock.once('error', rej); });
+  const hs = await readOnePacket(sock);
+  const info = parseHandshake(hs);
+  assert.equal(info.caps & CAP.SSL, CAP.SSL, 'server advertises CLIENT_SSL');
+  writePacket(sock, buildSslRequest(), 1);
+  const tlsSock = tls.connect({ socket: sock, rejectUnauthorized: false, servername: 'db.tarnwick.localhost' });
+  tlsSock.on('error', () => {});
+  await new Promise((res, rej) => { tlsSock.once('secureConnect', res); tlsSock.once('error', rej); });
+  const client = new RawClient(tlsSock);
+  return { client, sock: tlsSock, info, cert: tlsSock.getPeerCertificate() };
+}
+
 // --- tests -------------------------------------------------------------------
 test('handshake: version, salt, caps, thread id, plugin (injected world)', async (t) => {
   const { port, world } = await startServer(t);
@@ -336,8 +389,8 @@ test('handshake: version, salt, caps, thread id, plugin (injected world)', async
   assert.equal(info.salt2Term, 0);
   assert.ok(info.reservedZero);
   assert.equal(info.consumed, info.totalLen);
-  assert.equal(info.caps, 0x003fa20d);
-  assert.equal(info.caps & 0x0800, 0, 'no SSL');
+  assert.equal(info.caps, 0x003faa0d);
+  assert.equal(info.caps & 0x0800, 0x0800, 'CLIENT_SSL advertised (deterministic cert built)');
   assert.equal(info.caps & 0x01000000, 0, 'no DEPRECATE_EOF');
   assert.equal(info.caps & 0x0020, 0, 'no COMPRESS');
   const seed = world.seed;
@@ -793,6 +846,73 @@ test('limits: oversize header closes connection with protocol event', async (t) 
   const proto = events.find((e) => e.event === 'mysql.protocol');
   assert.ok(proto);
   assert.match(proto.detail, /oversize/);
+});
+
+test('TLS upgrade: SSL request (seq 1) -> TLS -> caching login (seq 2) -> AuthMoreData seq 3, OK seq 4, query works', async (t) => {
+  const { port, events } = await startServer(t);
+  const { client, info, cert } = await connectTlsClient(port);
+  t.after(() => client.destroy());
+  assert.equal(cert.subject.CN, 'db.tarnwick.localhost');
+  assert.match(cert.subjectaltname || '', /db\.tarnwick\.localhost/);
+  assert.match(cert.fingerprint256 || '', /^[0-9A-F]{2}(:[0-9A-F]{2}){31}$/);
+  client.send(buildAuthResponse({ user: 'root', scramble: cachingScramble('rootpass123', info.salt), flags: CAP.SSL, db: 'appdb' }), 2);
+  const md = await client.readPacket();
+  assert.deepEqual([...md.payload], [0x01, 0x03]);
+  assert.equal(md.seq, 3, 'AuthMoreData continues sequence across TLS upgrade');
+  const okPkt = await client.readPacket();
+  assert.equal(okPkt.seq, 4);
+  assert.equal(okPkt.payload[0], 0x00);
+  const rs = await queryResult(client, 'SELECT @@version');
+  assert.deepEqual(rs.rows, [['8.0.42']]);
+  await ping(client);
+  assert.ok(events.some((e) => e.event === 'mysql.tls' && e.status === 200 && e.tls === true), JSON.stringify(events.map((e) => e.event)));
+  const authEv = events.find((e) => e.event === 'mysql.auth');
+  assert.equal(authEv.result, 'ok');
+});
+
+test('TLS upgrade: native login (seq 2) -> OK seq 3 without AuthMoreData', async (t) => {
+  const { port } = await startServer(t);
+  const { client, info } = await connectTlsClient(port);
+  t.after(() => client.destroy());
+  client.send(buildAuthResponse({ user: 'alice', scramble: nativeScramble('alicepw456', info.salt), plugin: 'mysql_native_password', flags: CAP.SSL }), 2);
+  const okPkt = await client.readPacket();
+  assert.equal(okPkt.seq, 3);
+  assert.equal(okPkt.payload[0], 0x00);
+  await ping(client);
+});
+
+test('TLS cert deterministic: same secret+nonce across restarts -> same fingerprint/CN', async (t) => {
+  const seen = [];
+  for (let restart = 0; restart < 2; restart++) {
+    const { port, close } = await startServer(t);
+    const { client, cert } = await connectTlsClient(port);
+    seen.push({ fp: cert.fingerprint256, cn: cert.subject.CN, san: cert.subjectaltname });
+    client.destroy();
+    await close();
+  }
+  assert.equal(seen[0].fp, seen[1].fp);
+  assert.equal(seen[0].cn, 'db.tarnwick.localhost');
+  assert.equal(seen[0].san, seen[1].san);
+});
+
+test('TLS failure: garbage instead of ClientHello closes connection, server survives for plain clients', async (t) => {
+  const { port, events } = await startServer(t);
+  const sock = connect(port, '127.0.0.1');
+  await new Promise((res, rej) => { sock.once('connect', res); sock.once('error', rej); });
+  const hs = await readOnePacket(sock);
+  parseHandshake(hs);
+  writePacket(sock, buildSslRequest(), 1);
+  sock.write(Buffer.from('this is not a TLS ClientHello at all........'));
+  const closed = new Promise((r) => sock.once('close', r));
+  await closed;
+  await new Promise((r) => setTimeout(r, 50));
+  assert.ok(
+    events.some((e) => e.event === 'mysql.tls' && e.status === 400) || events.some((e) => e.event === 'mysql.protocol' && /tls/.test(e.detail || '')),
+    JSON.stringify(events.filter((e) => e.event === 'mysql.tls' || e.event === 'mysql.protocol')),
+  );
+  const { client } = await authOk(port);
+  t.after(() => client.destroy());
+  await ping(client);
 });
 
 test('closeFn: stops accepting new connections', async (t) => {

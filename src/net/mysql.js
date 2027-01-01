@@ -4,7 +4,11 @@
 // fallback built here). Contract: { name, defaultPort, transport, start(ctx)
 // -> closeFn } where closeFn is callable and also carries .port/.close/.drain.
 import { createServer } from 'node:net';
-import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { TLSSocket, createSecureContext } from 'node:tls';
+import {
+  createECDH, createHash, createHmac, createPrivateKey, createPublicKey,
+  createVerify, randomBytes, randomUUID, timingSafeEqual, X509Certificate,
+} from 'node:crypto';
 
 const MAX_PACKET = 0xffffff;
 const MAX_INBOUND = 65536;
@@ -17,9 +21,11 @@ const NOT_SUPPORTED_MSG = 'This command is not supported in the prepared stateme
 const WEAK_POOL = ['password', 'admin123', 'letmein', 'changeme', 'qwerty123', 'P@ssw0rd', 'mysql123', 'secret99', 'toor1234', 'welcome1'];
 // Server caps: LONG_PASSWORD|LONG_FLAG|CONNECT_WITH_DB|PROTOCOL_41|TRANSACTIONS|
 // SECURE_CONNECTION|MULTI_STATEMENTS|MULTI_RESULTS|PS_MULTI_RESULTS|PLUGIN_AUTH|
-// CONNECT_ATTRS|PLUGIN_AUTH_LENENC_CLIENT_DATA = 0x003FA20D. SSL, COMPRESS,
+// CONNECT_ATTRS|PLUGIN_AUTH_LENENC_CLIENT_DATA = 0x003FA20D. COMPRESS,
 // DEPRECATE_EOF, SESSION_TRACK deliberately off (spec sections 2 and 8).
+// CLIENT_SSL (0x0800) is added only when a deterministic cert was built.
 const SERVER_CAPS = 0x0001 | 0x0004 | 0x0008 | 0x0200 | 0x2000 | 0x8000 | 0x10000 | 0x20000 | 0x40000 | 0x80000 | 0x100000 | 0x200000;
+const CLIENT_SSL = 0x0800;
 const CLIENT_PROTOCOL_41 = 0x0200;
 const CLIENT_CONNECT_WITH_DB = 0x0008;
 const CLIENT_PLUGIN_AUTH = 0x80000;
@@ -162,6 +168,179 @@ function dummyScramble(plugin, salt) {
   else cachingScramble(junk, salt);
 }
 
+// --- secret-derived TLS cert (DER X.509, self-contained copy) ----------------
+// Pattern copied from src/net/smtp.js (integrator dedups later): a minimal
+// X.509 v3 ECDSA P-256/SHA-256 self-signed cert built by hand. Deterministic:
+// private scalar, serial and validity all derive from the secret/world epoch,
+// so the fingerprint is identical across restarts for the same secret.
+const certText = (v, n = 64) => String(v ?? '').replace(/[\x00-\x1f\x7f]/g, ' ').slice(0, n);
+function derLen(n) {
+  if (n < 0x80) return Buffer.from([n]);
+  const b = [];
+  for (let v = n; v > 0; v >>= 8) b.unshift(v & 0xff);
+  return Buffer.from([0x80 | b.length, ...b]);
+}
+const tlv = (tag, content) => Buffer.concat([Buffer.from([tag]), derLen(content.length), content]);
+const derSeq = (...parts) => tlv(0x30, Buffer.concat(parts));
+const derSet = (...parts) => tlv(0x31, Buffer.concat(parts));
+const derOctet = (b) => tlv(0x04, b);
+const derBit = (b, unused = 0) => tlv(0x03, Buffer.concat([Buffer.from([unused]), b]));
+const derBool = (v) => tlv(0x01, Buffer.from([v ? 0xff : 0x00]));
+const derUtf8 = (s) => tlv(0x0c, Buffer.from(certText(s, 64), 'utf8'));
+const derIntSmall = (n) => tlv(0x02, Buffer.from([n]));
+function derIntFromBuffer(b) {
+  let v = Buffer.from(b);
+  while (v.length > 1 && v[0] === 0) v = v.subarray(1);
+  if (!v.length || v[0] & 0x80) v = Buffer.concat([Buffer.from([0]), v]);
+  return tlv(0x02, v);
+}
+function derOid(dotted) {
+  const p = dotted.split('.').map(Number), out = [40 * p[0] + p[1]];
+  for (const n of p.slice(2)) {
+    const enc = [n & 0x7f], v0 = n >> 7;
+    for (let v = v0; v > 0; v >>= 7) enc.unshift(0x80 | (v & 0x7f));
+    for (let i = 0; i < enc.length - 1; i++) enc[i] |= 0x80;
+    if (enc.length > 1) enc[0] |= 0x80;
+    out.push(...enc);
+  }
+  return tlv(0x06, Buffer.from(out));
+}
+function derTime(ms) {
+  const d = new Date(ms), p = (n, w = 2) => String(n).padStart(w, '0');
+  const y = d.getUTCFullYear();
+  const body = `${p(d.getUTCMonth() + 1)}${p(d.getUTCDate())}${p(d.getUTCHours())}${p(d.getUTCMinutes())}${p(d.getUTCSeconds())}Z`;
+  return y >= 1950 && y <= 2049
+    ? tlv(0x17, Buffer.from(p(y % 100) + body, 'ascii'))
+    : tlv(0x18, Buffer.from(p(y, 4) + body, 'ascii'));
+}
+const EC_OID = '1.2.840.10045.2.1', P256_OID = '1.2.840.10045.3.1.7', SIG_OID = '1.2.840.10045.4.3.2';
+// RFC 6979 deterministic ECDSA (P-256/SHA-256): OpenSSL's signer randomises
+// k, which would change the certificate fingerprint on every restart.
+function modInv(a, m) {
+  let [oldR, r] = [((a % m) + m) % m, m], [oldS, s] = [1n, 0n];
+  while (r !== 0n) {
+    const q = oldR / r;
+    [oldR, r] = [r, oldR - q * r];
+    [oldS, s] = [s, oldS - q * s];
+  }
+  return ((oldS % m) + m) % m;
+}
+function ecdsaSignDeterministic(privBytes, order, msgBytes) {
+  const h1 = createHash('sha256').update(msgBytes).digest();
+  const z = BigInt('0x' + h1.toString('hex')) % order;
+  const hOct = Buffer.from(z.toString(16).padStart(64, '0'), 'hex');
+  const hmac = (key, data) => createHmac('sha256', key).update(data).digest();
+  let V = Buffer.alloc(32, 1), K = Buffer.alloc(32, 0);
+  K = hmac(K, Buffer.concat([V, Buffer.from([0]), privBytes, hOct]));
+  V = hmac(K, V);
+  K = hmac(K, Buffer.concat([V, Buffer.from([1]), privBytes, hOct]));
+  V = hmac(K, V);
+  const x = BigInt('0x' + Buffer.from(privBytes).toString('hex'));
+  for (;;) {
+    let T = Buffer.alloc(0);
+    while (T.length < 32) { V = hmac(K, V); T = Buffer.concat([T, V]); }
+    const kBuf = T.subarray(0, 32), k = BigInt('0x' + kBuf.toString('hex'));
+    if (k >= 1n && k < order) {
+      const ecdh = createECDH('prime256v1');
+      ecdh.setPrivateKey(Buffer.from(kBuf));
+      const point = ecdh.getPublicKey(null, 'uncompressed');
+      const rBuf = point.subarray(1, 33), r = BigInt('0x' + rBuf.toString('hex')) % order;
+      const s = (modInv(k, order) * ((z + r * x) % order)) % order;
+      if (r !== 0n && s !== 0n) {
+        const sBuf = Buffer.from(s.toString(16).padStart(64, '0'), 'hex');
+        return derSeq(derIntFromBuffer(Buffer.from(rBuf)), derIntFromBuffer(sBuf));
+      }
+    }
+    K = hmac(K, Buffer.concat([V, Buffer.from([0])]));
+    V = hmac(K, V);
+  }
+}
+function buildTlsMaterial(hexFn, host, company, epochMs, label) {
+  try {
+    const hex64 = String(hexFn(64, 'tls-key', label) || '');
+    if (!/^[0-9a-f]{64}$/i.test(hex64)) return null;
+    const order = BigInt('0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551');
+    const d = BigInt('0x' + hex64) % (order - 1n) + 1n;
+    const dBuf = Buffer.from(d.toString(16).padStart(64, '0'), 'hex');
+    const ecdh = createECDH('prime256v1');
+    ecdh.setPrivateKey(dBuf);
+    const pub = ecdh.getPublicKey(null, 'uncompressed'); // 0x04||X||Y
+    if (pub.length !== 65 || pub[0] !== 4) return null;
+    const b64url = (b) => Buffer.from(b).toString('base64url');
+    const keyObj = createPrivateKey({
+      key: { kty: 'EC', crv: 'P-256', x: b64url(pub.subarray(1, 33)), y: b64url(pub.subarray(33, 65)), d: b64url(dBuf) },
+      format: 'jwk',
+    });
+    const keyPem = keyObj.export({ format: 'pem', type: 'pkcs8' });
+    const ski = createHash('sha1').update(pub).digest();
+    const algId = derSeq(derOid(SIG_OID)); // parameters absent for ECDSA
+    const name = derSeq(
+      derSet(derSeq(derOid('2.5.4.3'), derUtf8(host))),
+      derSet(derSeq(derOid('2.5.4.10'), derUtf8(company || host))),
+    );
+    const spki = derSeq(derSeq(derOid(EC_OID), derOid(P256_OID)), derBit(pub));
+    const serialHex = String(hexFn(32, 'tls-serial', label) || '');
+    const serial = /^[0-9a-f]{32}$/i.test(serialHex) ? Buffer.from(serialHex, 'hex') : createHash('sha256').update(host).digest().subarray(0, 16);
+    const ext = (oid, critical, value) => derSeq(derOid(oid), ...(critical ? [derBool(true)] : []), derOctet(value));
+    const extensions = derSeq(
+      ext('2.5.29.19', true, derSeq()),                                        // basicConstraints CA:false
+      ext('2.5.29.15', true, derBit(Buffer.from([0x80]), 7)),                  // keyUsage digitalSignature
+      ext('2.5.29.37', false, derSeq(derOid('1.3.6.1.5.5.7.3.1'))),           // extKeyUsage serverAuth
+      ext('2.5.29.17', false, derSeq(tlv(0x82, Buffer.from(host, 'ascii')))), // SAN dNSName
+      ext('2.5.29.14', false, derOctet(ski)),                                  // subjectKeyIdentifier
+      ext('2.5.29.35', false, derSeq(tlv(0x80, ski))),                         // authorityKeyIdentifier
+    );
+    const DAY = 86400e3;
+    const tbs = derSeq(
+      tlv(0xa0, derIntSmall(2)), // [0] version v3
+      derIntFromBuffer(serial),
+      algId,
+      name,
+      derSeq(derTime(epochMs - 365 * DAY), derTime(epochMs + 730 * DAY)),
+      name,
+      spki,
+      tlv(0xa3, extensions), // [3] extensions
+    );
+    const sig = ecdsaSignDeterministic(dBuf, order, tbs);
+    const verifier = createVerify('SHA256');
+    verifier.update(tbs);
+    if (!verifier.verify(createPublicKey(keyObj), sig)) return null;
+    const der = derSeq(tbs, algId, derBit(sig));
+    const b64 = der.toString('base64');
+    const certPem = `-----BEGIN CERTIFICATE-----\n${b64.match(/.{1,64}/g).join('\n')}\n-----END CERTIFICATE-----\n`;
+    const parsed = new X509Certificate(certPem); // validate our own DER before trusting it
+    return { key: keyPem, cert: certPem, fingerprint256: parsed.fingerprint256 };
+  } catch {
+    return null;
+  }
+}
+function waitForSecure(tlsSock, ms) {
+  return new Promise((resolve, reject) => {
+    let poll = null;
+    const timer = setTimeout(() => done(reject, new Error('tls handshake timeout')), ms);
+    const done = (fn, v) => {
+      clearTimeout(timer);
+      if (poll) clearInterval(poll);
+      tlsSock.off('secureConnect', onOk); tlsSock.off('secure', onOk);
+      tlsSock.off('error', onErr); tlsSock.off('close', onErr);
+      fn(v);
+    };
+    const onOk = () => done(resolve);
+    const onErr = (e) => done(reject, e instanceof Error ? e : new Error('tls handshake failed'));
+    tlsSock.once('secureConnect', onOk);
+    tlsSock.once('secure', onOk);
+    tlsSock.once('error', onErr);
+    tlsSock.once('close', onErr);
+    // Some Node builds only surface the underlying connection; an
+    // already-encrypted socket with a session means we are done.
+    poll = setInterval(() => {
+      if (tlsSock.destroyed) { clearInterval(poll); return; }
+      try { if (tlsSock.encrypted && tlsSock.getSession?.()) done(resolve); } catch { /* keep waiting */ }
+    }, 25);
+    poll.unref?.();
+  });
+}
+
 // --- packet builders --------------------------------------------------------
 function statusFlags(session, more) {
   return STATUS_AUTOCOMMIT | (session.inTx ? STATUS_IN_TX : 0) | (more ? STATUS_MORE_RESULTS : 0);
@@ -296,15 +475,15 @@ function sendBinaryResult(session, columns, rows) {
   }
   sendPayload(session, eofPacket(session, false));
 }
-function handshakePacket(version, threadId, salt) {
+function handshakePacket(version, threadId, salt, caps = SERVER_CAPS) {
   const tid = Buffer.alloc(4);
   tid.writeUInt32LE(threadId >>> 0, 0);
   const low = Buffer.alloc(2);
-  low.writeUInt16LE(SERVER_CAPS & 0xffff, 0);
+  low.writeUInt16LE(caps & 0xffff, 0);
   const st = Buffer.alloc(2);
   st.writeUInt16LE(STATUS_AUTOCOMMIT, 0);
   const high = Buffer.alloc(2);
-  high.writeUInt16LE((SERVER_CAPS >>> 16) & 0xffff, 0);
+  high.writeUInt16LE((caps >>> 16) & 0xffff, 0);
   return Buffer.concat([
     Buffer.from([0x0a]),
     Buffer.from(version, 'utf8'), Buffer.from([0]),
@@ -1845,6 +2024,22 @@ async function start(ctx = {}) {
   const version = api.version;
   const nowStr = formatDateTime(api.epochMs);
   const uptime = 3600 + seed.int(800000, 'mysql-uptime');
+  // TLS upgrade: deterministic self-signed cert from the secret, CN/SAN =
+  // db.<domain>, validity anchored to the world epoch (api.epochMs).
+  // ctx.tls === false (or cfg.tls === false) opts out: CLIENT_SSL is then not
+  // advertised and a client asking for SSL is closed, never stalled.
+  const tlsDisabled = ctx.tls === false || cfg.tls === false;
+  const tlsDomainRaw = String(cfg.domain || world?.base || ctx.domain || 'localhost').toLowerCase().replace(/:\d+$/, '').replace(/\.$/, '');
+  const tlsDomain = /^[a-z0-9-]+(\.[a-z0-9-]+)*$/.test(tlsDomainRaw) ? tlsDomainRaw : 'localhost';
+  const tlsHost = tlsDomain === 'localhost' ? 'db.localhost' : `db.${tlsDomain}`;
+  const tlsCompany = certText(cfg.company || world?.company || tlsDomain, 64);
+  const tlsMaterial = tlsDisabled ? null : buildTlsMaterial(seed.hex, tlsHost, tlsCompany, api.epochMs, 'mysql');
+  const secureContext = tlsMaterial
+    ? (() => { try { return createSecureContext({ key: tlsMaterial.key, cert: tlsMaterial.cert, minVersion: 'TLSv1.2' }); } catch { return null; } })()
+    : null;
+  const tlsOk = !!secureContext;
+  const serverCaps = tlsOk ? (SERVER_CAPS | CLIENT_SSL) : SERVER_CAPS;
+  const tlsHandshakeMs = ctx.tlsHandshakeMs ?? cfgNet.tlsHandshakeMs ?? cfg.tlsHandshakeMs ?? 10000;
   const emitFn = resolveEmit(ctx);
   const captureFn = resolveCapture(ctx);
   const censor = ctx.censor || null;
@@ -1927,7 +2122,8 @@ async function start(ctx = {}) {
   });
   server.on('error', () => {});
 
-  function onConnection(socket) {
+  function onConnection(rawSocket) {
+    let socket = rawSocket;
     connSeq += 1;
     const mySeq = connSeq;
     const threadId = 1000 + seed.int(80000, 'mysql-connid-base') + mySeq - 1;
@@ -1944,6 +2140,7 @@ async function start(ctx = {}) {
       buffer: Buffer.alloc(0), assembly: null, chain: Promise.resolve(), dead: false, closing: false,
       protocolLogged: false, outSeq: 0, longBytes: 0, firstScramble: null, credMark: null,
       state: 'auth-response', expectedSwitchSeq: -1, pendingAuth: null, requestedDb: null, dbKnown: true,
+      tls: false, tlsUpgradePending: false,
     };
     const emitEv = (extra) => safeEmit({ ts: Date.now(), rid: randomUUID(), sid, ip: cKey, proto: 'mysql', host: 'mysql', connId: threadId, ...extra });
     const cleanup = () => {
@@ -1962,15 +2159,17 @@ async function start(ctx = {}) {
     sockets.add(socket);
     shared.active = sockets.size;
     try { socket.setNoDelay?.(true); } catch { /* ignore */ }
-    if (idleMs > 0) socket.setTimeout(idleMs, () => { try { socket.destroy(); } catch { /* ignore */ } });
+    const onIdleTimeout = () => { try { socket.destroy(); } catch { /* ignore */ } };
+    if (idleMs > 0) { try { socket.setTimeout(idleMs, onIdleTimeout); } catch { /* ignore */ } }
     session.salt = makeSalt(mySeq);
-    emitEv({ event: 'mysql.connect', method: 'CONNECT', path: '/mysql/connect', status: 200, version, plugin: 'caching_sha2_password' });
+    emitEv({ event: 'mysql.connect', method: 'CONNECT', path: '/mysql/connect', status: 200, version, plugin: 'caching_sha2_password', tls: tlsOk ? 'available' : 'unavailable', ssl: tlsOk });
     session.outSeq = 0;
-    sendPayload(session, handshakePacket(version, threadId, session.salt));
-    socket.on('data', (chunk) => {
+    sendPayload(session, handshakePacket(version, threadId, session.salt, serverCaps));
+    const onSockData = (chunk) => {
       if (session.dead || session.closing) return;
       try { onData(chunk); } catch { protocolClose('malformed-input'); }
-    });
+    };
+    socket.on('data', onSockData);
 
     function protocolClose(detail) {
       if (!session.protocolLogged) {
@@ -1990,6 +2189,9 @@ async function start(ctx = {}) {
     }
     function onData(chunk) {
       session.buffer = session.buffer.length ? Buffer.concat([session.buffer, chunk]) : Buffer.from(chunk);
+      // While a TLS upgrade is in flight the raw bytes are a ClientHello, not
+      // MySQL packets; they stay buffered until unshifted onto the raw socket.
+      if (session.tlsUpgradePending) return;
       if (session.buffer.length > MAX_INBOUND) { protocolClose('oversize-input'); return; }
       for (;;) {
         if (session.buffer.length < 4) return;
@@ -2015,6 +2217,14 @@ async function start(ctx = {}) {
           session.assembly = { parts: [payload], expected: (seq + 1) & 0xff, firstSeq: seq };
         } else {
           enqueue(payload, seq);
+          // SSL Connection Request (32 bytes, CLIENT_SSL set, seq 1): stop
+          // parsing here -- any bytes already buffered are the ClientHello
+          // and must not be read as a MySQL packet header.
+          if (session.state === 'auth-response' && !session.tls && tlsOk && seq === 1
+            && payload.length === 32 && (payload.readUInt32LE(0) & CLIENT_SSL)) {
+            session.tlsUpgradePending = true;
+            return;
+          }
         }
         if (session.dead) return;
       }
@@ -2120,8 +2330,66 @@ async function start(ctx = {}) {
       }
       await verifyAndFinish(info, account, account?.plugin || 'caching_sha2_password', false);
     }
+    // Wrap the raw socket server-side in TLS after the client's SSL
+    // Connection Request. Sequence counting continues across the upgrade:
+    // the login packet inside TLS is seq 2 and server replies start at 3.
+    async function upgradeTls() {
+      const raw = socket;
+      const leftover = session.buffer;
+      session.buffer = Buffer.alloc(0);
+      if (leftover.length && leftover[0] !== 0x16) {
+        emitEv({ event: 'mysql.tls', method: 'CONNECT', path: '/mysql/tls', status: 400, tls: 'failed', result: 'plaintext-after-ssl-request' });
+        session.tlsUpgradePending = false;
+        protocolClose('tls-plaintext-after-ssl-request');
+        return false;
+      }
+      try { socket.off('data', onSockData); } catch { /* ignore */ }
+      try { socket.off('close', cleanup); } catch { /* ignore */ }
+      try { socket.off('error', cleanup); } catch { /* ignore */ }
+      try { socket.clearTimeout?.(); } catch { /* ignore */ }
+      try { raw.pause(); } catch { /* ignore */ }
+      sockets.delete(raw);
+      shared.active = sockets.size;
+      if (leftover.length) { try { raw.unshift(leftover); } catch { /* ignore */ } }
+      let tlsSock = null;
+      try {
+        tlsSock = new TLSSocket(raw, { isServer: true, secureContext, requestCert: false });
+        await waitForSecure(tlsSock, tlsHandshakeMs);
+      } catch {
+        try { tlsSock?.destroy(); } catch { /* ignore */ }
+        emitEv({ event: 'mysql.tls', method: 'CONNECT', path: '/mysql/tls', status: 400, tls: 'failed', result: 'handshake-failed' });
+        session.tlsUpgradePending = false;
+        protocolClose('tls-handshake-failed');
+        return false;
+      }
+      socket = tlsSock;
+      session.socket = tlsSock;
+      session.tls = true;
+      session.tlsUpgradePending = false;
+      sockets.add(tlsSock);
+      shared.active = sockets.size;
+      try { tlsSock.setNoDelay?.(true); } catch { /* ignore */ }
+      if (idleMs > 0) { try { tlsSock.setTimeout(idleMs, onIdleTimeout); } catch { /* ignore */ } }
+      tlsSock.on('data', onSockData);
+      tlsSock.on('close', cleanup);
+      tlsSock.on('error', cleanup);
+      emitEv({
+        event: 'mysql.tls', method: 'CONNECT', path: '/mysql/tls', status: 200,
+        tls: true, ssl: true, fingerprint256: tlsMaterial?.fingerprint256 || undefined,
+      });
+      return true;
+    }
     async function handleHandshakeResponse(payload, seq) {
-      if (seq !== 1) { protocolClose(`bad-sequence:${seq}`); return; }
+      // SSL Connection Request: exactly 32 bytes (flags/maxpacket/charset/
+      // reserved) with CLIENT_SSL, seq 1, before any TLS. A full
+      // HandshakeResponse41 is longer and carries the username.
+      if (!session.tls && seq === 1 && payload.length === 32 && (payload.readUInt32LE(0) & CLIENT_SSL)) {
+        if (!secureContext) { protocolClose('ssl-not-available'); return; }
+        await upgradeTls();
+        return;
+      }
+      const expectedSeq = session.tls ? 2 : 1;
+      if (seq !== expectedSeq) { protocolClose(`bad-sequence:${seq}`); return; }
       let parsed;
       try { parsed = parseHandshakeResponse(payload); } catch { protocolClose('malformed-handshake'); return; }
       if (!(parsed.flags & CLIENT_PROTOCOL_41)) { protocolClose('protocol-41-required'); return; }
@@ -2129,7 +2397,7 @@ async function start(ctx = {}) {
       session.charset = parsed.charset;
       session.user = parsed.username;
       session.attrs = parsed.attrs || {};
-      session.outSeq = 2;
+      session.outSeq = (seq + 1) & 0xff;
       session.firstScramble = parsed.authResponse;
       session.credMark = credMarkOf(parsed.authResponse.toString('hex'));
       const account = api.accounts().get(parsed.username) || null;
