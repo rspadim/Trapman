@@ -59,6 +59,9 @@ services:
       - "${HP_BIND:-127.0.0.1}:${HP_PORT_LDAP:-1389}:389"
       - "${HP_BIND:-127.0.0.1}:${HP_PORT_SOCKS:-11080}:1080"
       - "${HP_BIND:-127.0.0.1}:${HP_PORT_HTTP_PROXY:-13128}:3128"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_MEMCACHED:-11112}:11211"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_MQTT:-11883}:1883"
+      - "${HP_BIND:-127.0.0.1}:${HP_PORT_SNMP:-1161}:161/udp"
 
   # Tests/commands without installing Node on the host:
   #   docker compose run --rm dev npm test

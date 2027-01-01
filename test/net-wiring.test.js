@@ -57,7 +57,7 @@ test('net wiring is off by default (bare runs unchanged)', async (t) => {
 });
 
 test('net config rejects unknown protocols and port collisions', () => {
-  assert.throws(() => loadConfig({ HP_PROTOCOLS: 'snmp' }), /HP_PROTOCOLS: unknown protocol snmp/);
+  assert.throws(() => loadConfig({ HP_PROTOCOLS: 'mpls' }), /HP_PROTOCOLS: unknown protocol mpls/);
   assert.throws(
     () => loadConfig({ HP_PROTOCOLS: 'redis,telnet', HP_REDIS_PORT: '16379', HP_TELNET_PORT: '16379' }),
     /collide/,
@@ -70,8 +70,8 @@ test('net config rejects unknown protocols and port collisions', () => {
 
 test('HP_PROTOCOLS=all enables every known net protocol', () => {
   const cfg = loadConfig({ HP_PROTOCOLS: 'all', TRAP_PORT: '0', DASH_PORT: '0' });
-  assert.equal(cfg.net.enabled.length, 20);
-  for (const p of ['tds', 'ftp', 'nntp', 'whois', 'finger', 'gopher', 'ident', 'tftp', 'ldap', 'proxy-decoy']) {
+  assert.equal(cfg.net.enabled.length, 23);
+  for (const p of ['tds', 'ftp', 'nntp', 'whois', 'finger', 'gopher', 'ident', 'tftp', 'ldap', 'proxy-decoy', 'memcached', 'mqtt', 'snmp']) {
     assert.ok(cfg.net.enabled.includes(p), p);
   }
   assert.equal(cfg.net.ports['proxy-decoy'], cfg.net.ports.socks);
