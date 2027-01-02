@@ -1028,7 +1028,7 @@ export const redisListener = {
     function baseEvent(s, kind) {
       return {
         ts: Date.now(), rid: s.rid, sid: s.sid, ip: s.key,
-        conn: s.connId, listenPort: s.localPort || L.port,
+        conn: s.rid, listenPort: s.localPort || L.port,
         ua: sessionUa(s), method: 'REDIS', host: null, path: '/redis',
         status: 200, bytes: 0, proto: 'redis', kind,
       };

@@ -195,6 +195,7 @@ const tftp = {
     const cfg = ctx.cfg || ctx.config || ctx.conf || {};
     const world = ctx.world || cfg.world || {};
     const seedObj = ctx.seed || world.seed || cfg.seed || null;
+    const bootTag = randomUUID().slice(0, 8); // stats conn keys must not repeat across restarts
 
     const emitFn = typeof ctx.emit === 'function' ? (ev) => ctx.emit(ev)
       : Array.isArray(ctx.events) ? (ev) => ctx.events.push(ev)
@@ -749,7 +750,7 @@ const tftp = {
       try { key = String(clientKeyFn(plain)); } catch { /* keep the plain address */ }
       const meta = {
         plain, key, address: rinfo.address || plain, srcPort: rinfo.port || 0,
-        conn: `udp-${rinfo.port || 0}`,
+        conn: `udp-${bootTag}-${rinfo.port || 0}`,
       };
       const task = Promise.resolve().then(() => {
         if (msg.length < 4) {

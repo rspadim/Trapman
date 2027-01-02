@@ -38,7 +38,8 @@ function bump(map, key, cap) {
 // Add to a capped set, dropping the oldest segment when full. Returns
 // true only when the value was newly added.
 function addBounded(set, key, cap) {
-  if (!key || set.has(key)) return false;
+  if (!key) return false;
+  if (set.has(key)) { set.delete(key); set.add(key); return false; } // LRU refresh: a live conn must not age out first
   if (set.size >= cap) {
     let drop = Math.max(1, Math.floor(cap / 10));
     for (const k of set) { set.delete(k); if (--drop <= 0) break; }
@@ -82,28 +83,45 @@ export function makeNetStats({ since, maxTop = MAX_TOP, maxSids = MAX_SIDS, maxP
     // tests keep their scale.
     const tsFloor = boot > 1e11 ? 1e11 : 0;
     const validTs = Number.isFinite(tRaw) && tRaw > tsFloor && tRaw <= Math.max(boot, Date.now()) + 86400000 ? tRaw : null;
-    const ts = validTs ?? Date.now();
+    // Span timestamps: a present-but-invalid ts must not be silently
+    // re-dated to now (it would corrupt first/last); an absent ts keeps
+    // the legacy now behaviour for emitters that never set one.
+    const tsPresent = ev.ts !== undefined && ev.ts !== null && ev.ts !== '';
+    const ts = validTs ?? (tsPresent ? null : Date.now());
     const replay = opts === true || (opts && typeof opts === 'object' && opts.replay === true);
     if (validTs !== null) earliest = earliest === null ? validTs : Math.min(earliest, validTs);
     if (replay && validTs !== null) replaySince = replaySince === null ? validTs : Math.min(replaySince, validTs);
-    p.first = p.first === null ? ts : Math.min(p.first, ts);
-    p.last = p.last === null ? ts : Math.max(p.last, ts);
-    addBounded(p.sids, str(ev.sid, 64), capSids);
+    if (ts !== null) {
+      p.first = p.first === null ? ts : Math.min(p.first, ts);
+      p.last = p.last === null ? ts : Math.max(p.last, ts);
+    }
+    const sidNew = addBounded(p.sids, str(ev.sid, 64), capSids);
 
     // A connection is a CONNECT-like event, or the first event carrying a
-    // given connection id (conn/connId, else the per-connection rid).
+    // given explicit connection id (conn/connId/connectionId).
     const method = str(ev.method, 32).toUpperCase();
     const kind = str(ev.kind ?? ev.event ?? ev.type, 64).toLowerCase();
-    const connKey = str(ev.conn ?? ev.connId ?? ev.connectionId ?? ev.rid, 128);
+    // Explicit conn ids only (conn/connId/connectionId): rid is a
+    // per-event id for many listeners (random per event), so using it
+    // here would count every event as a new connection. Listeners emit
+    // a stable conn (or connId) per connection; the rest fall back to
+    // CONNECT-shaped events and first sight of a sid (pre-dedupe
+    // semantics). Empty-string conn must not block the sid fallback.
+    const connKey = str(ev.conn ?? ev.connId ?? ev.connectionId, 128);
     let countedConn = false;
     const isConnect = method === 'CONNECT' || /(^|[^a-z])connect([^a-z]|$)/.test(kind);
     if (connKey) {
       // One connection per stable conn id, however many CONNECT-shaped
       // events it emits (PG pre-start + session, SMB negotiate + tree).
       if (addBounded(p.conns, connKey, capSids)) { p.connections++; countedConn = true; }
-    } else if (isConnect) {
+    } else if (isConnect || sidNew) {
       p.connections++; countedConn = true;
     }
+    // Redis empty-connect coalescing: one emitted event summarises
+    // emptyConns bare connects - count the coalesced remainder too.
+    const emptyExtra = Number.isInteger(Number(ev.emptyConns)) && Number(ev.emptyConns) > 1 && countedConn
+      ? Number(ev.emptyConns) - 1 : 0;
+    if (emptyExtra) p.connections += emptyExtra;
     // Per-port sub-counters when the event carries its listen port: the
     // same protocol published on two ports (real leg vs decoy leg, or a
     // high-port demo mapping) must stay distinguishable in the dashboard.
@@ -117,9 +135,11 @@ export function makeNetStats({ since, maxTop = MAX_TOP, maxSids = MAX_SIDS, maxP
         p.ports.set(portNum, sub);
       }
       p.ports.delete(portNum); p.ports.set(portNum, sub); // LRU: most-recent last
-      sub.first = sub.first === null ? ts : Math.min(sub.first, ts);
-      sub.last = sub.last === null ? ts : Math.max(sub.last, ts);
-      if (countedConn) sub.connections++;
+      if (ts !== null) {
+        sub.first = sub.first === null ? ts : Math.min(sub.first, ts);
+        sub.last = sub.last === null ? ts : Math.max(sub.last, ts);
+      }
+      if (countedConn) sub.connections += 1 + emptyExtra;
     }
 
     // Auth attempt: an authOk boolean counts on its own (a numeric

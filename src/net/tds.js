@@ -815,6 +815,7 @@ const descriptor = {
 
     const sessions = new Set();
     let connCounter = 0;
+    const bootTag = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`; // conn keys must not reset-collide after restart/replay
     let closing = false;
     let closePromise = null;
 
@@ -823,7 +824,7 @@ const descriptor = {
         ts: Date.now(), proto: 'tds',
         kind: kindName, type: kindName, event: kindName,
         sid: session?.sid ?? null, ip: session?.clientKey ?? null, host: 'tds',
-        conn: session ? `tds-${session.counter}` : undefined,
+        conn: session ? `tds-${bootTag}-${session.counter}` : undefined,
         listenPort: session?.listenPort || port,
         negotiatedEncryption: session?.negotiatedEncryption ?? null,
         ...extra,

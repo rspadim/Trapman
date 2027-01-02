@@ -973,9 +973,10 @@ const descriptor = {
     const sessions = new Set();
     const liveBackends = new Map(); // pid -> secret
     let connCounter = 0, closing = false;
+    const bootTag = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`; // conn keys must not reset-collide after restart/replay
 
     function baseEvent(session, extra = {}) {
-      return { ts: Date.now(), proto: 'postgresql', sid: session.sid, ip: session.clientKey, host: 'postgresql', conn: `pg-${session.counter}`, listenPort: session.listenPort || port, ...extra };
+      return { ts: Date.now(), proto: 'postgresql', sid: session.sid, ip: session.clientKey, host: 'postgresql', conn: `pg-${bootTag}-${session.counter}`, listenPort: session.listenPort || port, ...extra };
     }
     function finalize(session, reason) {
       if (session.finalized) return;

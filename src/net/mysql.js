@@ -2059,6 +2059,7 @@ async function start(ctx = {}) {
   const sockets = new Set();
   const inflight = new Set();
   const actualPortRef = { port: requestedPort };
+  const bootTag = randomUUID().slice(0, 8); // telemetry conn keys must not repeat across restarts (threadIds are seeded)
 
   function track(p) {
     inflight.add(p);
@@ -2147,7 +2148,7 @@ async function start(ctx = {}) {
       state: 'auth-response', expectedSwitchSeq: -1, pendingAuth: null, requestedDb: null, dbKnown: true,
       tls: false, tlsUpgradePending: false,
     };
-    const emitEv = (extra) => safeEmit({ ts: Date.now(), rid: randomUUID(), sid, ip: cKey, proto: 'mysql', host: 'mysql', connId: threadId, ...extra });
+    const emitEv = (extra) => safeEmit({ ts: Date.now(), rid: randomUUID(), sid, ip: cKey, proto: 'mysql', host: 'mysql', conn: `mysql-${bootTag}-${threadId}`, connId: threadId, listenPort: actualPortRef.port || undefined, ...extra });
     const cleanup = () => {
       if (sockets.delete(socket)) shared.active = sockets.size;
       session.dead = true;

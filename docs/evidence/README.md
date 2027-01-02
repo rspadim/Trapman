@@ -99,7 +99,7 @@ divergences (and which were fixed):
 
 ## Suite
 
-`npm test` on this tree: **788 pass / 0 fail / 2 skipped** of 790 top-level tests (792 including subtests)
+`npm test` on this tree: **797 pass / 0 fail / 2 skipped** of 799 top-level tests (801 including subtests)
 (the Windows-only real-OpenSSH test and the env-gated live
 front-door smoke; one timing-sensitive escapes test can flake
 under heavy parallel load and passes isolated). The Docker-gated integration test

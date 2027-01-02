@@ -42,7 +42,9 @@
 //     '+' = operational/rootDSE attrs, otherwise only those present).
 //   - Unbind closes with no response. Abandon is a true no-op. Modify/Add/
 //     Del/ModDN/Compare get unwillingToPerform (53) paired responses.
-//   - ExtendedRequest (incl. StartTLS OID 1.3.6.1.4.1.1466.20037) gets
+//   - ExtendedRequest: WhoAmI (RFC 4532) is answered success with the bound
+//     DN as authzId (empty for anonymous), so stock ldapwhoami works.
+//     Everything else (incl. StartTLS OID 1.3.6.1.4.1.1466.20037) gets
 //     unavailable (52). No STARTTLS in v1: it is never advertised in the
 //     rootDSE supportedExtension, and a StartTLS demand additionally closes
 //     the connection after the error response (no TLS upgrade exists).
@@ -577,7 +579,7 @@ const ldap = {
     }
     function emit(s, fields) {
       const ev = {
-        ts: Date.now(), rid: s.rid, sid: s.sid, ip: s.ipKey,
+        ts: Date.now(), rid: s.rid, sid: s.sid, ip: s.ipKey, conn: s.rid,
         proto: 'ldap', host: 'ldap', port: boundPort, transport: 'tcp',
         ...fields,
       };
@@ -747,6 +749,23 @@ const ldap = {
       let requestName = '';
       for (const c of kids) if (c.cls === 2 && c.tagNum === 0) requestName = clean(nodeText(c), 200);
       const isStartTls = requestName === STARTTLS_OID;
+      // WhoAmI (RFC 4532): stock ldapwhoami does exactly this one extended
+      // operation - answer success with the bound DN as authzId (empty for
+      // anonymous). Every other extended op stays 52.
+      const isWhoAmI = requestName === '1.3.6.1.4.1.4203.1.11.16' || requestName === '1.3.6.1.4.1.4203.1.11.3';
+      if (isWhoAmI) {
+        const authzId = s.boundDn ? `dn:${s.boundDn}` : '';
+        const fields = {
+          method: 'EXTENDED', path: '/ldap/extended', status: 200,
+          requestName, oid: requestName, resultCode: 0, result: 'success', whoami: true,
+          ...(authzId ? { authzId } : {}),
+        };
+        emit(s, fields);
+        capture(s, fields);
+        sendOp(s, msgId, appCons(24, enumTLV(0), octetStr(''), octetStr(''),
+          tlv(0x8a, B(requestName)), tlv(0x8b, B(authzId))));
+        return;
+      }
       const fields = {
         method: 'EXTENDED', path: '/ldap/extended', status: 500,
         requestName, oid: requestName, resultCode: 52, result: 'fail',

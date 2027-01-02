@@ -19,6 +19,7 @@ const LOGIN_LEGACY = 0x02; // pre-TDS7 login packet, also accepted as Login7
 const ENC_REQ = 0x03;
 const ENC_NOT_SUP = 0x02;
 const MAX_PRE_DECISION_BYTES = 256 * 1024;
+const MAX_QUEUED_BYTES = 64 * 1024 * 1024; // aggregate bytes buffered behind connecting conns
 const DEFAULT_DECISION_TIMEOUT_MS = 15000;
 // Honeypot-format Prelogin VERSION answered by this router itself.
 const ROUTER_VERSION = [15, 0, 2000, 5];
@@ -205,6 +206,8 @@ export function createRouter(opts = {}) {
   const decoy = parseHostPort(opts.decoy, 'decoy');
   const decisionTimeoutMs = saneTimeoutMs(opts.decisionTimeoutMs ?? opts.timeoutMs ?? DEFAULT_DECISION_TIMEOUT_MS, DEFAULT_DECISION_TIMEOUT_MS);
   const backendTimeoutMs = saneTimeoutMs(opts.backendTimeoutMs ?? 10000, 10000);
+  const idleTimeoutMs = saneTimeoutMs(opts.idleTimeoutMs ?? 120000, 120000);
+  let queuedBytes = 0; // aggregate bytes buffered behind undecided backend connects
   const logger = opts.logger ?? opts.log ?? null;
   const log = (line) => {
     try {
@@ -227,6 +230,19 @@ export function createRouter(opts = {}) {
     let backendBuf = Buffer.alloc(0);
     let backendStripped = false;
     let timer = null;
+    let idleTimer = null;
+    let queueAccounted = false;
+    const clearIdleTimer = () => { if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; } };
+    const armIdleTimer = () => {
+      clearIdleTimer();
+      if (idleTimeoutMs > 0 && state === 'spliced') {
+        idleTimer = setTimeout(() => { log('route decision=close reason=idle-timeout'); destroyAll(); }, idleTimeoutMs);
+        idleTimer.unref?.();
+      }
+    };
+    const releaseQueue = () => {
+      if (queueAccounted) { queuedBytes = Math.max(0, queuedBytes - rawBytes); queueAccounted = false; }
+    };
 
     const clearTimer = () => { if (timer) { clearTimeout(timer); timer = null; } };
     if (decisionTimeoutMs > 0) {
@@ -241,6 +257,8 @@ export function createRouter(opts = {}) {
 
     function destroyAll() {
       clearTimer();
+      clearIdleTimer();
+      releaseQueue();
       clearStripTimer();
       state = 'done';
       try { backend?.destroy(); } catch { /* ignore */ }
@@ -299,6 +317,8 @@ export function createRouter(opts = {}) {
       log(`route user=${cleanUserForLog(login.user)} decision=${decision} reason=${reason}`);
       clearTimer();
       state = 'connecting';
+      if (queuedBytes + rawBytes > MAX_QUEUED_BYTES) { fail('oversize', 'route decision=close reason=oversize-queued'); return; }
+      queuedBytes += rawBytes; queueAccounted = true;
       connectBackend(target);
     }
 
@@ -307,6 +327,8 @@ export function createRouter(opts = {}) {
     // byte-at-a-time dribble linear instead of concat-per-chunk quadratic.
     const peekAt = (off, n) => {
       if (parseLen < off + n) return null;
+      const c0 = parseChunks[0];
+      if (off === 0 && c0 && n <= c0.length) return c0.subarray(0, n); // fast path: single-chunk prefix
       const parts = [];
       let skip = off, need = n;
       for (const c of parseChunks) {
@@ -363,7 +385,7 @@ export function createRouter(opts = {}) {
         catch (e) { fail(e.message || 'malformed_packet_length'); return; }
         if (!msg) return;
         const rest = joined.subarray(msg.bytes);
-        parseChunks = rest.length ? [Buffer.from(rest)] : [];
+        parseChunks = rest.length ? [rest] : []; // view, not a copy
         parseLen = rest.length;
         walk = null;
         if (state === 'prelogin') handlePreLogin(msg);
@@ -385,16 +407,18 @@ export function createRouter(opts = {}) {
       backend.on('connect', () => {
         if (state !== 'connecting') { try { backend.destroy(); } catch { /* ignore */ } return; }
         const buffered = Buffer.concat(rawChunks);
+        releaseQueue();
         rawChunks = [];
         rawBytes = 0;
         parseChunks = [];
         parseLen = 0;
         state = 'spliced';
+        armIdleTimer();
         try { backend.write(buffered); } catch { destroyAll(); }
       });
       backend.on('data', (chunk) => {
         if (state === 'done' || client.destroyed) return;
-        if (backendStripped) { writeTo(client, backend, chunk); return; }
+        if (backendStripped) { armIdleTimer(); writeTo(client, backend, chunk); return; }
         if (backendBuf.length + chunk.length > 1024 * 1024) { fail('backend-buffer-overflow', 'route decision=close reason=backend-buffer-overflow'); return; }
         backendBuf = backendBuf.length ? Buffer.concat([backendBuf, chunk]) : chunk;
         let msg;
@@ -421,16 +445,17 @@ export function createRouter(opts = {}) {
 
     client.on('data', (chunk) => {
       if (state === 'done') return;
-      if (state === 'spliced') { writeTo(backend, client, chunk); return; }
+      if (state === 'spliced') { armIdleTimer(); writeTo(backend, client, chunk); return; }
       rawChunks.push(chunk);
       rawBytes += chunk.length;
-      if (state !== 'connecting' && rawBytes > MAX_PRE_DECISION_BYTES) {
+      if (state === 'connecting') {
+        if (queueAccounted) queuedBytes += chunk.length;
+        if (rawBytes > 4 * 1024 * 1024 || queuedBytes > MAX_QUEUED_BYTES) fail('oversize', 'route decision=close reason=oversize-connecting');
+        return; // buffered in rawChunks until connect
+      }
+      if (rawBytes > MAX_PRE_DECISION_BYTES) {
         fail('oversize', 'route decision=close reason=oversize');
         return;
-      }
-      if (state === 'connecting') {
-        if (rawBytes > 4 * 1024 * 1024) fail('oversize', 'route decision=close reason=oversize-connecting');
-        return; // buffered in rawChunks until connect
       }
       parseChunks.push(chunk);
       parseLen += chunk.length;
@@ -438,7 +463,7 @@ export function createRouter(opts = {}) {
     });
     client.on('error', () => destroyAll());
     client.on('end', () => destroyAll());
-    client.on('close', () => { clearTimer(); clearStripTimer(); try { backend?.destroy(); } catch { /* ignore */ } });
+    client.on('close', () => { clearTimer(); clearIdleTimer(); clearStripTimer(); try { backend?.destroy(); } catch { /* ignore */ } });
   });
   server.maxConnections = saneMaxConnections(opts.maxConnections);
   return server;
@@ -470,7 +495,7 @@ function main(argv = process.argv.slice(2)) {
   try { args = parseArgs(argv); } catch (e) { console.error(`sqlserver-router: ${e.message}`); process.exitCode = 1; return; }
   const listen = args.listen, real = args.real, decoy = args.decoy, usersFile = args.users;
   if (!listen || !real || !decoy || !usersFile) {
-    console.error('usage: router.mjs --listen host:port --real host:port --decoy host:port --users users.json [--decision-timeout-ms N] [--backend-timeout-ms N] [--max-connections N]');
+    console.error('usage: router.mjs --listen host:port --real host:port --decoy host:port --users users.json [--decision-timeout-ms N] [--backend-timeout-ms N] [--idle-timeout-ms N] [--max-connections N]');
     process.exitCode = 1;
     return;
   }
@@ -483,6 +508,7 @@ function main(argv = process.argv.slice(2)) {
       decoy,
       decisionTimeoutMs: args['decision-timeout-ms'] !== undefined ? Number(args['decision-timeout-ms']) : undefined,
       backendTimeoutMs: args['backend-timeout-ms'] !== undefined ? Number(args['backend-timeout-ms']) : undefined,
+      idleTimeoutMs: args['idle-timeout-ms'] !== undefined ? Number(args['idle-timeout-ms']) : undefined,
       maxConnections: args['max-connections'] !== undefined ? Number(args['max-connections']) : undefined,
     });
     server.once('error', (e) => { console.error(`sqlserver-router: ${e.message}`); process.exitCode = 1; });

@@ -129,7 +129,7 @@ class Client {
   async destroy() { try { this.socket.destroy(); } catch { /* ignore */ } await this.closePromise; }
 }
 
-async function withRouter(fn) {
+async function withRouter(fn, routerOpts = {}) {
   const real = await startFakeBackend({ name: 'real', marker: '7.4.2' });
   const decoy = await startFakeBackend({ name: 'decoy', marker: '7.2.4-hl' });
   const logs = [];
@@ -139,6 +139,7 @@ async function withRouter(fn) {
     decoy: `127.0.0.1:${decoy.port}`,
     decisionTimeoutMs: 3000,
     logger: (line) => logs.push(String(line)),
+    ...routerOpts,
   });
   await new Promise((resolve, reject) => {
     router.once('error', reject);
@@ -262,4 +263,82 @@ test('(6) inline AUTH correct routes to real', async () => {
     assert.ok(logs.some((l) => l === 'route user=appuser decision=real reason=match'), logs.join(' | '));
     await c.destroy();
   });
+});
+
+test('(8) fragmented >4096-byte first command still decides (no scan deadlock)', async () => {
+  await withRouter(async ({ port, logs, real, decoy }) => {
+    const c = new Client(port);
+    const sent = Buffer.concat([
+      encodeCommand('AUTH', 'appuser', 'x'.repeat(5000)),
+      encodeCommand('PING'),
+    ]);
+    for (let off = 0; off < sent.length; off += 97) {
+      c.socket.write(sent.subarray(off, off + 97));
+      await new Promise((r) => setTimeout(r, 2));
+    }
+    await c.waitFor('+PONG\r\n');
+    assert.equal(decoy.connections.length, 1, 'wrong long password decided to decoy, not left hanging');
+    assert.equal(real.connections.length, 0);
+    assert.ok(logs.some((l) => l.includes('reason=no-match')), logs.join(' | ').slice(0, 200));
+    await c.destroy();
+  });
+});
+
+test('(9) HELLO AUTH with SETNAME trailer routes to real', async () => {
+  await withRouter(async ({ port, logs, real, decoy }) => {
+    const c = new Client(port);
+    const sent = Buffer.concat([
+      encodeCommand('HELLO', '3', 'AUTH', 'appuser', 'example-app-pw', 'SETNAME', 'myname'),
+      encodeCommand('PING'),
+    ]);
+    c.send(sent);
+    await c.waitFor('+PONG\r\n');
+    assert.equal(real.connections.length, 1);
+    assert.equal(decoy.connections.length, 0);
+    assert.ok(logs.some((l) => l === 'route user=appuser decision=real reason=match'), logs.join(' | '));
+    await c.destroy();
+  });
+});
+
+test('(10) HELLO SETNAME before AUTH routes to real', async () => {
+  await withRouter(async ({ port, logs, real, decoy }) => {
+    const c = new Client(port);
+    const sent = Buffer.concat([
+      encodeCommand('HELLO', '3', 'SETNAME', 'myname', 'AUTH', 'appuser', 'example-app-pw'),
+      encodeCommand('PING'),
+    ]);
+    c.send(sent);
+    await c.waitFor('+PONG\r\n');
+    assert.equal(real.connections.length, 1);
+    assert.equal(decoy.connections.length, 0);
+    assert.ok(logs.some((l) => l === 'route user=appuser decision=real reason=match'), logs.join(' | '));
+    await c.destroy();
+  });
+});
+
+test('(11) blank-line flood before AUTH still routes (no quadratic hang)', async () => {
+  await withRouter(async ({ port, logs, real, decoy }) => {
+    const c = new Client(port);
+    const sent = Buffer.concat([
+      Buffer.alloc(5000, 0x0a),
+      encodeCommand('AUTH', 'appuser', 'example-app-pw'),
+      encodeCommand('PING'),
+    ]);
+    c.send(sent);
+    await c.waitFor('+PONG\r\n');
+    assert.equal(real.connections.length, 1);
+    assert.equal(decoy.connections.length, 0);
+    await c.destroy();
+  });
+});
+
+test('(12) idle timeout closes a spliced connection', async () => {
+  await withRouter(async ({ port, logs, real }) => {
+    const c = new Client(port);
+    c.send(encodeCommand('AUTH', 'appuser', 'example-app-pw'));
+    await c.waitFor('+OK\r\n');
+    await c.closePromise; // router idle timer (150 ms) must close the splice
+    assert.ok(logs.some((l) => l.includes('reason=idle-timeout')), logs.join(' | '));
+    assert.equal(real.connections.length, 1);
+  }, { idleTimeoutMs: 150 });
 });

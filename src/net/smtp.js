@@ -488,6 +488,7 @@ async function start(ctx) {
   const perClient = new Map();
   const rawSockets = new Set();
   let connCounter = 0;
+  const bootTag = randomUUID().slice(0, 8);
   let handshakes = 0;
 
   function makeServer(isSubmission, requestedPort) {
@@ -513,7 +514,7 @@ async function start(ctx) {
   async function handleConnection(rawSock, isSubmissionPort, requestedIs587) {
     const isSubmission = isSubmissionPort || requestedIs587;
     const started = Date.now();
-    const connId = `smtp-${++connCounter}`;
+    const connId = `smtp-${bootTag}-${++connCounter}`;
     const ipPlain = (() => { try { return plainIpFn(rawSock.remoteAddress || ''); } catch { return plainIp(rawSock.remoteAddress || ''); } })();
     const ipKey = (() => { try { return clientKeyFn(ipPlain); } catch { return clientKeyOf(ipPlain); } })();
     const sid = sidFor(ipPlain, ipKey);
@@ -553,7 +554,7 @@ async function start(ctx) {
 
     function emitEvent(method, status, bytes, extra = {}, rid = randomUUID()) {
       const ev = {
-        ts: Date.now(), rid, sid, ip: ipKey, proto: 'smtp', host: 'mail',
+        ts: Date.now(), rid, sid, ip: ipKey, proto: 'smtp', host: 'mail', conn: connId,
         method, path: pathNow(), status, bytes, tls: tlsFailed ? 'failed' : tlsActive ? 'starttls' : 'plain',
         ...extra,
       };

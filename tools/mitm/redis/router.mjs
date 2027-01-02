@@ -14,6 +14,8 @@ import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
 const MAX_PRE_DECISION_BYTES = 256 * 1024;
+const MAX_CONNECTING_BYTES = 4 * 1024 * 1024; // per conn, after the decision, until the backend connects
+const MAX_QUEUED_BYTES = 64 * 1024 * 1024; // aggregate across all connecting conns
 const DEFAULT_DECISION_TIMEOUT_MS = 10000;
 const MAX_INLINE_BYTES = 64 * 1024;
 
@@ -23,7 +25,8 @@ function cleanUserForLog(u) {
 
 // Constant-time password compare (length mismatch leaks length only).
 function safeEqual(a, b) {
-  const ba = Buffer.from(String(a), 'utf8'), bb = Buffer.from(String(b), 'utf8');
+  const ba = Buffer.isBuffer(a) ? a : Buffer.from(String(a), 'utf8');
+  const bb = Buffer.isBuffer(b) ? b : Buffer.from(String(b), 'utf8');
   return ba.length === bb.length && timingSafeEqual(ba, bb);
 }
 // NaN/negative timeouts from CLI garbage fall back instead of disabling guards.
@@ -207,9 +210,11 @@ function tryParseCommand(buf) {
   }
   const line = readRespLine(buf, 0);
   if (!line) return null;
-  const text = line.line.toString('utf8');
+  const text = line.line.toString('latin1'); // raw bytes round-trip; passwords compare byte-exact
   if (text.trim() === '') return { args: [], bytes: line.bytes }; // blank inline line: skip
-  return { args: splitInline(text).map((a) => Buffer.from(a, 'utf8')), bytes: line.bytes };
+  const ia = splitInline(text);
+  if (ia === null) throw new Error('malformed_resp');
+  return { args: ia, bytes: line.bytes };
 }
 
 // Decide routing from the AUTH command (pre-auth HELLO/CLIENT chatter is
@@ -219,18 +224,21 @@ function decideFirstCommand(first, users, real, decoy) {
   if (cmd.toUpperCase() !== 'AUTH') {
     return { target: decoy, decision: 'decoy', reason: 'no-auth', user: '' };
   }
-  let user = 'default', pass = '';
+  let user = 'default', passBuf = Buffer.alloc(0);
   if (first.args.length === 2) {
-    pass = argStr(first.args[1]);
+    passBuf = first.args[1] ?? Buffer.alloc(0);
   } else if (first.args.length === 3) {
     user = argStr(first.args[1]);
-    pass = argStr(first.args[2]);
+    passBuf = first.args[2] ?? Buffer.alloc(0);
   } else {
     // AUTH with wrong arity: let a backend answer the error â€” decoy side.
     if (first.args.length > 3) user = argStr(first.args[1]);
     return { target: decoy, decision: 'decoy', reason: 'no-match', user };
   }
-  const matched = users.some((u) => u.user === user && safeEqual(u.password, pass));
+  // Null bulks ($-1) are not empty passwords: they never match, decoy side
+  // (the backend still revalidates whatever we forward).
+  const nullArg = first.args.slice(1).some((a) => a === null);
+  const matched = !nullArg && users.some((u) => u.user === user && safeEqual(u.pwBuf, passBuf));
   return matched
     ? { target: real, decision: 'real', reason: 'match', user }
     : { target: decoy, decision: 'decoy', reason: 'no-match', user };
@@ -242,6 +250,8 @@ export function createRouter(opts = {}) {
   const decoy = parseHostPort(opts.decoy, 'decoy');
   const decisionTimeoutMs = saneTimeoutMs(opts.decisionTimeoutMs ?? opts.timeoutMs ?? DEFAULT_DECISION_TIMEOUT_MS, DEFAULT_DECISION_TIMEOUT_MS);
   const backendTimeoutMs = saneTimeoutMs(opts.backendTimeoutMs ?? 10000, 10000);
+  const idleTimeoutMs = saneTimeoutMs(opts.idleTimeoutMs ?? 120000, 120000);
+  let queuedBytes = 0; // aggregate bytes buffered behind undecided backend connects
   const logger = opts.logger ?? opts.log ?? null;
   const log = (line) => {
     try {
@@ -262,6 +272,19 @@ export function createRouter(opts = {}) {
     let rawBytes = 0;
     let backend = null;
     let timer = null;
+    let idleTimer = null;
+    let queueAccounted = false;
+    const clearIdleTimer = () => { if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; } };
+    const armIdleTimer = () => {
+      clearIdleTimer();
+      if (idleTimeoutMs > 0 && state === 'spliced') {
+        idleTimer = setTimeout(() => { log('route decision=close reason=idle-timeout'); destroyAll(); }, idleTimeoutMs);
+        idleTimer.unref?.();
+      }
+    };
+    const releaseQueue = () => {
+      if (queueAccounted) { queuedBytes = Math.max(0, queuedBytes - rawBytes); queueAccounted = false; }
+    };
 
     const clearTimer = () => { if (timer) { clearTimeout(timer); timer = null; } };
     if (decisionTimeoutMs > 0) {
@@ -276,6 +299,8 @@ export function createRouter(opts = {}) {
 
     function destroyAll() {
       clearTimer();
+      clearIdleTimer();
+      releaseQueue();
       clearConnectTimer();
       state = 'done';
       try { backend?.destroy(); } catch { /* ignore */ }
@@ -336,8 +361,11 @@ export function createRouter(opts = {}) {
           // First attempt only: cheap length probe on the current prefix.
           // Inline commands have no declared length; the LF gate in the
           // data handler drives those, so a 0 here just means "wait".
+          // Join on LF-gated attempts however large the prefix is: the
+          // pre-decision cap bounds it, and refusing to join past 4096
+          // deadlocks fragmented commands larger than that.
           const probe = parseChunks.length === 1 ? parseChunks[0]
-            : (parseLen <= 4096 ? Buffer.concat(parseChunks, parseLen) : null);
+            : Buffer.concat(parseChunks, parseLen);
           if (probe && probe.length) {
             let want = 0;
             try { want = expectedCommandBytes(probe); } catch (e) { fail(e.message || 'malformed_resp'); return; }
@@ -361,7 +389,7 @@ export function createRouter(opts = {}) {
         catch (e) { fail(e.message || 'malformed_resp'); return; }
         if (!first) return; // incomplete command: wait for more bytes
         const rest = joined.subarray(first.bytes);
-        parseChunks = rest.length ? [Buffer.from(rest)] : [];
+        parseChunks = rest.length ? [rest] : []; // view, not a copy: copying per skipped command is quadratic
         parseLen = rest.length;
         scan = null;
         if (first.args.length === 0) continue; // blank inline line: skip, keep deciding
@@ -373,15 +401,36 @@ export function createRouter(opts = {}) {
         let cmdToDecide = first;
         if (cmdName === 'CLIENT') continue;
         if (cmdName === 'HELLO') {
-          const up = first.args.map(argStr);
-          if (up[2]?.toUpperCase() !== 'AUTH') continue;
-          cmdToDecide = { args: up.slice(2).map((s) => Buffer.from(s, 'utf8')) };
+          // Mirror the listener option loop: optional version (skipped
+          // unless it is AUTH/SETNAME), AUTH takes 1-2 args up to SETNAME,
+          // SETNAME consumes its value.
+          let hi = 1;
+          if (hi < first.args.length) {
+            const t0 = argStr(first.args[hi]).toUpperCase();
+            if (t0 !== 'AUTH' && t0 !== 'SETNAME') hi++;
+          }
+          let helloAuth = null;
+          while (hi < first.args.length) {
+            const opt = argStr(first.args[hi]).toUpperCase();
+            if (opt === 'AUTH') {
+              const rest = [];
+              let j = hi + 1;
+              while (j < first.args.length && argStr(first.args[j]).toUpperCase() !== 'SETNAME') { rest.push(first.args[j]); j++; }
+              if (rest.length >= 1 && rest.length <= 2) helloAuth = { args: [first.args[hi], ...rest] };
+              hi = j;
+            } else if (opt === 'SETNAME') hi += 2;
+            else hi++;
+          }
+          if (!helloAuth) continue; // HELLO without usable AUTH: keep deciding
+          cmdToDecide = helloAuth;
         }
         const d = decideFirstCommand(cmdToDecide, users, real, decoy);
         // Never log the password.
         log(`route user=${cleanUserForLog(d.user)} decision=${d.decision} reason=${d.reason}`);
         clearTimer();
         state = 'connecting';
+        if (queuedBytes + rawBytes > MAX_QUEUED_BYTES) { fail('oversize', 'route decision=close reason=oversize-queued'); return; }
+        queuedBytes += rawBytes; queueAccounted = true;
         connectBackend(d.target);
       }
     }
@@ -399,14 +448,16 @@ export function createRouter(opts = {}) {
         clearConnectTimer();
         if (state !== 'connecting') { try { backend.destroy(); } catch { /* ignore */ } return; }
         const buffered = Buffer.concat(rawChunks);
+        releaseQueue();
         rawChunks = [];
         rawBytes = 0;
         parseChunks = [];
         parseLen = 0;
         state = 'spliced';
+        armIdleTimer();
         try { backend.write(buffered); } catch { destroyAll(); }
       });
-      backend.on('data', (chunk) => writeTo(client, backend, chunk));
+      backend.on('data', (chunk) => { armIdleTimer(); writeTo(client, backend, chunk); });
       backend.on('error', () => {
         if (state === 'connecting') log('route decision=close reason=backend-connect-failed');
         destroyAll();
@@ -417,14 +468,20 @@ export function createRouter(opts = {}) {
 
     client.on('data', (chunk) => {
       if (state === 'done') return;
-      if (state === 'spliced') { writeTo(backend, client, chunk); return; }
+      if (state === 'spliced') { armIdleTimer(); writeTo(backend, client, chunk); return; }
       rawChunks.push(chunk);
       rawBytes += chunk.length;
+      if (state === 'connecting') {
+        if (queueAccounted) queuedBytes += chunk.length;
+        if (rawBytes > MAX_CONNECTING_BYTES || queuedBytes > MAX_QUEUED_BYTES) {
+          fail('oversize', 'route decision=close reason=oversize-connecting');
+        }
+        return; // buffered in rawChunks until connect
+      }
       if (rawBytes > MAX_PRE_DECISION_BYTES) {
         fail('oversize', 'route decision=close reason=oversize');
         return;
       }
-      if (state === 'connecting') return; // buffered in rawChunks until connect
       parseChunks.push(chunk);
       parseLen += chunk.length;
       // A RESP command is complete only at a CRLF: parsing on chunks
@@ -433,7 +490,7 @@ export function createRouter(opts = {}) {
     });
     client.on('error', () => destroyAll());
     client.on('end', () => destroyAll());
-    client.on('close', () => { clearTimer(); clearConnectTimer(); try { backend?.destroy(); } catch { /* ignore */ } });
+    client.on('close', () => { clearTimer(); clearIdleTimer(); clearConnectTimer(); try { backend?.destroy(); } catch { /* ignore */ } });
   });
   server.maxConnections = saneMaxConnections(opts.maxConnections);
   return server;
@@ -465,7 +522,7 @@ function main(argv = process.argv.slice(2)) {
   try { args = parseArgs(argv); } catch (e) { console.error(`redis-router: ${e.message}`); process.exitCode = 1; return; }
   const listen = args.listen, real = args.real, decoy = args.decoy, usersFile = args.users;
   if (!listen || !real || !decoy || !usersFile) {
-    console.error('usage: router.mjs --listen host:port --real host:port --decoy host:port --users users.json [--decision-timeout-ms N] [--backend-timeout-ms N] [--max-connections N]');
+    console.error('usage: router.mjs --listen host:port --real host:port --decoy host:port --users users.json [--decision-timeout-ms N] [--backend-timeout-ms N] [--idle-timeout-ms N] [--max-connections N]');
     process.exitCode = 1;
     return;
   }
@@ -478,6 +535,7 @@ function main(argv = process.argv.slice(2)) {
       decoy,
       decisionTimeoutMs: args['decision-timeout-ms'] !== undefined ? Number(args['decision-timeout-ms']) : undefined,
       backendTimeoutMs: args['backend-timeout-ms'] !== undefined ? Number(args['backend-timeout-ms']) : undefined,
+      idleTimeoutMs: args['idle-timeout-ms'] !== undefined ? Number(args['idle-timeout-ms']) : undefined,
       maxConnections: args['max-connections'] !== undefined ? Number(args['max-connections']) : undefined,
     });
     server.once('error', (e) => { console.error(`redis-router: ${e.message}`); process.exitCode = 1; });

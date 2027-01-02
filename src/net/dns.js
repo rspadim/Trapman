@@ -165,6 +165,7 @@ const dns = {
     const cfg = ctx.cfg || ctx.config || ctx.conf || {};
     const world = ctx.world || cfg.world || {};
     const seedObj = ctx.seed || world.seed || cfg.seed || null;
+    const bootTag = randomUUID().slice(0, 8); // stats conn keys must not repeat across restarts
 
     // Event sink: ctx.emit (preferred), then events/telemetry shaped shells.
     const emitFn = typeof ctx.emit === 'function' ? (ev) => ctx.emit(ev)
@@ -982,7 +983,7 @@ const dns = {
         try { key = String(clientKeyFn(plain)); } catch { /* keep the plain address */ }
         const meta = {
           transport: 'udp', plainIp: plain, key,
-          srcPort: rinfo.port || 0, conn: `udp-${rinfo.port || 0}`,
+          srcPort: rinfo.port || 0, conn: `udp-${bootTag}-${rinfo.port || 0}`,
           localPort: udpPort || socket.address()?.port || 0,
         };
         const task = (async () => {

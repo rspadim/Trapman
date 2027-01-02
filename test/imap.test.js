@@ -282,6 +282,14 @@ test('FETCH subset (PEEK \Seen difference), STORE flags, SEARCH keys', async (t)
   const afterPeek = await client.cmd(`FETCH ${idx} (FLAGS)`);
   assert.ok(!joined(afterPeek.lines).includes('\\Seen'), 'PEEK must not set \\Seen');
 
+  const legacy = await client.cmd(`FETCH ${idx} RFC822.HEADER`);
+  const lt = joined(legacy.lines);
+  assert.match(lt, /BODY\[HEADER\] \{\d+\}/);
+  assert.match(lt, /^From: /m);
+  assert.ok(!lt.includes('\r\nRegards,'), 'RFC822.HEADER is headers only');
+  const afterLegacy = await client.cmd(`FETCH ${idx} (FLAGS)`);
+  assert.ok(!joined(afterLegacy.lines).includes('\\Seen'), 'RFC822.HEADER must not set \\Seen');
+
   const body = await client.cmd(`FETCH ${idx} BODY[]`);
   assert.match(joined(body.lines), /BODY\[\] \{\d+\}/);
   assert.match(joined(body.lines), /Regards,/);

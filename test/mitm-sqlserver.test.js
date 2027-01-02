@@ -217,7 +217,7 @@ class Client {
   async destroy() { try { this.socket.destroy(); } catch { /* ignore */ } await this.closePromise; }
 }
 
-async function withRouter(fn) {
+async function withRouter(fn, routerOpts = {}) {
   const real = await startFakeBackend({ marker: 'REAL-BACKEND-MARKER', version: [16, 0, 1000, 6] });
   const decoy = await startFakeBackend({ marker: 'DECOY-BACKEND-MARKER', version: [14, 0, 1000, 169] });
   const logs = [];
@@ -227,6 +227,7 @@ async function withRouter(fn) {
     decoy: `127.0.0.1:${decoy.port}`,
     decisionTimeoutMs: 3000,
     logger: (line) => logs.push(String(line)),
+    ...routerOpts,
   });
   await new Promise((resolve, reject) => {
     router.once('error', reject);
@@ -333,4 +334,18 @@ test('(5) encryption-required Prelogin is closed and logged unsupported; neither
     assert.equal(real.connections.length, 0);
     assert.equal(decoy.connections.length, 0);
   });
+});
+
+test('(6) idle timeout closes a spliced connection', async () => {
+  await withRouter(async ({ port, logs, real }) => {
+    const c = new Client(port);
+    c.send(buildPreLogin({ encryption: 0x00 }));
+    await c.readMessageRaw();
+    c.send(buildLogin7({ user: 'sa', password: PASSWORD }));
+    const second = await c.readMessageRaw();
+    assert.equal(second.payload.toString('utf8'), 'REAL-BACKEND-MARKER');
+    await c.closePromise; // router idle timer (150 ms) must close the splice
+    assert.ok(logs.some((l) => l.includes('reason=idle-timeout')), logs.join(' | '));
+    assert.equal(real.connections.length, 1);
+  }, { idleTimeoutMs: 150 });
 });

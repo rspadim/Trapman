@@ -6,8 +6,10 @@
 //
 // Self-contained per module: no shared helper file, no filesystem access, and
 // the only socket created is the listening server (never outbound). Publish
-// payloads are hashed (sha256 prefix) and length-counted, then dropped: the
-// only thing retained from a PUBLISH is the topic name in that one event.
+// payloads are hashed (sha256 prefix) and length-counted for the event log,
+// and fanned out live (QoS 0, matching the SUBACK grant) to currently
+// connected subscribers whose filter matches - nothing is retained or
+// stored beyond the live sessions of this listener instance.
 //
 // ctx (every field optional and guarded, mirroring sibling modules):
 //   cfg | config            loadConfig() result (host, delayMs, rate, burst,
@@ -98,6 +100,23 @@ function packetIdBody(id) {
   const b = Buffer.alloc(2);
   b.writeUInt16BE(id & 0xffff, 0);
   return b;
+}
+function strBody(s) {
+  const b = Buffer.from(String(s), 'utf8');
+  const len = Buffer.alloc(2);
+  len.writeUInt16BE(b.length);
+  return Buffer.concat([len, b]);
+}
+// MQTT topic-filter match: '+' one level, trailing '#' the rest (also the
+// parent level itself, e.g. "sport/#" matches "sport").
+function topicMatches(filter, topic) {
+  const f = String(filter).split('/'), t = String(topic).split('/');
+  for (let i = 0; i < f.length; i++) {
+    if (f[i] === '#') return i === f.length - 1;
+    if (i >= t.length) return false;
+    if (f[i] !== '+' && f[i] !== t[i]) return false;
+  }
+  return f.length === t.length;
 }
 class Malformed extends Error {}
 
@@ -336,6 +355,7 @@ const mqtt = {
           else if (qos === 2) reply = packet(0x50, packetIdBody(packetId)); // PUBREC
           return {
             reply,
+            fanout: { topic, payload: Buffer.from(payload) },
             event: {
               method: 'DATA', cmd: 'publish', status: 200, outcome: 'ok',
               topic: censorText(topic, 256), qos, retain, dup,
@@ -381,7 +401,7 @@ const mqtt = {
           }
           if (!topics.length) throw new Malformed('subscribe-empty');
           r.done();
-          for (const t of topics) s.subs.add(censorText(t, 256));
+          for (const t of topics) s.subs.add(cleanCtrl(t, 256)); // raw filter (fanout matching is censor-free; events censor at emit)
           const ackBody = Buffer.concat([packetIdBody(packetId), Buffer.from(granted)]);
           return {
             reply: packet(0x90, ackBody),
@@ -403,7 +423,7 @@ const mqtt = {
           }
           if (!topics.length) throw new Malformed('unsubscribe-empty');
           r.done();
-          for (const t of topics) s.subs.delete(censorText(t, 256));
+          for (const t of topics) s.subs.delete(cleanCtrl(t, 256));
           return {
             reply: packet(0xb0, packetIdBody(packetId)),
             event: {
@@ -441,7 +461,18 @@ const mqtt = {
     let closePromise = null;
     let connSeq = 0;
     const sockets = new Set();
+    const sessions = new Set(); // live sessions for publish fanout
     const inflight = new Set();
+    function deliverPublish(topic, payload) {
+      const pkt = packet(0x30, Buffer.concat([strBody(topic), payload])); // QoS0 + no retain, per SUBACK grant
+      for (const t of sessions) {
+        if (t.closed || !t.connected || t.socket.destroyed || !t.socket.writable) continue;
+        let match = false;
+        for (const f of t.subs) { if (topicMatches(f, topic)) { match = true; break; } }
+        if (!match) continue;
+        try { t.bytesOut += pkt.length; t.socket.write(pkt); } catch { /* peer vanished */ }
+      }
+    }
     function track(p) {
       inflight.add(p);
       const fin = () => inflight.delete(p);
@@ -466,6 +497,7 @@ const mqtt = {
       };
       s.donePromise = new Promise((r) => { s.doneResolve = r; });
       sockets.add(socket);
+      sessions.add(s);
       track(s.donePromise);
       const baseEvent = (path, extra = {}) => ({
         ts: startedAt, rid: randomUUID(), sid, ip: key, srcIp: ipPlain,
@@ -566,6 +598,7 @@ const mqtt = {
               socket.write(r.reply);
             }
             emitPacket(r.event);
+            if (r.fanout) deliverPublish(r.fanout.topic, r.fanout.payload);
             armIdle();
             if (r.close && !socket.destroyed) {
               try { socket.end(); } catch { /* gone */ }
@@ -596,6 +629,7 @@ const mqtt = {
         s.closed = true;
         if (s.idleTimer) clearTimeout(s.idleTimer);
         sockets.delete(socket);
+        sessions.delete(s);
         inflight.delete(s.donePromise);
         s.doneResolve();
       });

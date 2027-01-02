@@ -1,4 +1,4 @@
-// Real-client smoke matrix for the 20 net listeners (src/net/*).
+// Real-client smoke matrix for the net listeners (src/net/*).
 //
 // Boots startApp in-process with every listener on an ephemeral port, then
 // drives each protocol with the REAL client binary (ssh, dig, curl, mysql,

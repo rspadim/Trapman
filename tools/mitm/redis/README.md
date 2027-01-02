@@ -44,7 +44,9 @@ route user=<u> decision=real|decoy reason=match|no-match|no-auth
   with `--decision-timeout-ms`). Malformed RESP (bad array/bulk framing,
   non-command RESP types, control bytes in an inline line) destroys the
   client socket and never connects a backend. Backend connect failure
-  destroys the client.
+  destroys the client. Closures are logged as
+  `route decision=close reason=<decision-timeout|malformed_resp|oversize|oversize-connecting|oversize-queued|backend-connect-timeout|backend-connect-failed|idle-timeout>`
+  (the spliced idle timeout defaults to 120 s, `--idle-timeout-ms`).
 
 ## Run
 

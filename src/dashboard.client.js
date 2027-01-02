@@ -95,10 +95,12 @@ function renderNet(net) {
       listenerNames.add(l.name);
       const p = byName.get(l.name);
       const state = l.up ? (p?.connections ? 'up' : 'idle') : 'down';
-      cells.push([l.name, state, `${l.port || '-'} · ${p ? `${p.connections} conn · ${p.authOk}/${p.authAttempts} auth` : 'no traffic yet'}${l.error ? ` · ${l.error}` : ''}`]);
+      cells.push([l.name, state, `${l.port || '-'} · ${p ? `${Number(p.connections) || 0} conn · ${Number(p.authOk) || 0}/${Number(p.authAttempts) || 0} auth` : 'no traffic yet'}${l.error ? ` · ${l.error}` : ''}`]);
     }
     for (const [name, p] of byName) {
-      if (!listenerNames.has(name)) cells.push([name, 'idle', `${p.connections} conn · ${p.authOk}/${p.authAttempts} auth`]);
+      // Seen in the log but not listening this boot: grey, and say so -
+      // the counts are historical, not live traffic.
+      if (!listenerNames.has(name)) cells.push([name, 'idle', `${Number(p.connections) || 0} conn · ${Number(p.authOk) || 0}/${Number(p.authAttempts) || 0} auth · log only`]);
     }
     cells.sort((a, b) => a[0].localeCompare(b[0]));
     $('zone').replaceChildren(...(cells.length ? cells.map(([name, state, sub]) =>

@@ -418,6 +418,8 @@ function parseFetchItem(raw) {
   const up = String(raw).trim().toUpperCase();
   if (/^(FLAGS|INTERNALDATE|RFC822\.SIZE|UID|ENVELOPE)$/.test(up)) return { kind: 'simple', name: up, raw };
   if (up === 'RFC822') return { kind: 'body', name: 'BODY[]', section: 'ALL', peek: false, raw };
+  if (up === 'RFC822.HEADER') return { kind: 'body', name: 'BODY[HEADER]', section: 'HEADER', peek: true, raw };
+  if (up === 'RFC822.TEXT') return { kind: 'body', name: 'BODY[TEXT]', section: 'TEXT', peek: true, raw };
   const m = /^BODY(\.PEEK)?(?:\[([^\]]*)\])?(?:<(\d+)(?:\.(\d+))?>)?$/.exec(up);
   if (!m) throw new CmdError('BAD', `Unknown FETCH item ${cleanHeader(raw).slice(0, 60)}`);
   const peek = !!m[1];
@@ -661,7 +663,7 @@ export default {
           issuer: extra.issuer };
         for (const k of Object.keys(detail)) if (detail[k] === undefined) delete detail[k];
         emit({
-          ts: Date.now(), rid: session.rid, sid: session.sid, ip: session.key, proto: 'imap', host: LABEL,
+          ts: Date.now(), rid: session.rid, sid: session.sid, ip: session.key, proto: 'imap', host: LABEL, conn: session.rid,
           method, path: extra.path || (session.selected ? `/mailbox/${session.selected.box}` : session.box ? `/mailbox/${session.box}` : '/'),
           status, bytes: session.cmdBytes, auth: !!session.user, tls: session.tls ? 'starttls' : (session.tlsFailed ? 'failed' : 'plain'),
           ...detail, extra: detail,

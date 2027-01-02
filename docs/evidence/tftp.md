@@ -38,3 +38,26 @@
 - Anyone relying on TFTP must account for the ephemeral reply
   port: on Docker Desktop the published-port path does not
   deliver replies to external probes.
+
+## Update 2027-01-02 — conntrack helper fix (in-network verified)
+
+Root cause found after the soak above: the entrypoint's egress
+`OUTPUT DROP` ate every transfer reply, because the first packet
+from a fresh ephemeral TID socket is a NEW conntrack flow (not
+ESTABLISHED/RELATED) and no `nf_conntrack_tftp` expectation existed.
+Fix in `docker/entrypoint.sh`: a raw `PREROUTING … udp --dport 69 -j
+CT --helper tftp` rule (non-loopback arrivals, IPv4 and IPv6,
+warn-only if the module is unavailable) creates a narrow RELATED
+expectation for exactly the reply flow.
+
+Disposable internal-bridge proof (2027-01-02, audit round 2):
+RRQ `config.txt` completed — 3 DATA blocks / 1257 B via an ephemeral
+TID; WRQ upload completed (ACK0 + 3 DATA); unsolicited outbound
+UDP/TCP from the honeypot still produced zero arrivals at a probe
+listener (egress DROP counters moved). In-network delivery: PASS.
+
+What does NOT change: the published-port caveat above. The Docker
+Desktop NAT return path for ephemeral TID ports was not re-proven,
+so published-port delivery remains unverified. The 24 h soak that
+was running predates this fix (old image) and its TFTP loader
+buckets stay error-classified — do not cite that soak for TFTP.

@@ -37,6 +37,12 @@
 - Post-fix live verification (this round): `Anonymous login
   successful`, IPC$ directory listing works.
 - Post-fix: SMB3_02 dialect also works against the honeypot.
+- Share enumeration via `smbclient -L` fails with an RPC fault
+  (`DCERPC_NCA_S_UNSUPPORTED_TYPE`): the `srvsvc` pipe is listed on
+  `IPC$` but share-enumeration RPCs are not implemented (documented in
+  the `src/net/smb.js` header). Direct tree-connects to the seeded
+  shares work. Found by the stock-client audit (2027-01-02); a known
+  limitation, not yet implemented.
 - One divergence remains open at evidence-write time: a correctly
   derived decoy credential was refused by the stock smbclient in the
   example run (see deploy/examples/protocols/smb/README.md), even

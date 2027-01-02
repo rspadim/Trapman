@@ -419,6 +419,23 @@ test('ExtendedRequest: unknown OID -> 52 and usable; StartTLS OID -> 52 then clo
   await c2.expectClose();
 });
 
+test('ExtendedRequest WhoAmI -> success with authzId (anonymous empty, bound dn:)', async (t) => {
+  const WHOAMI = '1.3.6.1.4.1.4203.1.11.16';
+  const c = await connectClient(port);
+  t.after(() => c.destroy());
+  c.send(extendedMsg(73, WHOAMI));
+  const r = await c.result(73);
+  assert.equal(r.tag, 24);
+  assert.equal(r.code, 0);
+  c.send(bindMsg(74, { dn: `uid=someone,${BASE_DN}`, pw: 'whatever' }));
+  assert.equal((await c.result(74)).code, 0);
+  c.send(extendedMsg(75, WHOAMI));
+  assert.equal((await c.result(75)).code, 0);
+  const ev = events.filter((e) => e.method === 'EXTENDED').pop();
+  assert.ok(ev && ev.whoami === true && ev.resultCode === 0, `whoami event: ${JSON.stringify(ev)}`);
+  assert.equal(ev.authzId, `dn:uid=someone,${BASE_DN}`);
+});
+
 test('ModifyRequest gets unwillingToPerform paired response', async (t) => {
   const c = await connectClient(port);
   t.after(() => c.destroy());

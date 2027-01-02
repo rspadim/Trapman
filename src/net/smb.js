@@ -1238,13 +1238,10 @@ const smb = {
         // and SMBSigningKey+preauth on 3.1.1, AES-CMAC) and verified in
         // emulation against libcli-smb-common, but current smbclient
         // (4.25.3) rejects the signatures live ("Bad SMB2
-        // (sign_algo_id=1) signature") and no candidate in the captured-
-        // frame search validated real Samba frames either. Captured
-        // vectors and search scripts:
-        //   %TEMP%/opencode/hp-smbsign-a1/logs/capture.jsonl
-        //   %TEMP%/opencode/hp-smbsign-a1/search*.mjs, emu.py
+        // (sign_algo_id=1) signature") and no candidate in an extensive
+        // captured-frame search validated real Samba frames either.
         // Do not re-enable signing until a candidate validates against
-        // those vectors AND live smbclient.
+        // captured vectors AND live smbclient.
       }
       const fixed = Buffer.alloc(64);
       fixed.writeUInt16LE(65, 0);

@@ -267,6 +267,30 @@ test('SUBSCRIBE -> SUBACK grants QoS0; UNSUBSCRIBE -> UNSUBACK; PINGREQ -> PINGR
   c.send(pkt(0xe0, Buffer.alloc(0)));
 });
 
+test('PUBLISH fans out live to a matching subscriber, not to others', async (t) => {
+  const sub = await connectedClient(t, { clientId: 'fanout-sub' });
+  sub.send(subscribePacket(9, [['sensors/+/temp', 1]]));
+  assert.equal((await sub.takeFrame()).typeFlags, 0x90, 'SUBACK first');
+  const other = await connectedClient(t, { clientId: 'fanout-other' });
+  other.send(subscribePacket(9, [['alerts/#', 1]]));
+  assert.equal((await other.takeFrame()).typeFlags, 0x90, 'SUBACK first');
+
+  const pub = await connectedClient(t, { clientId: 'fanout-pub' });
+  pub.send(publishPacket('sensors/house/temp', 'fanout-body', { qos: 0 }));
+  await sleep(50);
+  assert.equal(pub.bufferedLen(), 0, 'QoS0 publisher gets no ack of its own');
+
+  const frame = await sub.takeFrame();
+  assert.equal(frame.typeFlags, 0x30, 'delivered PUBLISH QoS0 no-retain');
+  const tlen = frame.body.readUInt16BE(0);
+  assert.equal(frame.body.toString('utf8', 2, 2 + tlen), 'sensors/house/temp');
+  assert.equal(frame.body.toString('utf8', 2 + tlen), 'fanout-body');
+
+  await sleep(120);
+  assert.equal(other.bufferedLen(), 0, 'non-matching subscriber receives nothing');
+  pub.send(pkt(0xe0, Buffer.alloc(0)));
+});
+
 test('DISCONNECT closes gracefully', async (t) => {
   const c = await connectedClient(t, { clientId: 'bye-client' });
   c.send(pkt(0xe0, Buffer.alloc(0)));

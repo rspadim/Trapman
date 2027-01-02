@@ -214,6 +214,7 @@ const snmp = {
   port: (cfg = {}) => pickPort([cfg?.net?.ports?.snmp, cfg?.snmpPort, cfg?.snmp?.port, cfg?.HP_SNMP_PORT, cfg?.hpSnmpPort, process.env.HP_SNMP_PORT]),
 
   async start(ctx = {}) {
+    const bootTag = randomUUID().slice(0, 8); // stats conn keys must not repeat across restarts
     ctx = ctx && typeof ctx === 'object' ? ctx : {};
     const cfg = (ctx.cfg && typeof ctx.cfg === 'object') ? ctx.cfg : (ctx.config && typeof ctx.config === 'object') ? ctx.config : {};
     const W = (ctx.world && typeof ctx.world === 'object') ? ctx.world : {};
@@ -681,7 +682,7 @@ const snmp = {
       const key = keyOf(plain);
       const meta = {
         plainIp: plain, key, srcPort: rinfo.port || 0,
-        conn: `udp-${rinfo.port || 0}`,
+        conn: `udp-${bootTag}-${rinfo.port || 0}`,
       };
       const task = (async () => {
         const response = await processMessage(message, meta);

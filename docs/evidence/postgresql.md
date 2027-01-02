@@ -36,6 +36,10 @@
 
 ## Known divergences
 
+- Any database name in the startup packet is accepted (real PostgreSQL
+  refuses unknown databases with FATAL 3D000). Deliberate breadth for a
+  decoy: probing clients land on the persona instead of an early error.
+  Found by the stock-client audit (2027-01-02), kept by design.
 - FIXED this round — duplicate FATAL:
   now a single FATAL with an
   idempotence guard against repeats.

@@ -89,9 +89,23 @@ test('connections count CONNECT events and first sight of a connection id', () =
   s.observe({ proto: 'ssh', method: 'AUTH', conn: 'c1', authOk: false });
   s.observe({ proto: 'ssh', method: 'CMD', conn: 'c1', cmd: 'id' });
   s.observe({ proto: 'ssh', method: 'AUTH', conn: 'c2', authOk: 'x' });
+  // Per-event rids are not connection ids: CMD events without a conn id
+  // (and without a new sid) do not count as connections.
   s.observe({ proto: 'ssh', method: 'CMD', rid: 'r9', cmd: 'id' });
   s.observe({ proto: 'ssh', method: 'CMD', rid: 'r9', cmd: 'whoami' });
-  assert.equal(s.snapshot().protocols.ssh.connections, 3);
+  assert.equal(s.snapshot().protocols.ssh.connections, 2);
+});
+
+test('coalesced empty connects and invalid timestamps do not distort counts', () => {
+  const s = makeNetStats();
+  const base = 1735689600000;
+  s.observe({ proto: 'redis', conn: 'c1', ts: base, emptyConns: 4 });
+  assert.equal(s.snapshot().protocols.redis.connections, 4);
+  s.observe({ proto: 'redis', conn: 'c2', ts: 1 }); // absurd ts: span untouched
+  const p = s.snapshot().protocols.redis;
+  assert.equal(p.connections, 5);
+  assert.equal(p.first, base);
+  assert.equal(p.last, base);
 });
 
 test('distinct sids are counted once, first and last span the events', () => {

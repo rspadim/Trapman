@@ -33,6 +33,11 @@
 
 ## Known divergences
 
+- Update 2027-01-02 (stock-client audit R2): publishes were acked but
+  never delivered to subscribers — fixed: live QoS0 fanout to matching
+  subscribers of the same listener instance is now implemented (no
+  retained-message store; retained publishes are not replayed on
+  SUBSCRIBE).
 - No differential counterpart run this
   round (soak only), so broker-specific
   behaviour — retained messages, QoS 1/2

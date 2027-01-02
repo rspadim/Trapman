@@ -161,7 +161,7 @@ query values are checked in memory and dropped, unless the [full capture](#full-
 | Path | What is in it |
 |---|---|
 | `src/trap.js` | The server a visitor talks to |
-| `src/net/*.js` | The 24 native-protocol listeners, one file each: ports, banners, logins and silences |
+| `src/net/*.js` | The 24 native-protocol listeners, one file each (plus the shared `stats.js` counters): ports, banners, logins and silences |
 | `src/proxyproto.js` | The PROXY protocol reader, only when `HP_PROXY_PROTOCOL=1` |
 | `src/contentstore.js`, `src/mailstore.js`, `src/zipbait.js` | The shared documents, mailbox and sealed archives every surface serves |
 | `tools/gen-world/`, `tools/gen-fleet/`, `tools/honeypot-proxy/`, `tools/smoke/` | The tools that write the world's text, design fleets and check the listeners with real clients; none ships in the image |
@@ -711,7 +711,7 @@ words. Everything is invented: no real companies, people or keys. And only ever 
 
 ## Testing
 
-At the time of writing, on this fork: `npm test` is 790 top-level tests (788 passing, 792 including subtests; the
+At the time of writing, on this fork: `npm test` is 799 top-level tests (797 passing, 801 including subtests; the
 Windows-only real-OpenSSH test and the env-gated live front-door smoke skipped); the real-client matrix in `tools/smoke/` drives 21
 protocols with genuine client binaries and passes; and `scripts/suspect-net.mjs` makes 99
 wire-level checks across the listeners (95 pass, 4 warnings worth reading). These numbers are
