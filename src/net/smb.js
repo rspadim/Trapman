@@ -973,6 +973,7 @@ const smb = {
     function emit(S, fields) {
       const ev = {
         ts: Date.now(), rid: S.rid, sid: S.sid, ip: S.ipKey,
+        conn: S.rid, listenPort: S.listenPort || 0,
         proto: 'smb', host: 'smb', ...fields,
       };
       let truncated = false;
@@ -2307,7 +2308,7 @@ const smb = {
       catch { challenge = randomBytes(8); }
       const S = {
         socket, ip, ipKey, sid: sidOf(ipKey), rid: W.hex(12, 'smb', 'rid', connNonce, ipKey),
-        connNonce, challenge,
+        connNonce, challenge, listenPort: socket.localPort || port,
         dialect: 0, sessions: new Map(), trees: new Map(), files: new Map(),
         smb1Sessions: new Map(), smb1Trees: new Map(), smb1Files: new Set(),
         nextSessionCtr: 0, nextTreeId: 1, nextFileId: 1, nextSmb1Uid: 0x0800,
