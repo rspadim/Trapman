@@ -537,6 +537,7 @@ export const gopher = {
       try { sid = typeof ctx.sidFor === 'function' ? String(ctx.sidFor(keyIp)) : hexVal(8, 'sid', keyIp); }
       catch { sid = hashHex(8, 'sid', keyIp); }
 
+      const connId = `gopher-${randomUUID().slice(0, 12)}`; // per-connection stats key (sid alone is sticky per IP)
       let buf = Buffer.alloc(0), handled = false, closed = false, idleTimer = null;
       let doneResolve = () => {};
       const donePromise = new Promise((r) => { doneResolve = r; });
@@ -566,7 +567,7 @@ export const gopher = {
 
       function emitEvent(fields, bytesOut, bytesIn) {
         const ev = {
-          ts: Date.now(), rid: randomUUID(), sid, ip: keyIp, proto: 'gopher', host: 'gopher',
+          ts: Date.now(), rid: randomUUID(), sid, ip: keyIp, proto: 'gopher', host: 'gopher', conn: connId,
           method: 'QUERY', path: fields.path, status: fields.status, bytes: bytesOut, bytesIn,
           selector: fields.selector, searchQuery: fields.searchQuery,
           itemType: fields.itemType, found: fields.found, outcome: fields.outcome,
