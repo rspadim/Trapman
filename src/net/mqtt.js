@@ -576,8 +576,8 @@ const mqtt = {
             if ((byte & 0x80) === 0) { complete = true; break; }
             multiplier *= 128;
             if (i === 4) {
-              if (!s.varintQueued) { // once only: post-terminal writes under backlog must not re-queue
-                s.varintQueued = true;
+              if (!s.terminalQueued) { // once only: post-terminal writes under backlog must not re-queue
+                s.terminalQueued = true;
                 queueWork(async () => {
                   s.disconnectSeen = true; // terminal: pipelined packets behind this must not run
                   emitPacket({ cmd: null, status: 400, outcome: 'malformed', result: 'malformed', dropReason: 'varint-too-long' });
@@ -591,8 +591,8 @@ const mqtt = {
           if (!complete) return; // need more bytes (or the loop above hit EOF guards)
           if (remaining > maxPacketCfg) {
             s.buf = Buffer.alloc(0);
-            if (!s.tooLargeQueued) { // once only, same backlog-duplication guard as the 429 path
-              s.tooLargeQueued = true;
+            if (!s.terminalQueued) { // once only, same backlog-duplication guard as the 429 path
+              s.terminalQueued = true;
               queueWork(async () => {
                 s.disconnectSeen = true;
                 emitPacket({ cmd: null, status: 400, outcome: 'malformed', result: 'malformed', dropReason: 'packet-too-large' });
@@ -608,8 +608,8 @@ const mqtt = {
           if (s.packets >= MAX_PACKETS) {
             // Queue the refusal once, synchronously: data events arriving
             // while the tarpit backlog drains must not queue duplicates.
-            if (!s.tooManyQueued) {
-              s.tooManyQueued = true;
+            if (!s.terminalQueued) {
+              s.terminalQueued = true;
               queueWork(async () => {
                 s.disconnectSeen = true; // terminal: stop the chain, drop buffered pipelined bytes
                 s.buf = Buffer.alloc(0);
