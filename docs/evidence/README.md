@@ -57,9 +57,9 @@ unknown hosts landed on the honeypot — see
 | HTTP maze | 30m00s | 3,058 requests | 0 errors/timeouts, RSS +1.9 MB, deterministic bodies |
 | PostgreSQL listener | 31m01s | 1,844 wire probes | SSL→`S` 369/369, auth-fail→`E/28P01` 553/553, RSS +4.4 MB |
 | Front door (generated nginx) | 31m00s | 7,251 routed requests | **0 mismatches, 0× 502**, frontend memory flat (2.797→2.805 MiB), slow-loris on decoy did not delay real vhost |
-| SSH/Telnet/FTP/mail group | 15m32s | 75 cycles × 6 protocols | banners/prompts/SIZE stable; SMTP=IMAP cert fingerprint equal 75/75 |
-| MySQL/Redis/LDAP/cache group | 16m32s | 978 probes | 0 unexpected; real `mysql` 8.0.46 client got `ERROR 1045` |
-| SMB/DNS/cheap/WG group | 16m05s | 847 probes | expected classes everywhere (TFTP published-port caveat — see [tftp.md](tftp.md)); proxy-decoy never relays |
+| SSH/Telnet/FTP/mail group | 15m32s | 75 cycles × 6 protocols (SSH 76) | banners/prompts/SIZE stable; SMTP=IMAP cert fingerprint equal 75/75 |
+| Group B (MySQL/Redis/LDAP/Memcached/MQTT/NNTP/TDS) | 16m32s | 978 probes | 0 unexpected; real `mysql` 8.0.46 client got `ERROR 1045` |
+| Group C (SMB/DNS/Finger/Gopher/Ident/Whois/TFTP/proxy-decoy/SNMP/WireGuard) | 16m05s | 847 probes | expected classes everywhere except TFTP, whose published-port replies timed out 0/85 — see [tftp.md](tftp.md); proxy-decoy never relays |
 
 ## Differential tests against the real implementations
 
@@ -99,7 +99,7 @@ divergences (and which were fixed):
 
 ## Suite
 
-`npm test` on this tree: **790 pass / 0 fail / 2 skipped** of 792
+`npm test` on this tree: **788 pass / 0 fail / 2 skipped** of 790 top-level tests (792 including subtests)
 (the Windows-only real-OpenSSH test and the env-gated live
 front-door smoke; one timing-sensitive escapes test can flake
 under heavy parallel load and passes isolated). The Docker-gated integration test

@@ -309,10 +309,13 @@ A new token works at once, without a restart, and signs everybody out. Only a ha
 ### The zone at a glance
 
 Above the protocol counters, a status grid shows every listener at once:
-bound and serving (green), bound but idle (grey), or failed to start with
-its error (red) — with connections and auth counts per protocol, and the
-per-port split when the same protocol is published on more than one
-listen port. The sessions table answers "who is this" per operator: the
+bound and receiving traffic (green), bound but idle — no traffic counted
+yet (grey), or failed to start with its error (red) — with connections
+and auth counts per protocol. A protocol seen in the log but not
+listening this boot also appears, grey, with its log counts. The
+counters table below the grid adds the per-port split when the same
+protocol is published on more than one listen port (connections per
+port, shown only then). The sessions table answers "who is this" per operator: the
 diagnosis verdict (agent, script, scanner or visitor, from the evidence
 in their own requests), bait used, depth and tokens burned. A verdict
 that also knows which side of a front door a login landed on — real
@@ -428,7 +431,7 @@ Per protocol, concretely:
 | IMAP | `LOGIN`, `AUTHENTICATE` | Same mailbox as POP3/HTTP; wrong → tagged `NO`, slow |
 | FTP | `USER/PASS`, anonymous | Anonymous and seeded decoys accepted (25% deny subset); wrong → `530`×3 then `421`; some downloads abort mid-transfer (`451`); uploads over 1 MiB refused (`552`) |
 | NNTP | `AUTHINFO USER/PASS` | v1 accepts any non-empty password after `USER` (events classify decoy/token/other); empty/missing still refused |
-| SMB | NTLMSSP user/password | Seeded weak passwords verify cryptographically; guest reaches `IPC$` only; wrong → `LOGON_FAILURE`; `Restricted` always denied |
+| SMB | NTLMSSP user/password | Seeded weak passwords verify cryptographically server-side (guest reaches `IPC$` only; wrong → `LOGON_FAILURE`; `Restricted` always denied); live stock-client decoy login not demonstrated — responses unsigned by design (see docs/evidence/smb.md) |
 | MySQL | `caching_sha2_password` / native scramble | Decoy passwords verify; `dummy_fallback_auth` clients are switched to native; wrong → `1045`, after the usual auth delay |
 | PostgreSQL | cleartext or MD5 (one method per world) | Decoy/common/world-token accepted; wrong → `FATAL 28P01` |
 | SQL Server (TDS) | Login7 user/password | Any non-empty SQL login accepted outside a seeded deny quarter (25%); denied → `18456`; inside TLS when the client insists on encryption |
@@ -708,7 +711,7 @@ words. Everything is invented: no real companies, people or keys. And only ever 
 
 ## Testing
 
-At the time of writing, on this fork: `npm test` is 792 tests (790 passing; the
+At the time of writing, on this fork: `npm test` is 790 top-level tests (788 passing, 792 including subtests; the
 Windows-only real-OpenSSH test and the env-gated live front-door smoke skipped); the real-client matrix in `tools/smoke/` drives 21
 protocols with genuine client binaries and passes; and `scripts/suspect-net.mjs` makes 99
 wire-level checks across the listeners (95 pass, 4 warnings worth reading). These numbers are

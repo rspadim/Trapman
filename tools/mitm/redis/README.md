@@ -8,15 +8,17 @@ splits traffic by the client's **first AUTH command**:
    initial RESP stream incrementally: RESP arrays of bulk strings
    (`*N` / `$len` …) and inline commands (one line ending `\n`). Parsing stops
    at the first complete command.
-2. **Decision on the first command only:**
-   - First command is `AUTH <pass>` (user `default`) or `AUTH <user> <pass>`
-     and `{user, password}` matches the users list (user case-sensitive, as
-     Redis usernames are) → **real** Redis, `reason=match`.
+2. **Decision on the first AUTH command** (`HELLO`/`CLIENT` pre-auth
+   chatter is buffered through, not routed on; `HELLO 3 AUTH <user> <pass>`
+   is decided on its embedded AUTH):
+   - `AUTH <pass>` (user `default`) or `AUTH <user> <pass>` matching the
+     users list (user case-sensitive, as Redis usernames are) →
+     **real** Redis, `reason=match`.
    - `AUTH` with no match → **decoy** (honeypot), `reason=no-match`.
-   - First command is not `AUTH` at all → **decoy**, `reason=no-auth`.
-     Unauthenticated probing lands on the honeypot. Real Redis clients AUTH
-     first anyway (`--requirepass` / ACL clients send AUTH on connect), so
-     this does not affect legitimate clients.
+   - A non-AUTH data command first (e.g. unauthenticated `PING`) →
+     **decoy**, `reason=no-auth`. Real Redis clients AUTH before any data
+     command (`--requirepass` / ACL clients send AUTH on connect), so this
+     does not affect legitimate clients.
 3. **Splice:** the router connects to the chosen backend and replays *all*
    buffered bytes verbatim — the AUTH itself is still validated by whichever
    backend receives it — then pipes both ways. Commands pipelined behind AUTH
@@ -30,10 +32,11 @@ route user=<u> decision=real|decoy reason=match|no-match|no-auth
 
 ## Limitations — read before use
 
-- **Decision is on the first AUTH only.** A second AUTH on the same
-  connection is just replayed to whichever backend the first one chose.
-  Clients must AUTH first (Redis clients do); a client that sends anything
-  else first is routed to the decoy even if it AUTHs later.
+- **Decision is on the first AUTH only** (after any HELLO/CLIENT pre-auth
+  commands). A second AUTH on the same connection is just replayed to
+  whichever backend the first one chose. Clients must AUTH before any
+  data command (Redis clients do); a client that sends a data command
+  first is routed to the decoy even if it AUTHs later.
 - **No TLS termination.** `rediss://` traffic is not understood by this
   router: the TLS ClientHello is neither a RESP array nor an inline line, so
   it is closed as malformed. Plaintext RESP only.

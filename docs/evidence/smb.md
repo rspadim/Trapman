@@ -49,5 +49,8 @@
 - Fronting a real Samba server does not break it: anonymous,
   wrong-password, and correct-password flows matched direct access.
 - Initial honeypot negotiation failure is documented above and
-  FIXED; post-fix live checks with current `smbclient` pass,
-  including SMB3_02.
+  FIXED; post-fix live checks pass for negotiation and anonymous
+  sessions (incl. SMB3_02). Decoy-credential login via a stock
+  client is still not demonstrated live (see Known divergences),
+  and responses remain unsigned by design (`src/net/smb.js`
+  SecurityMode).

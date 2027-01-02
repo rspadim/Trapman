@@ -14,9 +14,9 @@
 ## Results
 
 - Soak: proxy-decoy 84/84 expected.
-- SOCKS greeting: 28 replies, each `0502` (no acceptable methods).
-- SOCKS CONNECT: 28 replies, each rep 3 (connection refused).
-- HTTP requests: 28 replies, each `502`.
+- SOCKS greeting: refused after staged tarpit (codes vary by offered methods: `0500`/`0502`/`05ff` by design).
+- SOCKS CONNECT: refused (REP rotates 5→4→3 on repeats, after staged stall).
+- HTTP requests: refused (407/403/502 depending on auth/challenge state), after staged stall.
 - No probe received a `200`, a relayed connection, or proxied
   content: the decoy never relays.
 

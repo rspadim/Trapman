@@ -31,7 +31,7 @@ login credentials, so this one does it by hand:
 Log line (passwords are never logged):
 
 ```
-route user=<u> decision=real|decoy reason=match|no-match|sspi
+route user=<u> decision=real|decoy reason=match|no-match|sspi-unverifiable
 ```
 
 ## Limitations — read before use

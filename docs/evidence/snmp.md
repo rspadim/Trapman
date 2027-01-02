@@ -14,8 +14,7 @@
 
 - Soak: SNMP 84/84 expected.
 - `public` community: 56 queries answered OK.
-- Wrong community: 28 queries met silence — the expected
-  behaviour for a wrong community (no reply, no error).
+- Wrong community: 28 queries produced no reply within the probe timeout — consistent with the deliberate silent drop in `src/net/snmp.js` (wrong-community), though silence alone cannot distinguish it from packet loss.
 - No timeouts on the `public` path and no replies on the
   wrong-community path were recorded.
 

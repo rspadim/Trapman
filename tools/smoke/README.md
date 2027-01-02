@@ -66,7 +66,7 @@ by the raw wire-level checks in `scripts/suspect-net.mjs`.)
 
 ## Latest results
 
-21 pass, 0 fail, 0 skip on the last full matrix run. The historical
+21 pass (POP3 via the nc fallback only — curl SASL F3 still open), 0 fail, 0 skip on the last full matrix run. The historical
 findings F1 (SMB negotiate) and F2 (MySQL auth) in
 the fork's local audit notes (kept outside the repo) predate their fixes; F3 (POP3 curl SASL
 stall) is the remaining known partial (see pop3 row):
@@ -79,7 +79,7 @@ stall) is the remaining known partial (see pop3 row):
 | smtp | PASS | local RCPT unauth; STARTTLS+AUTH also works |
 | pop3 | PASS* | *via `nc` USER/PASS only — curl SASL stalls (finding F3) |
 | imap | PASS | curl LOGIN + LIST |
-| smb | PASS | smbclient negotiates SMB2/3.x (incl. 3.1.1 contexts) and sets up sessions |
+| smb | PASS | smbclient negotiates SMB2/3.x (incl. 3.1.1 contexts) and sets up anonymous sessions |
 | mysql | PASS | MariaDB client authenticates with decoy credentials |
 | postgresql | PASS | `psql` + decoy md5/cleartext |
 | redis | PASS | `redis-cli` AUTH + PING |

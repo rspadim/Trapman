@@ -120,7 +120,7 @@ function parseLogin7(payload) {
   const readField = (idx) => {
     const ib = u16(36 + idx * 4), cch = u16(36 + idx * 4 + 2);
     if (cch === 0) return Buffer.alloc(0);
-    if (ib > payload.length || ib + cch * 2 > payload.length) throw new Error('malformed_login');
+    if (ib > totalLength || ib + cch * 2 > totalLength) throw new Error('malformed_login');
     return payload.subarray(ib, ib + cch * 2);
   };
   const user = decodeUtf16(readField(1)).replace(/\u0000+$/, '');
@@ -130,10 +130,14 @@ function parseLogin7(payload) {
   for (let i = 0; i < rawPw.length; i++) plain[i] = swapNibbles(rawPw[i] ^ 0xa5);
   const password = decodeUtf16(plain);
   const cbSspiRaw = u16(80);
-  const sspiLen = cbSspiRaw === 0xffff ? u32(90) : cbSspiRaw;
+  let sspiLen = cbSspiRaw === 0xffff ? u32(90) : cbSspiRaw;
+  const ibSSPI = u16(78);
+  // A non-empty SSPI region within totalLength counts as SSPI even when
+  // the length indirection says 0 — unverifiable must never slip through
+  // on a parser differential.
+  if (sspiLen === 0 && ibSSPI >= 94 && ibSSPI < totalLength) sspiLen = totalLength - ibSSPI;
   if (sspiLen > 0) {
-    const ibSSPI = u16(78);
-    if (ibSSPI > payload.length || ibSSPI + sspiLen > payload.length) throw new Error('malformed_login');
+    if (ibSSPI > totalLength || ibSSPI + sspiLen > totalLength) throw new Error('malformed_login');
   }
   return { user, password, sspiLen };
 }
@@ -314,16 +318,23 @@ export function createRouter(opts = {}) {
       }
       return Buffer.concat(parts);
     };
+    // Cached walk state: packets already examined are never re-walked.
+    // walk = { next: offset of next unexamined packet, type, msgEnd|null }
+    let walk = null;
     function messageEnd() {
-      let off = 0;
+      if (!walk) walk = { next: 0, type: null, msgEnd: 0 };
+      let off = walk.next;
       for (;;) {
         const h = peekAt(off, 8);
-        if (!h) return 0;
+        if (!h) { walk.next = off; return 0; }
         const len = h.readUInt16BE(2);
         if (len < 8) throw new Error('malformed_packet_length');
-        if (parseLen < off + len) return 0;
-        if (h[1] & 0x01) return off + len;
+        if (h[0] !== (walk.type ?? h[0])) throw new Error('malformed_packet_type');
+        if (walk.type === null) walk.type = h[0];
+        if (parseLen < off + len) { walk.next = off; return 0; }
         off += len;
+        walk.next = off;
+        if (h[1] & 0x01) { walk.msgEnd = off; return off; }
       }
     }
     function pumpParse() {
@@ -352,8 +363,9 @@ export function createRouter(opts = {}) {
         catch (e) { fail(e.message || 'malformed_packet_length'); return; }
         if (!msg) return;
         const rest = joined.subarray(msg.bytes);
-        parseChunks = rest.length ? [rest] : [];
+        parseChunks = rest.length ? [Buffer.from(rest)] : [];
         parseLen = rest.length;
+        walk = null;
         if (state === 'prelogin') handlePreLogin(msg);
         else handleLogin(msg);
       }
@@ -389,6 +401,7 @@ export function createRouter(opts = {}) {
         try { msg = tryExtractMessage(backendBuf); }
         catch (e) { fail(e.message || 'malformed_packet_length', `route decision=close reason=backend-${e.message || 'malformed'}`); return; }
         if (!msg) return; // fragmented backend Prelogin response: keep buffering
+        if (msg.type !== PRELOGIN_RESP) { fail('bad_backend_prelogin', 'route decision=close reason=backend-bad-prelogin-type'); return; }
         backendBuf = backendBuf.subarray(msg.bytes); // drop exactly this first message
         backendStripped = true;
         clearStripTimer();
@@ -411,11 +424,14 @@ export function createRouter(opts = {}) {
       if (state === 'spliced') { writeTo(backend, client, chunk); return; }
       rawChunks.push(chunk);
       rawBytes += chunk.length;
-      if (rawBytes > MAX_PRE_DECISION_BYTES) {
+      if (state !== 'connecting' && rawBytes > MAX_PRE_DECISION_BYTES) {
         fail('oversize', 'route decision=close reason=oversize');
         return;
       }
-      if (state === 'connecting') return; // buffered in rawChunks until connect
+      if (state === 'connecting') {
+        if (rawBytes > 4 * 1024 * 1024) fail('oversize', 'route decision=close reason=oversize-connecting');
+        return; // buffered in rawChunks until connect
+      }
       parseChunks.push(chunk);
       parseLen += chunk.length;
       try { pumpParse(); } catch { destroyAll(); }

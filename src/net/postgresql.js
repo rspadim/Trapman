@@ -975,7 +975,7 @@ const descriptor = {
     let connCounter = 0, closing = false;
 
     function baseEvent(session, extra = {}) {
-      return { ts: Date.now(), proto: 'postgresql', sid: session.sid, ip: session.clientKey, host: 'postgresql', ...extra };
+      return { ts: Date.now(), proto: 'postgresql', sid: session.sid, ip: session.clientKey, host: 'postgresql', conn: `pg-${session.counter}`, listenPort: session.listenPort || port, ...extra };
     }
     function finalize(session, reason) {
       if (session.finalized) return;
@@ -1456,7 +1456,7 @@ const descriptor = {
         buf: Buffer.alloc(0), queue: Promise.resolve(), closed: false, finalized: false, fatalSent: false,
         state: 'prestart', preCount: 0, sslRequests: 0, gssRequests: 0,
         user: '', database: '', startupParams: {}, gucs: new Map(),
-        pid: id.pidBase + counter, counter,
+        pid: id.pidBase + counter, counter, listenPort: socket.localPort || port,
         backendSecret: 0, txn: 'I', statements: new Map(), portals: new Map(),
         outbox: [], skipToSync: false, extendedBatch: false, pendingStall: 0,
         queries: 0, statementCount: 0, bytesIn: 0, bytesOut: 0, startedAt: Date.now(),

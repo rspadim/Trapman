@@ -96,13 +96,14 @@ test('connections count CONNECT events and first sight of a connection id', () =
 
 test('distinct sids are counted once, first and last span the events', () => {
   const s = makeNetStats();
-  s.observe({ proto: 'ssh', sid: 'aa01', ts: 3000 });
-  s.observe({ proto: 'ssh', sid: 'aa01', ts: 1000 });
-  s.observe({ proto: 'SSH', sid: 'bb02', ts: 2000 });
+  const base = 1735689600000; // 2025-01-01, inside the sane-ts window
+  s.observe({ proto: 'ssh', sid: 'aa01', ts: base + 3000 });
+  s.observe({ proto: 'ssh', sid: 'aa01', ts: base + 1000 });
+  s.observe({ proto: 'SSH', sid: 'bb02', ts: base + 2000 });
   const p = s.snapshot().protocols.ssh;
   assert.equal(p.uniqSids, 2); // proto name is normalised to one bucket
-  assert.equal(p.first, 1000);
-  assert.equal(p.last, 3000);
+  assert.equal(p.first, base + 1000);
+  assert.equal(p.last, base + 3000);
 });
 
 test('top maps evict the smallest entry past the cap', () => {
@@ -116,7 +117,7 @@ test('top maps evict the smallest entry past the cap', () => {
 
 test('growth stays bounded at the default caps', () => {
   const s = makeNetStats();
-  for (let i = 0; i < 6000; i++) s.observe({ proto: 'ssh', sid: `s${i}`, user: `u${i}`, ts: 1000 + i });
+  for (let i = 0; i < 6000; i++) s.observe({ proto: 'ssh', sid: `s${i}`, user: `u${i}`, ts: 1735689600000 + i });
   const p = s.snapshot().protocols.ssh;
   assert.ok(p.uniqSids <= 5000, `uniqSids ${p.uniqSids}`);
   assert.equal(p.topUsers.length, 50);

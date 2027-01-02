@@ -60,7 +60,12 @@ function parseHostPort(value, name) {
 
 function normalizeUsers(users) {
   // Redis usernames are case-sensitive; keep the user exactly as listed.
-  const add = (user, password) => ({ user: String(user ?? ''), password: String(password ?? '') });
+  // Passwords are kept as bytes too: AUTH args are compared byte-for-byte
+  // against the raw wire bytes, never through a UTF-8 lossy round-trip.
+  const add = (user, password) => ({
+    user: String(user ?? ''), password: String(password ?? ''),
+    pwBuf: Buffer.from(String(password ?? ''), 'utf8'),
+  });
   if (Array.isArray(users)) {
     return users.filter((e) => e && typeof e === 'object')
       .map((e) => add(e.user ?? e.username ?? e.userName ?? e.name, e.password ?? e.pw));
@@ -93,30 +98,72 @@ function parseRespInt(line) {
 }
 
 function splitInline(line) {
-  // Minimal inline tokeniser (Redis-style): whitespace separates, single and
-  // double quotes group (double quotes honour \" and \\). Enough for AUTH.
+  // Inline tokeniser mirroring the listener's sdssplitargs (src/net/redis.js):
+  // whitespace separates; single quotes honour \' and \\; double quotes
+  // honour \n \r \t \a \b \\ \" and \xHH. Returns Buffers, or null on
+  // unbalanced quotes.
   const args = [];
-  let cur = '', inSingle = false, inDouble = false, has = false;
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i];
-    if (inDouble) {
-      if (ch === '\\' && i + 1 < line.length && (line[i + 1] === '"' || line[i + 1] === '\\')) { cur += line[++i]; }
-      else if (ch === '"') inDouble = false;
-      else cur += ch;
-      continue;
+  let i = 0;
+  const n = line.length;
+  const hex2 = (a, b) => {
+    const v = parseInt(a + b, 16);
+    return Number.isNaN(v) ? null : v;
+  };
+  while (i < n) {
+    while (i < n && (line[i] === ' ' || line[i] === '\t')) i++;
+    if (i >= n) break;
+    let tok = '';
+    let started = false;
+    while (i < n && line[i] !== ' ' && line[i] !== '\t') {
+      const c = line[i];
+      if (!started && c === '"') {
+        started = true;
+        i++;
+        let closed = false;
+        while (i < n) {
+          const d = line[i];
+          if (d === '"') { closed = true; i++; break; }
+          if (d === '\\' && i + 1 < n) {
+            const e = line[i + 1];
+            if (e === 'x' && i + 3 < n && /^[0-9a-fA-F]{2}$/.test(line.slice(i + 2, i + 4))) {
+              tok += String.fromCharCode(hex2(line[i + 2], line[i + 3]));
+              i += 4;
+              continue;
+            }
+            const map = { n: '\n', r: '\r', t: '\t', a: '\x07', b: '\b', '\\': '\\', '"': '"' };
+            tok += (e in map ? map[e] : e);
+            i += 2;
+            continue;
+          }
+          tok += d; i++;
+        }
+        if (!closed) return null;
+        continue;
+      }
+      if (!started && c === "'") {
+        started = true;
+        i++;
+        let closed = false;
+        while (i < n) {
+          const d = line[i];
+          if (d === "'") { closed = true; i++; break; }
+          if (d === '\\' && i + 1 < n && (line[i + 1] === "'" || line[i + 1] === '\\')) {
+            tok += line[i + 1];
+            i += 2;
+            continue;
+          }
+          tok += d; i++;
+        }
+        if (!closed) return null;
+        continue;
+      }
+      started = true;
+      tok += c;
+      i++;
     }
-    if (inSingle) {
-      if (ch === "'") inSingle = false;
-      else cur += ch;
-      continue;
-    }
-    if (ch === ' ' || ch === '\t') {
-      if (has) { args.push(cur); cur = ''; has = false; }
-    } else if (ch === '"') { inDouble = true; has = true; }
-    else if (ch === "'") { inSingle = true; has = true; }
-    else { cur += ch; has = true; }
+    args.push(Buffer.from(tok, 'latin1'));
+    if (args.length > 1024) return null;
   }
-  if (has) args.push(cur);
   return args;
 }
 
@@ -151,7 +198,7 @@ function tryParseCommand(buf) {
     throw new Error('malformed_resp');
   }
   // Inline command: one line ending '\n'. Control bytes other than \t\r are
-  // malformed — this closes binary garbage instead of buffering it forever.
+  // malformed â€” this closes binary garbage instead of buffering it forever.
   for (let i = 0; i < buf.length; i++) {
     const b = buf[i];
     if (b === 0x0a) break;
@@ -179,7 +226,7 @@ function decideFirstCommand(first, users, real, decoy) {
     user = argStr(first.args[1]);
     pass = argStr(first.args[2]);
   } else {
-    // AUTH with wrong arity: let a backend answer the error — decoy side.
+    // AUTH with wrong arity: let a backend answer the error â€” decoy side.
     if (first.args.length > 3) user = argStr(first.args[1]);
     return { target: decoy, decision: 'decoy', reason: 'no-match', user };
   }
@@ -250,18 +297,73 @@ export function createRouter(opts = {}) {
       } catch { destroyAll(); }
     }
 
+    // Incremental scan state: once the expected total length of the first
+    // command is known, later chunks are only appended (no re-join/rescan).
+    let scan = null; // { want: number|null, checkedTo: number }
+    function expectedCommandBytes(buf) {
+      // Returns total bytes of the first command if fully buffered, else
+      // 0 when more bytes are needed. Throws on malformed framing.
+      // Inline: a command ends at the first LF; length known only then,
+      // so callers must not spin: return 0 until LF arrives (checked
+      // incrementally by the caller).
+      if (!buf.length) return 0;
+      if (buf[0] === 0x2a) { // RESP array
+        const head = readRespLine(buf, 1);
+        if (!head) return 0;
+        const argc = parseRespInt(head.line);
+        if (argc < 0 || argc > 1024) throw new Error('malformed_resp');
+        let pos = 1 + head.bytes;
+        for (let i = 0; i < argc; i++) {
+          if (pos >= buf.length) return 0;
+          if (buf[pos] !== 0x24) throw new Error('malformed_resp');
+          const lenLine = readRespLine(buf, pos + 1);
+          if (!lenLine) return 0;
+          const len = parseRespInt(lenLine.line);
+          if (len < -1 || len > MAX_PRE_DECISION_BYTES) throw new Error('malformed_resp');
+          pos += 1 + lenLine.bytes;
+          if (len === -1) continue;
+          if (buf.length - pos < len + 2) return 0;
+          if (buf[pos + len] !== 0x0d || buf[pos + len + 1] !== 0x0a) throw new Error('malformed_resp');
+          pos += len + 2;
+        }
+        return pos;
+      }
+      return 0; // inline: handled by the LF gate in the data handler
+    }
     function pumpParse() {
       while (state === 'deciding') {
-        // Join only when parsing is attempted (caller gates on a newline
-        // arriving): byte-at-a-time dribbles stay linear, not quadratic.
+        if (!scan) {
+          // First attempt only: cheap length probe on the current prefix.
+          // Inline commands have no declared length; the LF gate in the
+          // data handler drives those, so a 0 here just means "wait".
+          const probe = parseChunks.length === 1 ? parseChunks[0]
+            : (parseLen <= 4096 ? Buffer.concat(parseChunks, parseLen) : null);
+          if (probe && probe.length) {
+            let want = 0;
+            try { want = expectedCommandBytes(probe); } catch (e) { fail(e.message || 'malformed_resp'); return; }
+            if (want) scan = { want, checkedTo: 0 };
+          }
+          if (!scan) {
+            // Inline command (no '*' prefix and a LF already buffered):
+            // its length is that LF line — join once and let the parser run.
+            const lead = probe && probe.length ? probe : null;
+            if (lead && lead[0] !== 0x2a && lead.includes(0x0a)) {
+              // fall through to the join+parse below with a synthetic scan
+              const lf = lead.indexOf(0x0a);
+              scan = { want: lf + 1, checkedTo: 0 };
+            } else return; // length unknown yet (inline or header incomplete)
+          }
+        }
+        if (parseLen < scan.want) return; // incomplete: append-only, cost O(new bytes) amortised by joins below
         const joined = parseChunks.length === 1 ? parseChunks[0] : Buffer.concat(parseChunks, parseLen);
         let first;
         try { first = tryParseCommand(joined); }
         catch (e) { fail(e.message || 'malformed_resp'); return; }
         if (!first) return; // incomplete command: wait for more bytes
         const rest = joined.subarray(first.bytes);
-        parseChunks = rest.length ? [rest] : [];
+        parseChunks = rest.length ? [Buffer.from(rest)] : [];
         parseLen = rest.length;
+        scan = null;
         if (first.args.length === 0) continue; // blank inline line: skip, keep deciding
         const cmdName = argStr(first.args[0]).toUpperCase();
         // RESP3 clients send HELLO (and CLIENT SETINFO) before AUTH; those

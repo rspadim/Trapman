@@ -12,7 +12,7 @@ address.
 |---|---|---|---|---|
 | HTTP / HTTPS | your app behind nginx | maze (HTTP) | reverse proxy by vhost | [`../frontdoor/`](../frontdoor/README.md), [`../frontdoor/zabbix/`](../frontdoor/zabbix/README.md) |
 | HTTPS decoy (MITM) | — (mitmproxy is the tool) | maze via mitmproxy | TLS-terminating MITM, decoy names only | [`../frontdoor/mitm-https/`](../frontdoor/mitm-https/README.md) |
-| MySQL | `mysql:8.0.46` | `mysql` | stream by port; ProxySQL for auth-aware routing | [`mysql/`](mysql/README.md), [`mysql-proxy/`](mysql-proxy/README.md) |
+| MySQL | `mysql:8.0.46` | `mysql` | stream by port; ProxySQL for auth-aware routing (known-user table only — unknown/wrong-password logins are refused at the proxy and never reach the decoy) | [`mysql/`](mysql/README.md), [`mysql-proxy/`](mysql-proxy/README.md) |
 | PostgreSQL | `postgres:16.8-alpine` | `postgresql` | PgBouncer, routing by userlist/database | [`postgresql-proxy/`](postgresql-proxy/README.md) |
 | MSSQL (TDS) | `mcr.microsoft.com/mssql/server:2022-CU16-ubuntu-22.04` | `tds` | auth-based login router (`tools/mitm/sqlserver/`) between networks | [`sqlserver/`](sqlserver/README.md) |
 | Samba/SMB | `quay.io/samba.org/samba-server@sha256:d987f083…` (official Samba image, pinned by index digest; no `sambaorg/samba` on Docker Hub) | `smb` | stream by port (no auth routing for SMB: signing/NTLM) | [`smb/`](smb/README.md) |
@@ -22,7 +22,7 @@ address.
 | Redis | `redis:7.4.2-alpine` | `redis` | auth-based RESP router (`tools/mitm/redis/`) between networks | [`redis/`](redis/README.md) |
 | Memcached | `memcached:1.6.29-alpine` | `memcached` | split by port/network only (no auth to route on) | [`memcached/`](memcached/README.md) |
 
-## End state: one big compose
+## End state: one big compose (not yet built)
 
 Each folder here is a fragment to learn from. The end state they feed
 into is a **single master compose** at the repo root that includes the

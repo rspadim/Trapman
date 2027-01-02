@@ -76,8 +76,12 @@ export function makeNetStats({ since, maxTop = MAX_TOP, maxSids = MAX_SIDS, maxP
     const name = ev.proto.trim().toLowerCase().slice(0, 32);
     if (!name) return;
     const p = protoFor(name);
-    const t = Number(ev.ts);
-    const validTs = Number.isFinite(t) && t > 0 ? t : null;
+    const tRaw = Number(ev.ts);
+    // Ignore absurd timestamps (a bogus ts=1 must not drag "since" to
+    // 1970). Real boots floor at 1e11 (~1973); synthetic small boots in
+    // tests keep their scale.
+    const tsFloor = boot > 1e11 ? 1e11 : 0;
+    const validTs = Number.isFinite(tRaw) && tRaw > tsFloor && tRaw <= Math.max(boot, Date.now()) + 86400000 ? tRaw : null;
     const ts = validTs ?? Date.now();
     const replay = opts === true || (opts && typeof opts === 'object' && opts.replay === true);
     if (validTs !== null) earliest = earliest === null ? validTs : Math.min(earliest, validTs);
@@ -92,14 +96,18 @@ export function makeNetStats({ since, maxTop = MAX_TOP, maxSids = MAX_SIDS, maxP
     const kind = str(ev.kind ?? ev.event ?? ev.type, 64).toLowerCase();
     const connKey = str(ev.conn ?? ev.connId ?? ev.connectionId ?? ev.rid, 128);
     let countedConn = false;
-    if (method === 'CONNECT' || /(^|[^a-z])connect([^a-z]|$)/.test(kind)) {
+    const isConnect = method === 'CONNECT' || /(^|[^a-z])connect([^a-z]|$)/.test(kind);
+    if (connKey) {
+      // One connection per stable conn id, however many CONNECT-shaped
+      // events it emits (PG pre-start + session, SMB negotiate + tree).
+      if (addBounded(p.conns, connKey, capSids)) { p.connections++; countedConn = true; }
+    } else if (isConnect) {
       p.connections++; countedConn = true;
-      addBounded(p.conns, connKey, capSids);
-    } else if (addBounded(p.conns, connKey, capSids)) { p.connections++; countedConn = true; }
+    }
     // Per-port sub-counters when the event carries its listen port: the
     // same protocol published on two ports (real leg vs decoy leg, or a
     // high-port demo mapping) must stay distinguishable in the dashboard.
-    const portNum = Number(ev.port);
+    const portNum = Number(ev.listenPort ?? ev.listenerPort ?? ev.port);
     let sub = null;
     if (Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535) {
       sub = p.ports.get(portNum);
@@ -108,6 +116,7 @@ export function makeNetStats({ since, maxTop = MAX_TOP, maxSids = MAX_SIDS, maxP
         sub = { connections: 0, authAttempts: 0, authOk: 0, first: null, last: null };
         p.ports.set(portNum, sub);
       }
+      p.ports.delete(portNum); p.ports.set(portNum, sub); // LRU: most-recent last
       sub.first = sub.first === null ? ts : Math.min(sub.first, ts);
       sub.last = sub.last === null ? ts : Math.max(sub.last, ts);
       if (countedConn) sub.connections++;

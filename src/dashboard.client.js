@@ -98,7 +98,7 @@ function renderNet(net) {
       cells.push([l.name, state, `${l.port || '-'} · ${p ? `${p.connections} conn · ${p.authOk}/${p.authAttempts} auth` : 'no traffic yet'}${l.error ? ` · ${l.error}` : ''}`]);
     }
     for (const [name, p] of byName) {
-      if (!listenerNames.has(name)) cells.push([name, 'up', `${p.connections} conn · ${p.authOk}/${p.authAttempts} auth`]);
+      if (!listenerNames.has(name)) cells.push([name, 'idle', `${p.connections} conn · ${p.authOk}/${p.authAttempts} auth`]);
     }
     cells.sort((a, b) => a[0].localeCompare(b[0]));
     $('zone').replaceChildren(...(cells.length ? cells.map(([name, state, sub]) =>
