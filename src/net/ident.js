@@ -105,6 +105,7 @@ const ident = {
   transport: 'tcp',
 
   async start(ctx = {}) {
+    const connBootTag = randomUUID().slice(0, 8); // stats conn keys must not repeat across restarts
     ctx = ctx && typeof ctx === 'object' ? ctx : {};
     const cfg = ctx.cfg || ctx.config || {};
     const W = ctx.world && typeof ctx.world === 'object' ? ctx.world : null;
@@ -280,7 +281,7 @@ const ident = {
       let key = ipPlain;
       try { key = String(clientKeyFn(ipPlain) || ipPlain); } catch { /* keep plain ip */ }
       const sid = sidFor(String(ipPlain), key);
-      const conn = `tcp-${socket.remotePort || 0}`;
+      const conn = `tcp-${connBootTag}-${socket.remotePort || 0}`;
       activeTotal += 1;
       activeByKey.set(key, (activeByKey.get(key) || 0) + 1);
       sockets.add(socket);

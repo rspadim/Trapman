@@ -2505,8 +2505,9 @@ export const redisListener = {
       const now = Date.now();
       if (now - rec.lastEmit >= EMPTY_COALESCE_MS) {
         rec.lastEmit = now;
+        const total = rec.pending + 1; // do not discard the coalesced remainder at the boundary
         rec.pending = 0;
-        emitFn({ ...rec.base, emptyConns: 1 });
+        emitFn({ ...rec.base, emptyConns: total });
       } else {
         rec.pending++;
         if (!emptyTimers.has(key)) {

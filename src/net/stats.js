@@ -86,7 +86,7 @@ export function makeNetStats({ since, maxTop = MAX_TOP, maxSids = MAX_SIDS, maxP
     // Span timestamps: a present-but-invalid ts must not be silently
     // re-dated to now (it would corrupt first/last); an absent ts keeps
     // the legacy now behaviour for emitters that never set one.
-    const tsPresent = ev.ts !== undefined && ev.ts !== null && ev.ts !== '';
+    const tsPresent = ev.ts !== undefined; // null/'' are present-but-invalid: span untouched
     const ts = validTs ?? (tsPresent ? null : Date.now());
     const replay = opts === true || (opts && typeof opts === 'object' && opts.replay === true);
     if (validTs !== null) earliest = earliest === null ? validTs : Math.min(earliest, validTs);
@@ -107,7 +107,8 @@ export function makeNetStats({ since, maxTop = MAX_TOP, maxSids = MAX_SIDS, maxP
     // a stable conn (or connId) per connection; the rest fall back to
     // CONNECT-shaped events and first sight of a sid (pre-dedupe
     // semantics). Empty-string conn must not block the sid fallback.
-    const connKey = str(ev.conn ?? ev.connId ?? ev.connectionId, 128);
+    const rawConn = [ev.conn, ev.connId, ev.connectionId].find((v) => v !== undefined && v !== null && String(v).trim() !== '');
+    const connKey = str(rawConn ?? '', 128);
     let countedConn = false;
     const isConnect = method === 'CONNECT' || /(^|[^a-z])connect([^a-z]|$)/.test(kind);
     if (connKey) {

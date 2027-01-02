@@ -324,63 +324,79 @@ export function createRouter(opts = {}) {
 
     // Incremental scan state: once the expected total length of the first
     // command is known, later chunks are only appended (no re-join/rescan).
-    let scan = null; // { want: number|null, checkedTo: number }
-    function expectedCommandBytes(buf) {
-      // Returns total bytes of the first command if fully buffered, else
-      // 0 when more bytes are needed. Throws on malformed framing.
-      // Inline: a command ends at the first LF; length known only then,
-      // so callers must not spin: return 0 until LF arrives (checked
-      // incrementally by the caller).
-      if (!buf.length) return 0;
-      if (buf[0] === 0x2a) { // RESP array
-        const head = readRespLine(buf, 1);
-        if (!head) return 0;
-        const argc = parseRespInt(head.line);
-        if (argc < 0 || argc > 1024) throw new Error('malformed_resp');
-        let pos = 1 + head.bytes;
-        for (let i = 0; i < argc; i++) {
-          if (pos >= buf.length) return 0;
-          if (buf[pos] !== 0x24) throw new Error('malformed_resp');
-          const lenLine = readRespLine(buf, pos + 1);
-          if (!lenLine) return 0;
-          const len = parseRespInt(lenLine.line);
-          if (len < -1 || len > MAX_PRE_DECISION_BYTES) throw new Error('malformed_resp');
-          pos += 1 + lenLine.bytes;
-          if (len === -1) continue;
-          if (buf.length - pos < len + 2) return 0;
-          if (buf[pos + len] !== 0x0d || buf[pos + len + 1] !== 0x0a) throw new Error('malformed_resp');
-          pos += len + 2;
+    let scan = null; // { want: number|null }
+    // Chunked first-command length scan: walks RESP headers across the
+    // chunk array by absolute offset without joining/copying bulk data
+    // (joining on every LF chunk was O(n^2) memcpy under a dribble).
+    // Returns total first-command bytes when fully buffered, else 0.
+    // Throws on malformed framing. Inline: length is the first LF line.
+    function scanFirstCommandBytes() {
+      if (!parseLen) return 0;
+      const byteAt = (pos) => {
+        let q = pos;
+        for (const c of parseChunks) {
+          if (q < c.length) return c[q];
+          q -= c.length;
         }
-        return pos;
+        return -1;
+      };
+      const lineAt = (pos) => {
+        let skip = pos;
+        const parts = [];
+        let consumed = pos;
+        for (const c of parseChunks) {
+          if (skip >= c.length) { skip -= c.length; continue; }
+          const lf = c.indexOf(0x0a, skip);
+          if (lf === -1) {
+            parts.push(c.subarray(skip));
+            consumed += c.length - skip;
+            if (consumed - pos > 1024) throw new Error('malformed_resp');
+            skip = 0;
+            continue;
+          }
+          parts.push(c.subarray(skip, lf));
+          let line = Buffer.concat(parts);
+          if (line.length > 1 && line[line.length - 1] === 0x0d) line = line.subarray(0, line.length - 1);
+          return { line, next: consumed + (lf - skip) + 1 };
+        }
+        return null;
+      };
+      if (byteAt(0) !== 0x2a) { // inline command
+        let base = 0;
+        for (const c of parseChunks) {
+          const lf = c.indexOf(0x0a);
+          if (lf !== -1) return base + lf + 1;
+          base += c.length;
+        }
+        return 0;
       }
-      return 0; // inline: handled by the LF gate in the data handler
+      const head = lineAt(1);
+      if (!head) return 0;
+      const argc = parseRespInt(head.line);
+      if (argc < 0 || argc > 1024) throw new Error('malformed_resp');
+      let pos = head.next;
+      for (let i = 0; i < argc; i++) {
+        if (pos >= parseLen) return 0;
+        if (byteAt(pos) !== 0x24) throw new Error('malformed_resp');
+        const ll = lineAt(pos + 1);
+        if (!ll) return 0;
+        const len = parseRespInt(ll.line);
+        if (len < -1 || len > MAX_PRE_DECISION_BYTES) throw new Error('malformed_resp');
+        pos = ll.next;
+        if (len === -1) continue;
+        if (parseLen - pos < len + 2) return 0;
+        if (byteAt(pos + len) !== 0x0d || byteAt(pos + len + 1) !== 0x0a) throw new Error('malformed_resp');
+        pos += len + 2;
+      }
+      return pos;
     }
     function pumpParse() {
       while (state === 'deciding') {
         if (!scan) {
-          // First attempt only: cheap length probe on the current prefix.
-          // Inline commands have no declared length; the LF gate in the
-          // data handler drives those, so a 0 here just means "wait".
-          // Join on LF-gated attempts however large the prefix is: the
-          // pre-decision cap bounds it, and refusing to join past 4096
-          // deadlocks fragmented commands larger than that.
-          const probe = parseChunks.length === 1 ? parseChunks[0]
-            : Buffer.concat(parseChunks, parseLen);
-          if (probe && probe.length) {
-            let want = 0;
-            try { want = expectedCommandBytes(probe); } catch (e) { fail(e.message || 'malformed_resp'); return; }
-            if (want) scan = { want, checkedTo: 0 };
-          }
-          if (!scan) {
-            // Inline command (no '*' prefix and a LF already buffered):
-            // its length is that LF line — join once and let the parser run.
-            const lead = probe && probe.length ? probe : null;
-            if (lead && lead[0] !== 0x2a && lead.includes(0x0a)) {
-              // fall through to the join+parse below with a synthetic scan
-              const lf = lead.indexOf(0x0a);
-              scan = { want: lf + 1, checkedTo: 0 };
-            } else return; // length unknown yet (inline or header incomplete)
-          }
+          let want = 0;
+          try { want = scanFirstCommandBytes(); } catch (e) { fail(e.message || 'malformed_resp'); return; }
+          if (!want) return; // first command incomplete (inline LF or full RESP frame not buffered yet)
+          scan = { want };
         }
         if (parseLen < scan.want) return; // incomplete: append-only, cost O(new bytes) amortised by joins below
         const joined = parseChunks.length === 1 ? parseChunks[0] : Buffer.concat(parseChunks, parseLen);

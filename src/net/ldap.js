@@ -754,7 +754,7 @@ const ldap = {
       // anonymous). Every other extended op stays 52.
       const isWhoAmI = requestName === '1.3.6.1.4.1.4203.1.11.16' || requestName === '1.3.6.1.4.1.4203.1.11.3';
       if (isWhoAmI) {
-        const authzId = s.boundDn ? `dn:${s.boundDn}` : '';
+        const authzId = s.authed && s.boundDn ? `dn:${s.boundDn}` : '';
         const fields = {
           method: 'EXTENDED', path: '/ldap/extended', status: 200,
           requestName, oid: requestName, resultCode: 0, result: 'success', whoami: true,

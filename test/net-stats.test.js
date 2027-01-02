@@ -108,6 +108,18 @@ test('coalesced empty connects and invalid timestamps do not distort counts', ()
   assert.equal(p.last, base);
 });
 
+test('latent traps: null ts does not re-date spans, empty conn falls through to connId', () => {
+  const s = makeNetStats();
+  const base = 1735689600000;
+  s.observe({ proto: 'ssh', conn: '', connId: 'real-1', ts: base });
+  s.observe({ proto: 'ssh', conn: '', connId: 'real-1', ts: null });
+  s.observe({ proto: 'ssh', conn: '', connId: 'real-2', ts: '' });
+  const p = s.snapshot().protocols.ssh;
+  assert.equal(p.connections, 2, 'empty conn must not block the connId dedupe/fallback');
+  assert.equal(p.first, base);
+  assert.equal(p.last, base);
+});
+
 test('distinct sids are counted once, first and last span the events', () => {
   const s = makeNetStats();
   const base = 1735689600000; // 2025-01-01, inside the sane-ts window

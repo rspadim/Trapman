@@ -235,6 +235,7 @@ export const pop3 = {
       let sid = '';
       try { sid = typeof ctx.sidFor === 'function' ? String(ctx.sidFor(keyIp)) : W.hex(8, 'sid', keyIp); }
       catch { sid = hexFromKey(8, 'sid', keyIp); }
+      const connId = `pop3-${randomUUID().slice(0, 12)}`; // stats dedupe even if a pipelined command emits before the delayed greeting
 
       // APOP challenge, random per session. Real Dovecot 2.4 sends a plain
       // greeting with no stamp, so this is not sent in the greeting.
@@ -277,7 +278,7 @@ export const pop3 = {
       function currentPath() { return account ? `/mailbox/${account.box}` : '/'; }
       function emitEvent(fields, bytes) {
         const ev = {
-          ts: Date.now(), rid: randomUUID(), sid, ip: keyIp, proto: 'pop3', host: 'mail',
+          ts: Date.now(), rid: randomUUID(), sid, ip: keyIp, proto: 'pop3', host: 'mail', conn: connId,
           method: fields.method, path: fields.path || currentPath(), status: fields.status,
           bytes, cmd: fields.cmd || fields.method, tls: fields.tlsOverride || (tlsUsed ? 'starttls' : 'plain'),
         };

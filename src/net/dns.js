@@ -889,7 +889,7 @@ const dns = {
     tcpServer.on('error', () => {});
     tcpServer.on('connection', (socket) => {
       tcpSockets.add(socket);
-      const conn = `tcp-${++connectionSeq}`;
+      const conn = `tcp-${bootTag}-${++connectionSeq}`;
       const meta = () => ({
         transport: 'tcp',
         plainIp: plainIp(socket.remoteAddress || ''),

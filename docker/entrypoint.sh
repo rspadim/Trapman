@@ -12,13 +12,13 @@ iptables -w -A OUTPUT -j DROP
 # NEW conntrack flow the DROP above would eat (see docs/evidence/tftp.md).
 # The kernel tftp helper creates a narrow expectation for exactly that
 # reply flow, tied to the requesting client's addr:port (RELATED). It
-# autoloads by alias on rule add where the module exists. Loopback is
-# excluded (lo traffic is ACCEPTed both ways above anyway); only
-# traffic arriving from a real interface gets an expectation. Residual,
-# accepted: spoofed RRQs can squat expectations (bounded by the kernel
-# expect_max and the app's per-IP transfer rate limit) — the same
-# spoofing any UDP listener on this box faces.
-if ! iptables -w -t raw -A PREROUTING -i ! lo -p udp --dport 69 -j CT --helper tftp 2>/dev/null; then
+# autoloads by alias on rule add where the module exists. (No ingress
+# interface restriction: the "-i ! lo" form is rejected by xtables-nft
+# in this image, and a hard-coded eth0 would break on other runtimes.)
+# Residual, accepted: spoofed RRQs can squat expectations (bounded by
+# the kernel expect_max and the app's per-IP transfer rate limit) - the
+# same spoofing any UDP listener on this box faces.
+if ! iptables -w -t raw -A PREROUTING -p udp --dport 69 -j CT --helper tftp 2>/dev/null; then
   echo "WARNING: tftp conntrack helper unavailable; TFTP transfer replies will be blocked" >&2
 fi
 
@@ -28,7 +28,7 @@ if command -v ip6tables >/dev/null 2>&1; then
   ip6tables -w -A OUTPUT -o lo -j ACCEPT
   ip6tables -w -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
   ip6tables -w -A OUTPUT -j DROP
-  if ! ip6tables -w -t raw -A PREROUTING -i ! lo -p udp --dport 69 -j CT --helper tftp 2>/dev/null; then
+  if ! ip6tables -w -t raw -A PREROUTING -p udp --dport 69 -j CT --helper tftp 2>/dev/null; then
     echo "WARNING: tftp conntrack helper unavailable (ipv6); TFTP replies will be blocked" >&2
   fi
 fi

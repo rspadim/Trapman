@@ -101,16 +101,13 @@ function packetIdBody(id) {
   b.writeUInt16BE(id & 0xffff, 0);
   return b;
 }
-function strBody(s) {
-  const b = Buffer.from(String(s), 'utf8');
-  const len = Buffer.alloc(2);
-  len.writeUInt16BE(b.length);
-  return Buffer.concat([len, b]);
-}
 // MQTT topic-filter match: '+' one level, trailing '#' the rest (also the
-// parent level itself, e.g. "sport/#" matches "sport").
+// parent level itself, e.g. "sport/#" matches "sport"). Per spec 4.7.2 a
+// filter whose first level is a wildcard never matches a topic beginning
+// with '$' (e.g. $SYS/broker/...).
 function topicMatches(filter, topic) {
   const f = String(filter).split('/'), t = String(topic).split('/');
+  if (topic.startsWith('$') && (f[0] === '+' || f[0] === '#')) return false;
   for (let i = 0; i < f.length; i++) {
     if (f[i] === '#') return i === f.length - 1;
     if (i >= t.length) return false;
@@ -353,9 +350,12 @@ const mqtt = {
           let reply = null;
           if (qos === 1) reply = packet(0x40, packetIdBody(packetId)); // PUBACK
           else if (qos === 2) reply = packet(0x50, packetIdBody(packetId)); // PUBREC
+          // QoS2 fanout is deferred until PUBREL (a real broker forwards
+          // only after the PUBREC/PUBREL handshake completes).
+          const deferred = qos === 2 ? { pendingFanout: { packetId, topic, payload: Buffer.from(payload) } } : {};
           return {
             reply,
-            fanout: { topic, payload: Buffer.from(payload) },
+            ...(qos === 2 ? deferred : { fanout: { topic, payload: Buffer.from(payload) } }),
             event: {
               method: 'DATA', cmd: 'publish', status: 200, outcome: 'ok',
               topic: censorText(topic, 256), qos, retain, dup,
@@ -369,13 +369,16 @@ const mqtt = {
         case 5: // PUBREC: ignore (no outbound QoS flows)
           needFlags(0x0); exactBody(2);
           return { event: { method: 'CMD', cmd: 'pubrec', status: 200, outcome: 'ignored', packetId: body.readUInt16BE(0) } };
-        case 6: { // PUBREL -> PUBCOMP
+        case 6: { // PUBREL -> PUBCOMP; completes a deferred QoS2 fanout
           needFlags(0x2);
           const id = reader(body).u16();
           if (id === 0) throw new Malformed('packet-id-0');
           if (body.length !== 2) throw new Malformed('body-length');
+          const pending = s.pendingFanout ? s.pendingFanout.get(id) : undefined;
+          if (pending) s.pendingFanout.delete(id);
           return {
             reply: packet(0x70, packetIdBody(id)),
+            ...(pending ? { fanout: pending } : {}),
             event: { method: 'CMD', cmd: 'pubrel', status: 200, outcome: 'ok', packetId: id },
           };
         }
@@ -395,13 +398,19 @@ const mqtt = {
             const topic = r.str();
             const qosByte = r.u8();
             if (qosByte & 0xfc) throw new Malformed('subscribe-qos-reserved');
-            topics.push(topic);
+            const filt = String(topic);
+            const levels = filt.split('/');
+            const validFilter = filt.length > 0 && filt.length <= 1024 && !/[\x00-\x1f\x7f]/.test(filt)
+              && levels.every((lv, i) => (lv === '#' ? i === levels.length - 1 : (!lv.includes('#') && (lv === '+' || !lv.includes('+')))));
+            topics.push(filt);
             requested.push(qosByte & 0x3);
-            granted.push(0x00);
+            if (validFilter && (s.subs.has(filt) || s.subs.size < 1000)) {
+              s.subs.add(filt); // full raw filter; events censor at emit
+              granted.push(0x00);
+            } else granted.push(0x80); // SUBACK failure for malformed/over-cap filters
           }
           if (!topics.length) throw new Malformed('subscribe-empty');
           r.done();
-          for (const t of topics) s.subs.add(cleanCtrl(t, 256)); // raw filter (fanout matching is censor-free; events censor at emit)
           const ackBody = Buffer.concat([packetIdBody(packetId), Buffer.from(granted)]);
           return {
             reply: packet(0x90, ackBody),
@@ -423,7 +432,7 @@ const mqtt = {
           }
           if (!topics.length) throw new Malformed('unsubscribe-empty');
           r.done();
-          for (const t of topics) s.subs.delete(cleanCtrl(t, 256));
+          for (const t of topics) s.subs.delete(String(t));
           return {
             reply: packet(0xb0, packetIdBody(packetId)),
             event: {
@@ -460,16 +469,25 @@ const mqtt = {
     let closing = false;
     let closePromise = null;
     let connSeq = 0;
+    const bootTag = randomUUID().slice(0, 8); // stats conn keys must not repeat across restarts
     const sockets = new Set();
     const sessions = new Set(); // live sessions for publish fanout
     const inflight = new Set();
     function deliverPublish(topic, payload) {
-      const pkt = packet(0x30, Buffer.concat([strBody(topic), payload])); // QoS0 + no retain, per SUBACK grant
+      const topicBytes = Buffer.from(String(topic), 'utf8');
+      if (topicBytes.length > 65535) return; // cannot be framed in a PUBLISH topic field
+      const len = Buffer.alloc(2);
+      len.writeUInt16BE(topicBytes.length);
+      const pkt = packet(0x30, Buffer.concat([len, topicBytes, payload])); // QoS0 + no retain, per SUBACK grant
       for (const t of sessions) {
         if (t.closed || !t.connected || t.socket.destroyed || !t.socket.writable) continue;
         let match = false;
         for (const f of t.subs) { if (topicMatches(f, topic)) { match = true; break; } }
         if (!match) continue;
+        // Backpressure: a subscriber that stopped reading must not turn
+        // fanout into unbounded buffered memory - skip it for this
+        // publish (fast subscribers are unaffected).
+        if (t.socket.writableLength > 1024 * 1024) continue;
         try { t.bytesOut += pkt.length; t.socket.write(pkt); } catch { /* peer vanished */ }
       }
     }
@@ -486,12 +504,12 @@ const mqtt = {
       const ipPlain = (() => { try { return String(plainIpFn(socket.remoteAddress || '')); } catch { return plainIp(socket.remoteAddress || ''); } })();
       const key = keyOf(ipPlain);
       const sid = sidOf(ipPlain, key);
-      const conn = `tcp-${++connSeq}`;
+      const conn = `tcp-${bootTag}-${++connSeq}`;
       const startedAt = Date.now();
       const s = {
         socket, key, sid, conn, startedAt,
         buf: Buffer.alloc(0), connected: false, clientId: null,
-        keepalive: 0, cleanSession: true, subs: new Set(),
+        keepalive: 0, cleanSession: true, subs: new Set(), pendingFanout: new Map(),
         packets: 0, bytesIn: 0, bytesOut: 0, closed: false,
         chain: Promise.resolve(), idleTimer: null, doneResolve: null, donePromise: null,
       };
@@ -593,6 +611,10 @@ const mqtt = {
               return;
             }
             await tarpitWait(NAME, r.event.cmd === 'connect' ? 30 : 5);
+            if (r.pendingFanout) {
+              if (s.pendingFanout.size >= 10000) s.pendingFanout.clear();
+              s.pendingFanout.set(r.pendingFanout.packetId, { topic: r.pendingFanout.topic, payload: r.pendingFanout.payload });
+            }
             if (r.reply && !socket.destroyed && socket.writable) {
               s.bytesOut += r.reply.length;
               socket.write(r.reply);

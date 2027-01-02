@@ -46,9 +46,11 @@ Root cause found after the soak above: the entrypoint's egress
 from a fresh ephemeral TID socket is a NEW conntrack flow (not
 ESTABLISHED/RELATED) and no `nf_conntrack_tftp` expectation existed.
 Fix in `docker/entrypoint.sh`: a raw `PREROUTING … udp --dport 69 -j
-CT --helper tftp` rule (non-loopback arrivals, IPv4 and IPv6,
-warn-only if the module is unavailable) creates a narrow RELATED
-expectation for exactly the reply flow.
+CT --helper tftp` rule (IPv4 and IPv6, warn-only if the module is
+unavailable) creates a narrow RELATED expectation for exactly the
+reply flow. (Round-3 deploy audit briefly shipped an `-i ! lo`
+restriction that xtables-nft in the image rejects; reverted and
+re-proven live — see the commit history.)
 
 Disposable internal-bridge proof (2027-01-02, audit round 2):
 RRQ `config.txt` completed — 3 DATA blocks / 1257 B via an ephemeral

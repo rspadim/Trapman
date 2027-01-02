@@ -566,6 +566,7 @@ const memcached = {
     let closing = false;
     let closePromise = null;
     let connSeq = 0;
+    const bootTag = randomUUID().slice(0, 8); // stats conn keys must not repeat across restarts
     const sockets = new Set();
     const inflight = new Set();
     function track(p) {
@@ -581,7 +582,7 @@ const memcached = {
       const ipPlain = (() => { try { return String(plainIpFn(socket.remoteAddress || '')); } catch { return plainIp(socket.remoteAddress || ''); } })();
       const key = keyOf(ipPlain);
       const sid = sidOf(ipPlain, key);
-      const conn = `tcp-${++connSeq}`;
+      const conn = `tcp-${bootTag}-${++connSeq}`;
       const startedAt = Date.now();
       stats.connections++;
       const s = {

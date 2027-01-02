@@ -463,6 +463,7 @@ const nntp = {
       try { sid = typeof ctx.sidFor === 'function' ? String(ctx.sidFor(keyIp)) : hexVal(8, 'sid', keyIp); }
       catch { sid = hexVal(8, 'sid', keyIp); }
       if (!sid) sid = hexVal(8, 'sid', keyIp);
+      const connId = `nntp-${randomUUID().slice(0, 12)}`; // stats dedupe even if a pipelined command emits before the delayed greeting
 
       let buf = Buffer.alloc(0), closed = false, ending = false;
       let currentGroup = null, currentNum = 0;
@@ -508,7 +509,7 @@ const nntp = {
       }
       function emitEvent(fields, bytes = 0) {
         const ev = {
-          ts: Date.now(), rid: randomUUID(), sid, ip: keyIp, proto: 'nntp', host: 'nntp',
+          ts: Date.now(), rid: randomUUID(), sid, ip: keyIp, proto: 'nntp', host: 'nntp', conn: connId,
           method: fields.method, path: fields.path || pathNow(), status: fields.status, bytes,
           cmd: fields.cmd || fields.method,
         };

@@ -291,6 +291,31 @@ test('PUBLISH fans out live to a matching subscriber, not to others', async (t) 
   pub.send(pkt(0xe0, Buffer.alloc(0)));
 });
 
+test('wildcard-first filters never match $-topics (spec 4.7.2); explicit $SYS/# does', async (t) => {
+  const wild = await connectedClient(t, { clientId: 'dollar-wild' });
+  wild.send(subscribePacket(9, [['#', 0]]));
+  assert.equal((await wild.takeFrame()).typeFlags, 0x90);
+  const sys = await connectedClient(t, { clientId: 'dollar-sys' });
+  sys.send(subscribePacket(9, [['$SYS/#', 0]]));
+  assert.equal((await sys.takeFrame()).typeFlags, 0x90);
+  const pub = await connectedClient(t, { clientId: 'dollar-pub' });
+  pub.send(publishPacket('$SYS/broker/load', 'x', { qos: 0 }));
+  await sleep(150);
+  assert.equal(wild.bufferedLen(), 0, "'#' must not receive $SYS/*");
+  const frame = await sys.takeFrame();
+  assert.equal(frame.typeFlags, 0x30);
+  pub.send(pkt(0xe0, Buffer.alloc(0)));
+});
+
+test('malformed topic filters are SUBACK-failed (0x80), not granted', async (t) => {
+  const c = await connectedClient(t, { clientId: 'bad-filter' });
+  c.send(subscribePacket(9, [['a/#/b', 0], ['ok/topic', 1], ['a/+b', 0]]));
+  const ack = await c.takeFrame();
+  assert.equal(ack.typeFlags, 0x90);
+  assert.deepEqual([...ack.body], [0, 9, 0x80, 0x00, 0x80], 'only the well-formed filter is granted');
+  c.send(pkt(0xe0, Buffer.alloc(0)));
+});
+
 test('DISCONNECT closes gracefully', async (t) => {
   const c = await connectedClient(t, { clientId: 'bye-client' });
   c.send(pkt(0xe0, Buffer.alloc(0)));
