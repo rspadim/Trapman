@@ -43,11 +43,23 @@
   the `src/net/smb.js` header). Direct tree-connects to the seeded
   shares work. Found by the stock-client audit (2027-01-02); a known
   limitation, not yet implemented.
-- One divergence remains open at evidence-write time: a correctly
-  derived decoy credential was refused by the stock smbclient in the
-  example run (see deploy/examples/protocols/smb/README.md), even
-  though negotiation and the soak probes pass. Tracked for fix; this
-  page is updated when it lands.
+- Authenticated login via a stock client remains open, but the
+  mechanism is now pinned down (live re-test 2027-01-02, Samba 4.17
+  `smbclient` against an in-process-derived decoy credential): the
+  server verifies the password correctly (wrong password →
+  `NT_STATUS_LOGON_FAILURE`; correct password passes session setup
+  server-side and, unit-tested, stock-shaped NTLMv2 identities
+  verify), but the client then rejects our unsigned responses
+  (`Bad SMB2 (sign_algo_id=1) signature` → its own
+  `NT_STATUS_ACCESS_DENIED`). This is the unsigned-by-design
+  limitation above, not a credential bug: a real Samba server signs,
+  so default-configured stock clients cannot complete an
+  authenticated session here until signing is implemented. The
+  earlier example-run refusal (pre-NTLMv2-identity-fix) is recorded
+  in `deploy/examples/protocols/smb/README.md`;
+  `ALWAYS_SIGN` is no longer echoed in the Type2 flags (the persona
+  never signs), which does not by itself change the stock client's
+  3.1.1 signing requirement.
 
 ## Verdict
 
@@ -57,6 +69,7 @@
 - Initial honeypot negotiation failure is documented above and
   FIXED; post-fix live checks pass for negotiation and anonymous
   sessions (incl. SMB3_02). Decoy-credential login via a stock
-  client is still not demonstrated live (see Known divergences),
-  and responses remain unsigned by design (`src/net/smb.js`
-  SecurityMode).
+  client is blocked client-side by our unsigned responses (live
+  re-test 2027-01-02: server accepts the credential, client rejects
+  the signature check — see Known divergences), and responses remain
+  unsigned by design (`src/net/smb.js` SecurityMode).

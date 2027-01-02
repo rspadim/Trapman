@@ -37,7 +37,10 @@
   never delivered to subscribers — fixed: live QoS0 fanout to matching
   subscribers of the same listener instance is now implemented (no
   retained-message store; retained publishes are not replayed on
-  SUBSCRIBE).
+  SUBSCRIBE). Round-3 hardening added: QoS2 fanout deferred until
+  PUBREL, spec-4.7.2 `$SYS` isolation for wildcard-first filters,
+  malformed filters SUBACK-failed (0x80), and a per-subscriber
+  backpressure cap so a non-reading subscriber cannot grow memory.
 - No differential counterpart run this
   round (soak only), so broker-specific
   behaviour — retained messages, QoS 1/2

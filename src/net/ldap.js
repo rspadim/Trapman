@@ -371,6 +371,7 @@ function buildDirectory(env) {
     ['defaultNamingContext', [baseDN], true],
     ['supportedLDAPVersion', ['3'], true],
     ['supportedFeatures', ['1.3.6.1.4.1.4203.1.5.1'], true],
+    ['supportedExtension', ['1.3.6.1.4.1.4203.1.11.3'], true], // WhoAmI only (StartTLS deliberately not advertised)
     ['objectClass', ['top'], true],
   ]);
   add(baseDN, [

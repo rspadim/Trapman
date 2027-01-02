@@ -431,7 +431,7 @@ Per protocol, concretely:
 | IMAP | `LOGIN`, `AUTHENTICATE` | Same mailbox as POP3/HTTP; wrong → tagged `NO`, slow |
 | FTP | `USER/PASS`, anonymous | Anonymous and seeded decoys accepted (25% deny subset); wrong → `530`×3 then `421`; some downloads abort mid-transfer (`451`); uploads over 1 MiB refused (`552`) |
 | NNTP | `AUTHINFO USER/PASS` | v1 accepts any non-empty password after `USER` (events classify decoy/token/other); empty/missing still refused |
-| SMB | NTLMSSP user/password | Seeded weak passwords verify cryptographically server-side (guest reaches `IPC$` only; wrong → `LOGON_FAILURE`; `Restricted` always denied); live stock-client decoy login not demonstrated — responses unsigned by design (see docs/evidence/smb.md) |
+| SMB | NTLMSSP user/password | Seeded weak passwords verify cryptographically server-side, stock-shaped NTLMv2 included (guest reaches `IPC$` only; wrong → `LOGON_FAILURE`; `Restricted` always denied); a live stock-`smbclient` login still stops at our unsigned responses — the client, not the credential check, refuses (`Bad SMB2 signature`, re-tested 2027-01-02) — responses unsigned by design (see docs/evidence/smb.md) |
 | MySQL | `caching_sha2_password` / native scramble | Decoy passwords verify; `dummy_fallback_auth` clients are switched to native; wrong → `1045`, after the usual auth delay |
 | PostgreSQL | cleartext or MD5 (one method per world) | Decoy/common/world-token accepted; wrong → `FATAL 28P01` |
 | SQL Server (TDS) | Login7 user/password | Any non-empty SQL login accepted outside a seeded deny quarter (25%); denied → `18456`; inside TLS when the client insists on encryption |

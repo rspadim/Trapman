@@ -36,6 +36,12 @@
   passwords are accepted and searches
   proceed, where real OpenLDAP returns
   Invalid credentials (49).
+- Update 2027-01-02 (stock-client audit): the WhoAmI extended
+  operation is now answered (success + authzId: `dn:<bound DN>` after
+  a successful bind, empty for anonymous), so stock `ldapwhoami`
+  works. The rootDSE `supportedExtension` advertises WhoAmI only;
+  a real OpenLDAP also advertises StartTLS and Password Modify,
+  which this persona does not offer (52, as before).
 - Wrong scope: both return 32; the
   honeypot adds a diagnostic text field
   the real server does not send.

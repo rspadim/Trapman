@@ -39,6 +39,11 @@ broke nothing.
 
 Observed in the differential against Dovecot 2.4.5:
 
+- Update 2027-01-02 (stock-client audit): legacy FETCH items
+  `RFC822.HEADER` and `RFC822.TEXT` are now accepted (answered as
+  `BODY[HEADER]` / `BODY[TEXT]`, non-peek-flag-free like PEEK forms)
+  instead of `BAD Unknown FETCH item`; verified with `imaplib`.
+
 - Pre-TLS `CAPABILITY` now includes `LOGINDISABLED` + `SASL-IR`
   (fixed this round).
 - Wrong `LOGIN` draws a slow tagged `NO [AUTHENTICATIONFAILED]`;

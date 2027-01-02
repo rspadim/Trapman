@@ -101,13 +101,14 @@ function packetIdBody(id) {
   b.writeUInt16BE(id & 0xffff, 0);
   return b;
 }
-// MQTT topic-filter match: '+' one level, trailing '#' the rest (also the
-// parent level itself, e.g. "sport/#" matches "sport"). Per spec 4.7.2 a
-// filter whose first level is a wildcard never matches a topic beginning
-// with '$' (e.g. $SYS/broker/...).
-function topicMatches(filter, topic) {
-  const f = String(filter).split('/'), t = String(topic).split('/');
-  if (topic.startsWith('$') && (f[0] === '+' || f[0] === '#')) return false;
+// MQTT topic-filter match on pre-split levels: '+' one level, trailing '#'
+// the rest (also the parent level itself, e.g. "sport/#" matches
+// "sport"). Per spec 4.7.2 a filter whose first level is a wildcard never
+// matches a topic beginning with '$' (e.g. $SYS/broker/...). Filters are
+// split once at SUBSCRIBE time and the topic once per publish - splitting
+// per (session, filter) pair on every publish was a CPU amplifier.
+function topicMatchesLevels(f, t, isDollarTopic) {
+  if (isDollarTopic && (f[0] === '+' || f[0] === '#')) return false;
   for (let i = 0; i < f.length; i++) {
     if (f[i] === '#') return i === f.length - 1;
     if (i >= t.length) return false;
@@ -375,7 +376,10 @@ const mqtt = {
           if (id === 0) throw new Malformed('packet-id-0');
           if (body.length !== 2) throw new Malformed('body-length');
           const pending = s.pendingFanout ? s.pendingFanout.get(id) : undefined;
-          if (pending) s.pendingFanout.delete(id);
+          if (pending) {
+            s.pendingFanout.delete(id);
+            s.pendingBytes = Math.max(0, (s.pendingBytes || 0) - pending.payload.length - pending.topic.length);
+          }
           return {
             reply: packet(0x70, packetIdBody(id)),
             ...(pending ? { fanout: pending } : {}),
@@ -405,7 +409,7 @@ const mqtt = {
             topics.push(filt);
             requested.push(qosByte & 0x3);
             if (validFilter && (s.subs.has(filt) || s.subs.size < 1000)) {
-              s.subs.add(filt); // full raw filter; events censor at emit
+              s.subs.set(filt, levels); // full raw filter -> pre-split levels; events censor at emit
               granted.push(0x00);
             } else granted.push(0x80); // SUBACK failure for malformed/over-cap filters
           }
@@ -452,6 +456,7 @@ const mqtt = {
           };
         case 14: // DISCONNECT
           needFlags(0x0); exactBody(0);
+          s.disconnectSeen = true; // queued pipelined packets after this must not be processed
           return {
             close: true,
             event: { method: 'CMD', cmd: 'disconnect', status: 200, outcome: 'ok', ...(s.clientId ? { clientId: s.clientId } : {}) },
@@ -479,10 +484,12 @@ const mqtt = {
       const len = Buffer.alloc(2);
       len.writeUInt16BE(topicBytes.length);
       const pkt = packet(0x30, Buffer.concat([len, topicBytes, payload])); // QoS0 + no retain, per SUBACK grant
+      const tLevels = String(topic).split('/');
+      const isDollar = String(topic).startsWith('$');
       for (const t of sessions) {
         if (t.closed || !t.connected || t.socket.destroyed || !t.socket.writable) continue;
         let match = false;
-        for (const f of t.subs) { if (topicMatches(f, topic)) { match = true; break; } }
+        for (const fLevels of t.subs.values()) { if (topicMatchesLevels(fLevels, tLevels, isDollar)) { match = true; break; } }
         if (!match) continue;
         // Backpressure: a subscriber that stopped reading must not turn
         // fanout into unbounded buffered memory - skip it for this
@@ -509,7 +516,7 @@ const mqtt = {
       const s = {
         socket, key, sid, conn, startedAt,
         buf: Buffer.alloc(0), connected: false, clientId: null,
-        keepalive: 0, cleanSession: true, subs: new Set(), pendingFanout: new Map(),
+        keepalive: 0, cleanSession: true, subs: new Map(), pendingFanout: new Map(), pendingBytes: 0, disconnectSeen: false,
         packets: 0, bytesIn: 0, bytesOut: 0, closed: false,
         chain: Promise.resolve(), idleTimer: null, doneResolve: null, donePromise: null,
       };
@@ -599,6 +606,7 @@ const mqtt = {
           }
           s.packets++;
           queueWork(async () => {
+            if (s.disconnectSeen) return; // pipelined past DISCONNECT: never processed, never fanned out
             let r;
             try {
               r = handlePacket(s, typeFlags, body);
@@ -612,8 +620,26 @@ const mqtt = {
             }
             await tarpitWait(NAME, r.event.cmd === 'connect' ? 30 : 5);
             if (r.pendingFanout) {
-              if (s.pendingFanout.size >= 10000) s.pendingFanout.clear();
-              s.pendingFanout.set(r.pendingFanout.packetId, { topic: r.pendingFanout.topic, payload: r.pendingFanout.payload });
+              // Byte-bounded pending store: payloads are retained until
+              // PUBREL, so cap total retained bytes per session (evict
+              // oldest). A count cap alone was effectively the packet
+              // cap and allowed a large memory push with no PUBRELs.
+              const ent = { topic: r.pendingFanout.topic, payload: r.pendingFanout.payload };
+              const sz = ent.payload.length + ent.topic.length;
+              const prev = s.pendingFanout.get(r.pendingFanout.packetId);
+              if (prev) {
+                s.pendingFanout.delete(r.pendingFanout.packetId);
+                s.pendingBytes = Math.max(0, s.pendingBytes - prev.payload.length - prev.topic.length);
+              }
+              while (s.pendingFanout.size && s.pendingBytes + sz > 4 * 1024 * 1024) {
+                const [k0, v0] = s.pendingFanout.entries().next().value;
+                s.pendingFanout.delete(k0);
+                s.pendingBytes -= v0.payload.length + v0.topic.length;
+              }
+              if (sz <= 4 * 1024 * 1024) {
+                s.pendingFanout.set(r.pendingFanout.packetId, ent);
+                s.pendingBytes += sz;
+              }
             }
             if (r.reply && !socket.destroyed && socket.writable) {
               s.bytesOut += r.reply.length;

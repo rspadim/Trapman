@@ -289,7 +289,8 @@ test('rootDSE base search returns namingContexts and does not advertise StartTLS
   assert.equal(r.entries[0].dn, '');
   assert.deepEqual(r.entries[0].attrs.namingContexts, [BASE_DN]);
   assert.deepEqual(r.entries[0].attrs.supportedLDAPVersion, ['3']);
-  assert.equal(r.entries[0].attrs.supportedExtension, undefined, 'StartTLS must not be advertised');
+  assert.deepEqual(r.entries[0].attrs.supportedExtension, ['1.3.6.1.4.1.4203.1.11.3'], 'only WhoAmI is advertised');
+  assert.ok(!r.entries[0].attrs.supportedExtension.includes('1.3.6.1.4.1.1466.20037'), 'StartTLS must not be advertised');
 });
 
 test('subtree search returns deterministic people with cn/mail/title/ou', async () => {

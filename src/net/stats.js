@@ -107,7 +107,8 @@ export function makeNetStats({ since, maxTop = MAX_TOP, maxSids = MAX_SIDS, maxP
     // a stable conn (or connId) per connection; the rest fall back to
     // CONNECT-shaped events and first sight of a sid (pre-dedupe
     // semantics). Empty-string conn must not block the sid fallback.
-    const rawConn = [ev.conn, ev.connId, ev.connectionId].find((v) => v !== undefined && v !== null && String(v).trim() !== '');
+    const rawConn = [ev.conn, ev.connId, ev.connectionId].find(
+      (v) => (typeof v === 'string' && v.trim() !== '') || (typeof v === 'number' && Number.isFinite(v)));
     const connKey = str(rawConn ?? '', 128);
     let countedConn = false;
     const isConnect = method === 'CONNECT' || /(^|[^a-z])connect([^a-z]|$)/.test(kind);

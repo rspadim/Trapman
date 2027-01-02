@@ -2762,6 +2762,9 @@ export const redisListener = {
         for (const k of [...L.emptyBy.keys()]) flushEmptyPending(k);
         try { server.close(() => {}); } catch { /* ignore */ }
         await drainSessions();
+        // Empties finalized during the drain are not covered by the
+        // pre-drain flush above - flush once more so none is lost.
+        for (const k of [...L.emptyBy.keys()]) flushEmptyPending(k);
         try { server.close(() => {}); } catch { /* ignore */ }
       })();
       return closePromise;

@@ -169,5 +169,5 @@ docker compose -f deploy/examples/protocols/smb/compose.yml down -v
 ## Evidence (verified live)
 
 - Real (Samba 4.25.3): anonymous `-L` lists `IPC$` + `EXPORT`; correct login `get hello.txt` → `hello from real samba` (22 B); wrong password → `NT_STATUS_LOGON_FAILURE`.
-- Honeypot: negotiates SMB 3.1.1 with the current client (post-fix; anonymous `-L` reaches the documented RPC share-enumeration fault); guest tree → `NT_STATUS_ACCESS_DENIED`; the real credentials and an in-process-derived decoy credential were both refused by the stock client in this run — recorded as-is, see the differential notes in `docs/evidence/smb.md`.
+- Honeypot: negotiates SMB 3.1.1 with the current client (post-fix; anonymous `-L` reaches the documented RPC share-enumeration fault); guest tree → `NT_STATUS_ACCESS_DENIED`; the real credentials and an in-process-derived decoy credential were both refused by the stock client in this run — recorded as-is, see the differential notes in `docs/evidence/smb.md`. Update 2027-01-02: the refusal mechanism is now pinned to the client's signature check on our unsigned responses (the server accepts the correct decoy password; wrong passwords still draw `LOGON_FAILURE`) — see `docs/evidence/smb.md`.
 - Cross-talk: a file put on the real share is visible only there; honeypot shares refused the put.

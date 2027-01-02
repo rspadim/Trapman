@@ -58,7 +58,7 @@ route user=<u> decision=real|decoy reason=match|no-match|sspi-unverifiable
 - Pre-decision limits: 256 KiB buffered, 15 s decision deadline (configurable),
   packet lengths must be ≥ 8. Malformed input destroys the client socket and
   never connects a backend. Backend connect failure destroys the client.
-  Closures are logged as `route decision=close reason=<decision-timeout|malformed_*|oversize|oversize-connecting|oversize-queued|backend-timeout|backend-buffer-overflow|backend-bad-prelogin-type|idle-timeout>`
+  Closures are logged as `route decision=close reason=<decision-timeout|malformed_*|encryption-required|oversize|oversize-connecting|oversize-queued|backend-timeout|backend-connect-failed|backend-buffer-overflow|backend-bad-prelogin-type|backend-malformed_packet_length|backend-malformed_packet_type|idle-timeout>`
   (the spliced idle timeout defaults to 120 s, `--idle-timeout-ms`).
 
 ## Run

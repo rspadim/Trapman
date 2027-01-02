@@ -89,8 +89,13 @@ const NTLM = {
   TARGET_TYPE_DOMAIN: 0x00010000, TARGET_INFO: 0x00080000, VERSION: 0x02000000,
   NTLM_128: 0x20000000, KEY_EXCH: 0x40000000, NTLM_56: 0x80000000,
 };
-// Spec SS3 Type 2 flag mask.
-const TYPE2_MASK = NTLM.UNICODE | NTLM.REQUEST_TARGET | NTLM.NTLM | NTLM.ALWAYS_SIGN |
+// Spec SS3 Type 2 flag mask. ALWAYS_SIGN is deliberately NOT echoed even
+// when the client offers it: this persona never signs (see the signing
+// note in hNegotiate), and echoing it makes stock clients sign their
+// requests and then reject our unsigned responses ("Bad SMB2 signature")
+// despite a correct password. Clearing it keeps NTLM-layer signing
+// unnegotiated, so default clients accept the unsigned session.
+const TYPE2_MASK = NTLM.UNICODE | NTLM.REQUEST_TARGET | NTLM.NTLM |
   NTLM.NTLM_128 | NTLM.KEY_EXCH | NTLM.VERSION | NTLM.TARGET_TYPE_DOMAIN | NTLM.TARGET_INFO;
 
 // ------------------------------------------------------------ small helpers
