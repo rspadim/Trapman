@@ -600,12 +600,18 @@ const mqtt = {
           const body = Buffer.from(buf.subarray(headerLen, headerLen + remaining));
           s.buf = buf.subarray(headerLen + remaining);
           if (s.packets >= MAX_PACKETS) {
-            queueWork(async () => {
-              s.disconnectSeen = true; // terminal: stop the chain, drop buffered pipelined bytes
-              s.buf = Buffer.alloc(0);
-              emitPacket({ cmd: null, status: 429, outcome: 'refused', result: 'refused', dropReason: 'too-many-packets' });
-              try { socket.destroy(); } catch { /* gone */ }
-            });
+            // Queue the refusal once, synchronously: data events arriving
+            // while the tarpit backlog drains must not queue duplicates.
+            if (!s.tooManyQueued) {
+              s.tooManyQueued = true;
+              queueWork(async () => {
+                s.disconnectSeen = true; // terminal: stop the chain, drop buffered pipelined bytes
+                s.buf = Buffer.alloc(0);
+                emitPacket({ cmd: null, status: 429, outcome: 'refused', result: 'refused', dropReason: 'too-many-packets' });
+                try { socket.destroy(); } catch { /* gone */ }
+              });
+            }
+            s.buf = Buffer.alloc(0);
             return;
           }
           s.packets++;
