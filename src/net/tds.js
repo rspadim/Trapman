@@ -823,6 +823,8 @@ const descriptor = {
         ts: Date.now(), proto: 'tds',
         kind: kindName, type: kindName, event: kindName,
         sid: session?.sid ?? null, ip: session?.clientKey ?? null, host: 'tds',
+        conn: session ? `tds-${session.counter}` : undefined,
+        listenPort: session?.listenPort || port,
         negotiatedEncryption: session?.negotiatedEncryption ?? null,
         ...extra,
       };
@@ -1247,7 +1249,7 @@ const descriptor = {
       const counter = connCounter++;
       const session = {
         socket, rawSocket: socket, tlsSocket: null,
-        sid: String(sid), ip, clientKey: ckey, counter,
+        sid: String(sid), ip, clientKey: ckey, counter, listenPort: socket.localPort || port,
         buf: Buffer.alloc(0), messageParts: [], messageBytes: 0, messageType: 0,
         queue: Promise.resolve(), closed: false, finalized: false,
         firstSeen: false, authed: false,
