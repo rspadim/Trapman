@@ -83,6 +83,30 @@ function renderNetworks(data) {
 // equal marks mean the same password was tried, without revealing it.
 function renderNet(net) {
   if (!$('netstats')) return; // page section not present yet: skip, never break the rest
+  // Status grid ("the zone"): one cell per listener plus every protocol
+  // seen in the log. Up = listener bound this boot; down = configured
+  // but failed; idle = bound but no traffic counted yet. Counts come from
+  // the same snapshot as the table below.
+  if ($('zone')) {
+    const cells = [];
+    const byName = new Map(Object.entries(net?.protocols ?? {}));
+    const listenerNames = new Set();
+    for (const l of net?.listeners ?? []) {
+      listenerNames.add(l.name);
+      const p = byName.get(l.name);
+      const state = l.up ? (p?.connections ? 'up' : 'idle') : 'down';
+      cells.push([l.name, state, `${l.port || '-'} · ${p ? `${p.connections} conn · ${p.authOk}/${p.authAttempts} auth` : 'no traffic yet'}${l.error ? ` · ${l.error}` : ''}`]);
+    }
+    for (const [name, p] of byName) {
+      if (!listenerNames.has(name)) cells.push([name, 'up', `${p.connections} conn · ${p.authOk}/${p.authAttempts} auth`]);
+    }
+    cells.sort((a, b) => a[0].localeCompare(b[0]));
+    $('zone').replaceChildren(...(cells.length ? cells.map(([name, state, sub]) =>
+      el('div', { className: 'cell' },
+        el('div', { className: 'n0' }, el('span', { className: `dot ${state}` }), el('span', { textContent: name })),
+        el('div', { className: 'sub', textContent: sub })))
+      : [el('div', { className: 'cell muted', textContent: 'No listeners configured' })]));
+  }
   const list = Object.entries(net?.protocols ?? {}).sort((a, b) => b[1].connections - a[1].connections || (a[0] < b[0] ? -1 : 1));
   const top = (p, k) => (p[k]?.[0] ? `${p[k][0].name} (${p[k][0].count})` : '-');
   // Same protocol on two listen ports (decoy public port + internal one)

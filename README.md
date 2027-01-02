@@ -306,6 +306,19 @@ docker compose exec honeypot node src/token.js              # in the container
 A new token works at once, without a restart, and signs everybody out. Only a hash of it is stored, in
 `data/dashboard-token`, so a lost token cannot be read back.
 
+### The zone at a glance
+
+Above the protocol counters, a status grid shows every listener at once:
+bound and serving (green), bound but idle (grey), or failed to start with
+its error (red) — with connections and auth counts per protocol, and the
+per-port split when the same protocol is published on more than one
+listen port. The sessions table answers "who is this" per operator: the
+diagnosis verdict (agent, script, scanner or visitor, from the evidence
+in their own requests), bait used, depth and tokens burned. A verdict
+that also knows which side of a front door a login landed on — real
+service or decoy — is the next step, once the front door reports its
+routing counts back in the same shape.
+
 ### Network map
 
 The dashboard draws the network as one visitor, or one operator with all its addresses, has uncovered it, and adds hosts
