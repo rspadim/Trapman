@@ -10,7 +10,7 @@
 #   `mariadb-client` provides mysql; `samba-client` provides smbclient.
 # - Extras beyond the core list: netcat-openbsd (nc), openssl, sshpass,
 #   tftp-hpa (tftp), whois — used as primary or fallback real clients.
-FROM node:24-alpine
+FROM node:24.11.1-alpine
 
 RUN apk add --no-cache \
       openssh-client \

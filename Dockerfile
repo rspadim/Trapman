@@ -1,4 +1,4 @@
-FROM node:24-alpine
+FROM node:24.11.1-alpine
 
 # iptables: blocks outbound network traffic in the container netns (see docker/entrypoint.sh).
 # su-exec: drops to the node user after the firewall is applied.

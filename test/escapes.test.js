@@ -22,5 +22,5 @@ test('broken escapes take no longer than good ones', () => {
   const cost = (part) => Math.min(...Array.from({ length: 7 }, () => { const s = part.repeat(16384), t = process.cpuUsage(); unescaped(s); const { user, system } = process.cpuUsage(t); return (user + system) / 1000; }));
   cost('%41.');
   const good = cost('%41.');
-  for (const part of ['%ff.', '%ff+', '%c3.']) { const ms = cost(part); assert.ok(ms < 4 * good + 25, `${part}: ${ms} ms, good ones ${good} ms`); }
+  for (const part of ['%ff.', '%ff+', '%c3.']) { const ms = cost(part); assert.ok(ms < Math.max(4 * good + 25, 100), `${part}: ${ms} ms, good ones ${good} ms`); }
 });

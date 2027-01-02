@@ -141,6 +141,12 @@ put into from the other side either:
 
 ## Front shape
 
+**Two ports is the whole design here:** the real smbd stays unpublished
+on `appnet` for internal clients (by DNS name `samba`), and the
+honeypot's SMB listener is the only published surface (loopback demo
+port in this example; the public 445 in a real deployment). No proxy
+sits between them deciding per-login, because none can (below).
+
 **Stream by port only — no auth routing exists for SMB, and none is
 faked here.** Unlike Redis/MySQL-style plaintext auth, SMB2/3 session
 setup is bound to NTLM/SPNEGO proofs and (by default) message signing:

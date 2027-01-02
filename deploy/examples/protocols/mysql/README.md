@@ -26,7 +26,10 @@ mysql -h 127.0.0.1 -P 23306 -u root -padmin123 -e "SHOW DATABASES;"
 # → the invented databases (sales, appdb, …), not the real ones.
 ```
 
-Change the placeholder passwords before anything leaves your machine;
+Decoy passwords are derived from the honeypot's world secret, so they are not reproducible
+across fresh volumes — the mysql-proxy example pins a fixed secret for exactly this reason;
+here the seeded weak passwords simply vary by instance (check the honeypot log for accepted
+decoy logins). Change the placeholder passwords before anything leaves your machine;
 both services here are demos.
 
 ## Putting a front door in front

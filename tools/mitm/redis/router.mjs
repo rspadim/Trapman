@@ -209,7 +209,8 @@ export function createRouter(opts = {}) {
   const server = net.createServer((client) => {
     try { client.setNoDelay(true); } catch { /* ignore */ }
     let state = 'deciding'; // deciding -> connecting -> spliced | done
-    let parseBuf = Buffer.alloc(0);
+    let parseChunks = [];
+    let parseLen = 0;
     let rawChunks = [];
     let rawBytes = 0;
     let backend = null;
@@ -251,18 +252,30 @@ export function createRouter(opts = {}) {
 
     function pumpParse() {
       while (state === 'deciding') {
+        // Join only when parsing is attempted (caller gates on a newline
+        // arriving): byte-at-a-time dribbles stay linear, not quadratic.
+        const joined = parseChunks.length === 1 ? parseChunks[0] : Buffer.concat(parseChunks, parseLen);
         let first;
-        try { first = tryParseCommand(parseBuf); }
+        try { first = tryParseCommand(joined); }
         catch (e) { fail(e.message || 'malformed_resp'); return; }
         if (!first) return; // incomplete command: wait for more bytes
-        parseBuf = parseBuf.subarray(first.bytes);
+        const rest = joined.subarray(first.bytes);
+        parseChunks = rest.length ? [rest] : [];
+        parseLen = rest.length;
         if (first.args.length === 0) continue; // blank inline line: skip, keep deciding
         const cmdName = argStr(first.args[0]).toUpperCase();
         // RESP3 clients send HELLO (and CLIENT SETINFO) before AUTH; those
         // carry no credentials, so keep buffering through them instead of
         // misrouting a correctly-authenticating client to the decoy.
-        if (cmdName === 'HELLO' || cmdName === 'CLIENT') continue;
-        const d = decideFirstCommand(first, users, real, decoy);
+        // HELLO can also carry its own AUTH: `HELLO 3 AUTH <user> <pass>`.
+        let cmdToDecide = first;
+        if (cmdName === 'CLIENT') continue;
+        if (cmdName === 'HELLO') {
+          const up = first.args.map(argStr);
+          if (up[2]?.toUpperCase() !== 'AUTH') continue;
+          cmdToDecide = { args: up.slice(2).map((s) => Buffer.from(s, 'utf8')) };
+        }
+        const d = decideFirstCommand(cmdToDecide, users, real, decoy);
         // Never log the password.
         log(`route user=${cleanUserForLog(d.user)} decision=${d.decision} reason=${d.reason}`);
         clearTimer();
@@ -286,7 +299,8 @@ export function createRouter(opts = {}) {
         const buffered = Buffer.concat(rawChunks);
         rawChunks = [];
         rawBytes = 0;
-        parseBuf = Buffer.alloc(0);
+        parseChunks = [];
+        parseLen = 0;
         state = 'spliced';
         try { backend.write(buffered); } catch { destroyAll(); }
       });
@@ -309,8 +323,11 @@ export function createRouter(opts = {}) {
         return;
       }
       if (state === 'connecting') return; // buffered in rawChunks until connect
-      parseBuf = parseBuf.length ? Buffer.concat([parseBuf, chunk]) : chunk;
-      try { pumpParse(); } catch { destroyAll(); }
+      parseChunks.push(chunk);
+      parseLen += chunk.length;
+      // A RESP command is complete only at a CRLF: parsing on chunks
+      // without one is wasted join work (and the dribble-attack shape).
+      if (chunk.includes(0x0a)) { try { pumpParse(); } catch { destroyAll(); } }
     });
     client.on('error', () => destroyAll());
     client.on('end', () => destroyAll());

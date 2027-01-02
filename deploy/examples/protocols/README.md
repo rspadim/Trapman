@@ -35,6 +35,13 @@ the per-protocol folders add the *real-service* half and the front-door
 glue around each listener. When a family below is marked done, its
 services move into that master compose's profile.
 
+Protocols without auth and without an example folder of their own
+(whois, finger, gopher, ident, tftp, snmp, nntp) follow the same
+two-port shape in the root compose: the decoy listener is the
+published surface, and there is no real counterpart to front.
+WireGuard is the exception that proves the rule — no proxy can sit in
+front of it at all (possession of the planted key is the credential).
+
 Conventions every example follows:
 
 - Images pinned to exact tags; database passwords are labelled

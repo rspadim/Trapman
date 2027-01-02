@@ -37,7 +37,11 @@
 - Post-fix live verification (this round): `Anonymous login
   successful`, IPC$ directory listing works.
 - Post-fix: SMB3_02 dialect also works against the honeypot.
-- No remaining SMB divergence is known from this round's tests.
+- One divergence remains open at evidence-write time: a correctly
+  derived decoy credential was refused by the stock smbclient in the
+  example run (see deploy/examples/protocols/smb/README.md), even
+  though negotiation and the soak probes pass. Tracked for fix; this
+  page is updated when it lands.
 
 ## Verdict
 

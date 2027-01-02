@@ -286,7 +286,7 @@ function parseAvs(data) {
   return avs;
 }
 function filetimeOfMs(ms) { return (BigInt(Math.trunc(ms)) + 11644473600000n) * 10000n; }
-function type3Token({ user, domain, workstation = 'TESTWS', password, challenge }) {
+function type3Token({ user, domain, workstation = 'TESTWS', password, challenge, identity = 'stock' }) {
   const clientChallenge = Buffer.from('CLNTCHAL', 'latin1');
   const ts = Buffer.alloc(8);
   ts.writeBigUInt64LE(filetimeOfMs(world.epoch), 0);
@@ -304,7 +304,12 @@ function type3Token({ user, domain, workstation = 'TESTWS', password, challenge 
     av(2, domain), av(1, workstation), av(4, world.base),
     av(3, persona.dnsComputer), av(6, ts), av(0, Buffer.alloc(0))]);
   const ntHash = __internals.ntHashOf(password);
-  const respKey = createHmac('md5', ntHash).update(Buffer.from(`${user.toUpperCase()}:${domain}`, 'utf16le')).digest();
+  // Stock-client identity (ntv2_owf_gen): UTF16LE(upper(user)) || UTF16LE(domain
+  // as sent), no colon separator. 'colon' variant keeps the old wrong form.
+  const identityBytes = identity === 'colon'
+    ? Buffer.from(`${user.toUpperCase()}:${domain}`, 'utf16le')
+    : Buffer.concat([Buffer.from(user.toUpperCase(), 'utf16le'), Buffer.from(domain, 'utf16le')]);
+  const respKey = createHmac('md5', ntHash).update(identityBytes).digest();
   const proof = createHmac('md5', respKey).update(Buffer.concat([challenge, blob])).digest();
   const ntResp = Buffer.concat([proof, blob]);
   const lmResp = ntResp;
@@ -362,7 +367,7 @@ function sessionSetupResp(payload) {
   const token = len ? body.subarray(off - 64, off - 64 + len) : Buffer.alloc(0);
   return { hdr: h, sessionFlags: body.readUInt16LE(2), token };
 }
-async function authFlow(c, { user, domain, password, workstation = 'TESTWS', spnego = false, mid0 = 10 }) {
+async function authFlow(c, { user, domain, password, workstation = 'TESTWS', spnego = false, mid0 = 10, identity = 'stock' }) {
   const wrap = (t) => (spnego ? spnegoInit(t) : t);
   const r1 = await c.request(msg2(0x0001, sessionSetupBody(wrap(type1Token())), { mid: mid0 }));
   const s1 = sessionSetupResp(r1);
@@ -370,7 +375,7 @@ async function authFlow(c, { user, domain, password, workstation = 'TESTWS', spn
   const at = s1.token.indexOf(Buffer.from('NTLMSSP\0'));
   assert.ok(at >= 0, 'Type2 token missing');
   const t2 = parseType2(s1.token.subarray(at));
-  const t3 = type3Token({ user, domain, workstation, password, challenge: t2.challenge });
+  const t3 = type3Token({ user, domain, workstation, password, challenge: t2.challenge, identity });
   const r3 = await c.request(msg2(0x0001, sessionSetupBody(wrap(t3)), { mid: mid0 + 1, session: 0n }));
   const s3 = sessionSetupResp(r3);
   return { t2, s3, type3: t3 };
@@ -512,8 +517,7 @@ test('negotiate 3.1.1: dialect, caps, guidance, context echo rules', async () =>
     assert.equal(body.readUInt16LE(0), 65);
     assert.equal(body.readUInt16LE(4), 0x0311);
     const secMode = body.readUInt16LE(2);
-    assert.ok(secMode & 0x0001, 'signing enabled');
-    assert.equal(secMode & 0x0002, 0, 'signing not required');
+    assert.equal(secMode, 0, 'signing neither enabled nor required (responses unsigned by design)');
     const caps = body.readUInt32LE(24);
     assert.ok(caps & 0x0001, 'DFS');
     assert.ok(caps & 0x0002, 'LEASING');
@@ -525,8 +529,8 @@ test('negotiate 3.1.1: dialect, caps, guidance, context echo rules', async () =>
     assert.deepEqual(body.subarray(8, 24), Buffer.from(world.hex(32, 'smb', 'guid'), 'hex'));
     assert.equal(body.readUInt32LE(40) && body.readBigUInt64LE(40), filetimeOfMs(world.epoch));
     const ctxs = parseContexts(body);
-    assert.deepEqual(ctxs.map((x) => x.type), [CTX_PREAUTH, CTX_ENCRYPTION, CTX_SIGNING],
-      'only offered+selectable contexts echoed; netname/compression never selected');
+    assert.deepEqual(ctxs.map((x) => x.type), [CTX_PREAUTH, CTX_ENCRYPTION],
+      'only offered+selectable contexts echoed; signing deliberately not echoed, netname/compression never selected');
     const pre = ctxs[0].data;
     assert.equal(pre.readUInt16LE(0), 1);
     assert.equal(pre.readUInt16LE(2), 32);
@@ -538,7 +542,6 @@ test('negotiate 3.1.1: dialect, caps, guidance, context echo rules', async () =>
     assert.equal(enc.readUInt16LE(0), 1);
     assert.equal(enc.length, 4);
     assert.equal(enc.readUInt16LE(2), 2);
-    assert.deepEqual([ctxs[2].data.readUInt16LE(0), ctxs[2].data.readUInt16LE(2)], [1, 0]);
     const ev = events.slice(evAt).find((e) => e.event === 'smb.negotiate');
     assert.ok(ev);
     assert.equal(ev.netname, 'ATTACKER-PC');
@@ -573,7 +576,7 @@ test('negotiate 3.1.1 contexts parse strictly like a real client (regression: sp
     assert.equal(body.readUInt16LE(4), 0x0311);
     const count = body.readUInt16LE(6);
     const off = body.readUInt32LE(60);
-    assert.equal(count, 3, 'preauth+encryption+signing echoed, netname never selected');
+    assert.equal(count, 2, 'preauth+encryption echoed; signing deliberately not echoed, netname never selected');
     assert.ok(count > 0 && off >= 128 && off % 8 === 0, 'context list present and 8-aligned (header-relative)');
     // Walk contexts as a strict client: ContextType(2) DataLength(2)
     // Reserved(4)=0, then Data; next context at first 8-aligned offset,
@@ -612,7 +615,7 @@ test('negotiate 3.1.1 contexts parse strictly like a real client (regression: sp
       }
       pos = next;
     }
-    assert.deepEqual(seen.map((x) => x.type), [CTX_PREAUTH, CTX_ENCRYPTION, CTX_SIGNING]);
+    assert.deepEqual(seen.map((x) => x.type), [CTX_PREAUTH, CTX_ENCRYPTION]);
   } finally { c.destroy(); }
 });
 
@@ -712,7 +715,7 @@ test('verified Type3 accepted; NetNTLMv2 to capture, mark only to events', async
     const [, , , chalHex, proofHex, blobHex] = parts;
     const ntHash = __internals.ntHashOf(weakPw);
     const respKey = createHmac('md5', ntHash)
-      .update(Buffer.from(`${verifiedLogin.toUpperCase()}:${DOMAIN}`, 'utf16le')).digest();
+      .update(Buffer.concat([Buffer.from(verifiedLogin.toUpperCase(), 'utf16le'), Buffer.from(DOMAIN, 'utf16le')])).digest();
     const expect = createHmac('md5', respKey)
       .update(Buffer.concat([Buffer.from(chalHex, 'hex'), Buffer.from(blobHex, 'hex')])).digest('hex');
     assert.equal(expect, proofHex);
@@ -749,6 +752,50 @@ test('wrong password and unknown user get LOGON_FAILURE', async () => {
       await negotiate(c);
       const { s3 } = await authFlow(c, { user, domain: DOMAIN, password: pw });
       assert.equal(s3.hdr.status, 0xc000006d, `${user} must fail`);
+    } finally { c.destroy(); }
+  }
+});
+
+test('stock-client identity (no colon, domain as sent) accepted; colon form rejected', async () => {
+  // Regression (live smbclient): ResponseKeyNT identity is
+  // UTF16LE(upper(user)) || UTF16LE(domain-as-sent) with NO colon separator,
+  // and a stock client sends its own workgroup domain (WORKGROUP here), not
+  // the persona domain. The old colon formula mirrored by the crafted client
+  // passed unit tests but rejected every real client.
+  {
+    const c = await Raw.open();
+    try {
+      await negotiate(c);
+      const { s3 } = await authFlow(c, { user: verifiedLogin, domain: 'WORKGROUP', password: weakPw });
+      assert.equal(s3.hdr.status, 0, 'stock WORKGROUP domain must succeed');
+    } finally { c.destroy(); }
+  }
+  {
+    const c = await Raw.open();
+    try {
+      await negotiate(c);
+      const { s3 } = await authFlow(c, { user: verifiedLogin, domain: 'WORKGROUP', password: weakPw, identity: 'colon' });
+      assert.equal(s3.hdr.status, 0xc000006d, 'colon-form identity must fail');
+    } finally { c.destroy(); }
+  }
+  // Samba sends Type3 as a raw SPNEGO NegTokenResp ([1] SEQUENCE), not
+  // GSS-wrapped: the server must still answer with a NegTokenResp token,
+  // otherwise the SPNEGO client fails the completed exchange.
+  {
+    const c = await Raw.open();
+    try {
+      await negotiate(c);
+      const rawNegResp = (tok) => tlv(0xa1, tlv(0x30, tlv(0xa2, tlv(0x04, tok))));
+      const r1 = await c.request(msg2(0x0001, sessionSetupBody(spnegoInit(type1Token())), { mid: 10 }));
+      const s1 = sessionSetupResp(r1);
+      assert.equal(s1.hdr.status, 0xc0000016);
+      const at = s1.token.indexOf(Buffer.from('NTLMSSP\0'));
+      const t2 = parseType2(s1.token.subarray(at));
+      const t3 = type3Token({ user: verifiedLogin, domain: 'WORKGROUP', password: weakPw, challenge: t2.challenge });
+      const r3 = await c.request(msg2(0x0001, sessionSetupBody(rawNegResp(t3)), { mid: 11, session: 0n }));
+      const s3 = sessionSetupResp(r3);
+      assert.equal(s3.hdr.status, 0, 'raw NegTokenResp Type3 must succeed');
+      assert.equal(s3.token[0], 0xa1, 'success response must be NegTokenResp-wrapped');
     } finally { c.destroy(); }
   }
 });

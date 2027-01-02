@@ -31,7 +31,7 @@
 //    ignore the file offset (sequential stream, chunked at MaxReadSize)
 //    and an empty pipe returns STATUS_END_OF_FILE rather than blocking.
 import net from 'node:net';
-import { createHmac, createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createCipheriv, createHmac, createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { makeSeed } from '../seed.js';
 import { wireguardKeys } from './wireguard.js';
 import { zipBaitFor, excelBaitFor, buildNestedZipBait } from '../zipbait.js';
@@ -187,6 +187,8 @@ function rc4(key, data) {
 const hmacMd5 = (key, data) => createHmac('md5', key).update(data).digest();
 const sha512 = (data) => createHash('sha512').update(data).digest();
 const ntHashOf = (password) => md4(utf16le(password));
+// SMB2 message signing is intentionally not implemented (see the
+// SecurityMode note in hNegotiate for the captured-vector search record).
 
 // ------------------------------------------------------------ world adapter
 // The listener only uses world through this narrow surface (spec SS3/SS5/SS6),
@@ -337,6 +339,13 @@ function classifySecurityBuffer(buf) {
     if (token && token.length) return { kind: 'unknown', spnego: true, token };
     return { kind: 'spnego-notoken', spnego: true, token: null };
   }
+  // Raw SPNEGO NegTokenResp ([1] EXPLICIT SEQUENCE), as Samba sends for Type3:
+  // still SPNEGO, so responses must be NegTokenResp-wrapped too.
+  if (buf[0] === 0xa1) {
+    const at = buf.indexOf(Buffer.from('NTLMSSP\0'));
+    if (at >= 0) return { kind: 'ntlmssp', spnego: true, token: buf.subarray(at) };
+    return { kind: 'spnego-notoken', spnego: true, token: null };
+  }
   const at = buf.indexOf(Buffer.from('NTLMSSP\0'));
   if (at >= 0) return { kind: 'ntlmssp', spnego: buf[0] === 0x60, token: buf.subarray(at) };
   return { kind: 'unknown', spnego: false, token: buf };
@@ -437,12 +446,14 @@ function parseType3(buf) {
   const domainF = secField(buf, 28);
   const userF = secField(buf, 36);
   const wsF = secField(buf, 44);
+  const sessKeyF = secField(buf, 52);
   const flags = buf.readUInt32LE(60);
   let version = null;
   if ((flags & NTLM.VERSION) && buf.length >= 72) version = buf.subarray(64, 72);
   return {
     lm: lm.data, nt: nt.data,
     domain: secText(domainF), user: secText(userF), workstation: secText(wsF),
+    sessionKey: sessKeyF.data,
     flags, version,
   };
 }
@@ -1096,7 +1107,9 @@ const smb = {
       }
       // Cryptographic verification (spec SS3.1).
       const ntHash = ntHashOf(acct.weakPw);
-      const responseKey = hmacMd5(ntHash, utf16le(`${t3.user.toUpperCase()}:${t3.domain}`));
+      // Identity is UTF16LE(upper(user)) || UTF16LE(domain as sent): no colon
+      // separator, domain case preserved (stock-client ntv2_owf_gen behaviour).
+      const responseKey = hmacMd5(ntHash, Buffer.concat([utf16le(t3.user.toUpperCase()), utf16le(t3.domain)]));
       const expect = hmacMd5(responseKey, Buffer.concat([S.challenge, t3.nt.subarray(16)]));
       const got = t3.nt.subarray(0, 16);
       const ok = expect.length === got.length && W.same(expect, got);
@@ -1217,20 +1230,24 @@ const smb = {
           ciphers.forEach((c, i) => d.writeUInt16LE(c, 2 + i * 2));
           ctxs.push([0x0002, d]);
         }
-        if (offered.has(0x0008)) {
-          // SigningCapabilities: AES-CMAC (1) for 3.1.1 when the client
-          // offered it (Samba/Windows offer [1,0] and reject an HMAC-SHA256
-          // answer at this dialect), else HMAC-SHA256 (0).
-          const algs = [offeredIds(0x0008).includes(1) ? 1 : 0];
-          const d = Buffer.alloc(2 + algs.length * 2);
-          d.writeUInt16LE(algs.length, 0);
-          algs.forEach((a, i) => d.writeUInt16LE(a, 2 + i * 2));
-          ctxs.push([0x0008, d]);
-        }
+        // SigningCapabilities context deliberately NOT echoed and
+        // SecurityMode signing bit clear: responses are unsigned.
+        // Signing was implemented from the binary-proven derivation
+        // (SP800-108/HMAC-SHA256 KDF, labels SMB2AESCMAC/SmbSign pre-3.1.1
+        // and SMBSigningKey+preauth on 3.1.1, AES-CMAC) and verified in
+        // emulation against libcli-smb-common, but current smbclient
+        // (4.25.3) rejects the signatures live ("Bad SMB2
+        // (sign_algo_id=1) signature") and no candidate in the captured-
+        // frame search validated real Samba frames either. Captured
+        // vectors and search scripts:
+        //   %TEMP%/opencode/hp-smbsign-a1/logs/capture.jsonl
+        //   %TEMP%/opencode/hp-smbsign-a1/search*.mjs, emu.py
+        // Do not re-enable signing until a candidate validates against
+        // those vectors AND live smbclient.
       }
       const fixed = Buffer.alloc(64);
       fixed.writeUInt16LE(65, 0);
-      fixed.writeUInt16LE(0x0001, 2); // signing enabled, never required
+      fixed.writeUInt16LE(0x0000, 2); // signing neither enabled nor required (responses unsigned)
       fixed.writeUInt16LE(chosen, 4);
       fixed.writeUInt16LE(ctxs.length, 6);
       persona.guid.copy(fixed, 8);
@@ -1967,12 +1984,14 @@ const smb = {
             compound.sessionId = BigInt(r.respSessionId);
           }
           if (r.respTreeId !== undefined && r.respTreeId) compound.treeId = r.respTreeId;
-          responses.push(smb2ResponseMessage({
-            command: rawOpcode, status: r.status, body: r.body || errorBody(),
-            messageId: hdr.messageId,
-            sessionId: r.status === ST.SUCCESS && hdr.opcode === CMD.NEGOTIATE ? 0n : respSession,
-            treeId: respTree, related: hdr.related,
-          }));
+          responses.push({
+            msg: smb2ResponseMessage({
+              command: rawOpcode, status: r.status, body: r.body || errorBody(),
+              messageId: hdr.messageId,
+              sessionId: r.status === ST.SUCCESS && hdr.opcode === CMD.NEGOTIATE ? 0n : respSession,
+              treeId: respTree, related: hdr.related,
+            }),
+          });
         }
         if (!next) break;
         off += next;
@@ -1982,7 +2001,8 @@ const smb = {
       const parts = [];
       let total = 0;
       for (let i = 0; i < responses.length; i++) {
-        const m = responses[i];
+        const entry = responses[i];
+        const m = entry.msg;
         const isLast = i + 1 === responses.length;
         if (!isLast) m.writeUInt32LE(m.length + (align8(m.length) - m.length), 20);
         const pad = align8(m.length) - m.length;

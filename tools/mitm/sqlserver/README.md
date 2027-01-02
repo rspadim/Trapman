@@ -17,9 +17,9 @@ login credentials, so this one does it by hand:
 3. **Decision:** user matches the users list (case-insensitive user, exact
    password) → real server; otherwise → decoy. If the login carries SSPI
    bytes (`sspiLen > 0`; offset 80 u16, `0xffff` → u32 at 90) it routes to the
-   real server with reason `sspi` — integrated auth cannot be verified
-   against the list, and the documented rule is that internal/SSPI clients
-   belong to the real service.
+   decoy with reason `sspi-unverifiable` — integrated auth cannot be verified
+   against the list, and the SSPI flag is attacker-controlled, so
+   unverifiable never earns the real backend.
 4. **Splice:** the router connects to the chosen backend and writes *all*
    buffered client bytes verbatim (Prelogin + Login7, plus anything pipelined
    behind them), then pipes both ways — except that the backend's **first
@@ -52,9 +52,9 @@ route user=<u> decision=real|decoy reason=match|no-match|sspi
   correct `decision=real` before the link drops). Fixing this would mean
   rewriting the forwarded Prelogin encryption byte to `NOT_SUP`, which the
   current "forward verbatim" design deliberately does not do.
-- SSPI/integrated logins are **unverifiable** here and always go real
-  (see above). Don't expose this router where untrusted integrated-auth
-  clients are expected.
+- SSPI/integrated logins are **unverifiable** here and always go to the
+  decoy (see above). Domain-joined clients that need the real server
+  must use SQL authentication through this router, or bypass it.
 - Pre-decision limits: 256 KiB buffered, 15 s decision deadline (configurable),
   packet lengths must be ≥ 8. Malformed input destroys the client socket and
   never connects a backend. Backend connect failure destroys the client.
@@ -94,7 +94,7 @@ node --test test/mitm-sqlserver.test.js
 In-process fake real/decoy backends record the forwarded bytes and answer with
 a canned Prelogin response (distinct version bytes, fragmented + coalesced
 with a marker) so stripping can be proven: correct creds → real, wrong creds
-→ decoy, SSPI → real, garbage → closed with no backend hit, encryption-required
+→ decoy, SSPI → decoy (unverifiable), garbage → closed with no backend hit, encryption-required
 → closed and logged unsupported.
 
 Wire formats mirror `src/net/tds.js`

@@ -406,7 +406,7 @@ async function main() {
           // (a) curl default SASL (AUTH PLAIN) and forced AUTH=LOGIN. Both
           //     currently stall after the server's "334" continuation —
           //     POP3 SASL continuations must be "+" lines (RFC 5034), see
-          //     docs/audits/smoke-matrix.md finding F-pop3. Recorded, not
+          //     the local audit notes (kept outside the repo), finding F-pop3. Recorded, not
           //     decisive: USER/PASS below is the decisive real-client path.
           for (const extra of [[], ['--login-options', 'AUTH=LOGIN']]) {
             const r = await run('curl', ['-sS', '-v', '--max-time', '8', ...extra, '--user', `${p0.login}:${pw0}`, `pop3://${HOST}:${port}/`]);
@@ -509,7 +509,7 @@ async function main() {
           // caching_sha2_password handshake with an empty auth response
           // ("dummy_fallback_auth") and expects an AuthSwitchRequest to
           // mysql_native_password; the listener denies instead — see
-          // docs/audits/smoke-matrix.md finding F-mysql.
+          // the local audit notes (kept outside the repo), finding F-mysql.
           let r = await run('mysql', [`-h${HOST}`, '-P', String(port), '-u', 'root', `--password=${rootPw}`,
             '--protocol=TCP', '--skip-ssl', '--connect-timeout=10', '-N', '-e', 'SELECT @@version']);
           lines.push(`decoy-root --skip-ssl: ${attemptLine(r)}`);

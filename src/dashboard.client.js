@@ -85,8 +85,15 @@ function renderNet(net) {
   if (!$('netstats')) return; // page section not present yet: skip, never break the rest
   const list = Object.entries(net?.protocols ?? {}).sort((a, b) => b[1].connections - a[1].connections || (a[0] < b[0] ? -1 : 1));
   const top = (p, k) => (p[k]?.[0] ? `${p[k][0].name} (${p[k][0].count})` : '-');
+  // Same protocol on two listen ports (decoy public port + internal one)
+  // stays distinguishable: connections per port under the protocol name.
+  const portText = (p) => {
+    const ports = p.ports ? Object.entries(p.ports) : [];
+    return ports.length > 1 ? ports.map(([port, s]) => `${port} ×${s.connections}`).join(' · ') : '';
+  };
   fill('netstats', list, ([name, p]) => [
-    el('td', { textContent: name }), num(p.connections), num(`${p.authOk}/${p.authAttempts}`),
+    el('td', {}, name, portText(p) ? el('br') : null, portText(p) ? el('span', { className: 'muted', textContent: portText(p) }) : null),
+    num(p.connections), num(`${p.authOk}/${p.authAttempts}`),
     el('td', { textContent: top(p, 'topUsers') }), el('td', { textContent: top(p, 'topCredMarks') })]);
   if ($('netsince')) $('netsince').textContent = net?.since ? `Counted since ${day(net.since)} (rebuilt from the event log on restart).` : 'Protocol counters are not available.';
 }

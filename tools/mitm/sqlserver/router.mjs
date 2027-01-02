@@ -26,6 +26,16 @@ const ROUTER_VERSION = [15, 0, 2000, 5];
 const swapNibbles = (b) => ((b & 0x0f) << 4) | ((b >> 4) & 0x0f);
 const decodeUtf16 = (buf) => (buf.length % 2 ? buf.subarray(0, buf.length - 1) : buf).toString('utf16le');
 
+// Login names may arrive domain-qualified (DOMAIN\user or user@domain);
+// the users list is keyed by the bare login name, as in src/net/tds.js.
+function loginUserName(u) {
+  const s = String(u ?? '');
+  const bs = s.lastIndexOf('\\');
+  if (bs >= 0) return s.slice(bs + 1);
+  const at = s.indexOf('@');
+  return at >= 0 ? s.slice(0, at) : s;
+}
+
 function cleanUserForLog(u) {
   return String(u ?? '').replace(/[\s\u0000-\u001f\u007f]/g, '_').slice(0, 128);
 }
@@ -106,7 +116,7 @@ function parseLogin7(payload) {
   const u16 = (o) => payload.readUInt16LE(o);
   const u32 = (o) => payload.readUInt32LE(o);
   const totalLength = u32(0);
-  if (totalLength < 94 || totalLength > 64 * 1024) throw new Error('malformed_login');
+  if (totalLength < 94 || totalLength > 64 * 1024 || totalLength > payload.length) throw new Error('malformed_login');
   const readField = (idx) => {
     const ib = u16(36 + idx * 4), cch = u16(36 + idx * 4 + 2);
     if (cch === 0) return Buffer.alloc(0);
@@ -205,7 +215,8 @@ export function createRouter(opts = {}) {
   const server = net.createServer((client) => {
     try { client.setNoDelay(true); } catch { /* ignore */ }
     let state = 'prelogin'; // prelogin -> login -> connecting -> spliced | done
-    let parseBuf = Buffer.alloc(0);
+    let parseChunks = [];
+    let parseLen = 0;
     let rawChunks = [];
     let rawBytes = 0;
     let backend = null;
@@ -275,7 +286,7 @@ export function createRouter(opts = {}) {
         // and the flag is attacker-controlled — unverifiable never earns
         // the real backend. Route to the decoy.
         target = decoy; decision = 'decoy'; reason = 'sspi-unverifiable';
-      } else if (users.some((u) => u.userLower === login.user.toLowerCase() && safeEqual(u.password, login.password))) {
+      } else if (users.some((u) => u.userLower === loginUserName(login.user).toLowerCase() && safeEqual(u.password, login.password))) {
         target = real; decision = 'real'; reason = 'match';
       } else {
         target = decoy; decision = 'decoy'; reason = 'no-match';
@@ -287,14 +298,41 @@ export function createRouter(opts = {}) {
       connectBackend(target);
     }
 
+    // Chunked pre-decision buffer: joining only once a whole message is
+    // present (found by walking 8-byte headers across chunks) keeps a
+    // byte-at-a-time dribble linear instead of concat-per-chunk quadratic.
+    const peekAt = (off, n) => {
+      if (parseLen < off + n) return null;
+      const parts = [];
+      let skip = off, need = n;
+      for (const c of parseChunks) {
+        if (skip >= c.length) { skip -= c.length; continue; }
+        const take = Math.min(need, c.length - skip);
+        parts.push(c.subarray(skip, skip + take));
+        need -= take; skip = 0;
+        if (!need) break;
+      }
+      return Buffer.concat(parts);
+    };
+    function messageEnd() {
+      let off = 0;
+      for (;;) {
+        const h = peekAt(off, 8);
+        if (!h) return 0;
+        const len = h.readUInt16BE(2);
+        if (len < 8) throw new Error('malformed_packet_length');
+        if (parseLen < off + len) return 0;
+        if (h[1] & 0x01) return off + len;
+        off += len;
+      }
+    }
     function pumpParse() {
       while (state === 'prelogin' || state === 'login') {
-        // Early header sanity: parseBuf is only consumed once a whole message
-        // is complete, so its first byte is always a message's first packet
-        // type. Reject a wrong type as soon as the 8-byte header is in,
-        // instead of waiting for a huge claimed length to arrive.
-        if (parseBuf.length >= 8) {
-          const t = parseBuf[0];
+        // Early header sanity: the first buffered byte is always a message's
+        // first packet type. Reject a wrong type as soon as its header is
+        // in, instead of waiting for a huge claimed length to arrive.
+        if (parseLen >= 8) {
+          const t = peekAt(0, 1)[0];
           if (state === 'prelogin' && t !== PRELOGIN_REQ) {
             fail('malformed_prelogin', 'route decision=close reason=malformed_prelogin');
             return;
@@ -304,11 +342,18 @@ export function createRouter(opts = {}) {
             return;
           }
         }
+        let end;
+        try { end = messageEnd(); }
+        catch (e) { fail(e.message || 'malformed_packet_length'); return; }
+        if (!end) return;
+        const joined = parseChunks.length === 1 ? parseChunks[0] : Buffer.concat(parseChunks, parseLen);
         let msg;
-        try { msg = tryExtractMessage(parseBuf); }
+        try { msg = tryExtractMessage(joined); }
         catch (e) { fail(e.message || 'malformed_packet_length'); return; }
         if (!msg) return;
-        parseBuf = parseBuf.subarray(msg.bytes);
+        const rest = joined.subarray(msg.bytes);
+        parseChunks = rest.length ? [rest] : [];
+        parseLen = rest.length;
         if (state === 'prelogin') handlePreLogin(msg);
         else handleLogin(msg);
       }
@@ -330,7 +375,8 @@ export function createRouter(opts = {}) {
         const buffered = Buffer.concat(rawChunks);
         rawChunks = [];
         rawBytes = 0;
-        parseBuf = Buffer.alloc(0);
+        parseChunks = [];
+        parseLen = 0;
         state = 'spliced';
         try { backend.write(buffered); } catch { destroyAll(); }
       });
@@ -370,7 +416,8 @@ export function createRouter(opts = {}) {
         return;
       }
       if (state === 'connecting') return; // buffered in rawChunks until connect
-      parseBuf = parseBuf.length ? Buffer.concat([parseBuf, chunk]) : chunk;
+      parseChunks.push(chunk);
+      parseLen += chunk.length;
       try { pumpParse(); } catch { destroyAll(); }
     });
     client.on('error', () => destroyAll());

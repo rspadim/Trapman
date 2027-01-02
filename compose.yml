@@ -55,6 +55,9 @@ services:
       - "${HP_BIND:-127.0.0.1}:${HP_PORT_FINGER:-1079}:79"
       - "${HP_BIND:-127.0.0.1}:${HP_PORT_GOPHER:-1070}:70"
       - "${HP_BIND:-127.0.0.1}:${HP_PORT_IDENT:-1113}:113"
+      # TFTP replies come from an ephemeral TID port; through a published
+      # port on Docker Desktop those replies may not return (in-network
+      # clients work). See docs/evidence/tftp.md.
       - "${HP_BIND:-127.0.0.1}:${HP_PORT_TFTP:-6969}:69/udp"
       - "${HP_BIND:-127.0.0.1}:${HP_PORT_LDAP:-1389}:389"
       - "${HP_BIND:-127.0.0.1}:${HP_PORT_SOCKS:-11080}:1080"

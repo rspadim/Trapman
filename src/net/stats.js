@@ -50,6 +50,7 @@ function addBounded(set, key, cap) {
 const blank = () => ({
   connections: 0, authAttempts: 0, authOk: 0, first: null, last: null,
   sids: new Set(), conns: new Set(), users: new Map(), credMarks: new Map(), actions: new Map(),
+  ports: new Map(), // listen port -> sub-counters (same protocol on two ports stays distinguishable)
 });
 
 export function makeNetStats({ since, maxTop = MAX_TOP, maxSids = MAX_SIDS, maxProtos = MAX_PROTOS } = {}) {
@@ -90,10 +91,27 @@ export function makeNetStats({ since, maxTop = MAX_TOP, maxSids = MAX_SIDS, maxP
     const method = str(ev.method, 32).toUpperCase();
     const kind = str(ev.kind ?? ev.event ?? ev.type, 64).toLowerCase();
     const connKey = str(ev.conn ?? ev.connId ?? ev.connectionId ?? ev.rid, 128);
+    let countedConn = false;
     if (method === 'CONNECT' || /(^|[^a-z])connect([^a-z]|$)/.test(kind)) {
-      p.connections++;
+      p.connections++; countedConn = true;
       addBounded(p.conns, connKey, capSids);
-    } else if (addBounded(p.conns, connKey, capSids)) p.connections++;
+    } else if (addBounded(p.conns, connKey, capSids)) { p.connections++; countedConn = true; }
+    // Per-port sub-counters when the event carries its listen port: the
+    // same protocol published on two ports (real leg vs decoy leg, or a
+    // high-port demo mapping) must stay distinguishable in the dashboard.
+    const portNum = Number(ev.port);
+    let sub = null;
+    if (Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535) {
+      sub = p.ports.get(portNum);
+      if (!sub) {
+        if (p.ports.size >= 16) p.ports.delete(p.ports.keys().next().value);
+        sub = { connections: 0, authAttempts: 0, authOk: 0, first: null, last: null };
+        p.ports.set(portNum, sub);
+      }
+      sub.first = sub.first === null ? ts : Math.min(sub.first, ts);
+      sub.last = sub.last === null ? ts : Math.max(sub.last, ts);
+      if (countedConn) sub.connections++;
+    }
 
     // Auth attempt: an authOk boolean counts on its own (a numeric
     // authOk is a session summary count, e.g. Redis close, not an attempt),
@@ -113,6 +131,7 @@ export function makeNetStats({ since, maxTop = MAX_TOP, maxSids = MAX_SIDS, maxP
     const attempt = authOkBool || authContext || (credOkBool && !nonAuth) || (authBool && !nonAuth && resultWord !== '');
     if (attempt) {
       p.authAttempts++;
+      if (sub) sub.authAttempts++;
       let ok = null;
       if (authOkBool) ok = ev.authOk;
       else if (credOkBool && !nonAuth) ok = ev.credOk;
@@ -123,7 +142,7 @@ export function makeNetStats({ since, maxTop = MAX_TOP, maxSids = MAX_SIDS, maxP
         const s = Number(ev.status);
         ok = s >= 200 && s < 300 ? true : s === 401 || s === 403 || s === 407 ? false : null;
       }
-      if (ok) p.authOk++;
+      if (ok) { p.authOk++; if (sub) sub.authOk++; }
     }
 
     bump(p.users, str(ev.user, 80) || str(ev.username, 80) || str(ev.login, 80), capTop);
@@ -157,6 +176,8 @@ export function makeNetStats({ since, maxTop = MAX_TOP, maxSids = MAX_SIDS, maxP
       protocols: Object.fromEntries([...pros.entries()].map(([name, p]) => [name, {
         connections: p.connections, authAttempts: p.authAttempts, authOk: p.authOk,
         uniqSids: p.sids.size, first: p.first, last: p.last,
+        ports: Object.fromEntries([...p.ports.entries()].sort((a, b) => a[0] - b[0])
+          .map(([port, s]) => [String(port), { connections: s.connections, authAttempts: s.authAttempts, authOk: s.authOk, first: s.first, last: s.last }])),
         topUsers: top(p.users), topCredMarks: top(p.credMarks), topActions: top(p.actions),
       }])),
       listeners: listeners.map((x) => ({ ...x })),

@@ -85,8 +85,8 @@ the `mssql` container:
 ## Routing model and limits
 
 Detailed in [`tools/mitm/sqlserver/README.md`](../../../../tools/mitm/sqlserver/README.md):
-credential match → real, no match → decoy, SSPI/integrated login → real
-(unverifiable here; internal clients only), encryption-required → closed.
+credential match → real, no match → decoy, SSPI/integrated login → decoy
+(unverifiable here; never earns the real backend), encryption-required → closed.
 Pre-decision traffic is capped at 256 KiB with a 15 s deadline; malformed
 input never reaches a backend.
 

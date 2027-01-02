@@ -80,6 +80,11 @@ $C "printf 'get demo:only-honeypot\r\n' | nc -w 3 memcached 11211"
 
 ## The honest model
 
+**Two ports is the whole design here:** the real memcached stays
+unpublished on `appnet` (`memcached:11211` for internal clients), and
+the honeypot's listener is the only published memcached port. There is
+no smarter front door to add later — see the first bullet for why.
+
 - **Memcached has no auth, so no auth routing is possible.** The classic
   text protocol carries no user, password, TLS or SNI — there is nothing
   for a front door to terminate and route on (unlike the MySQL/PostgreSQL

@@ -1,4 +1,4 @@
-FROM node:24-alpine
+FROM node:24.11.1-alpine
 
 # The test suite shells out to the openssl CLI (test/puzzles.test.js);
 # the plain alpine image does not ship it.

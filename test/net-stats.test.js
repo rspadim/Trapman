@@ -32,6 +32,30 @@ test('auth attempts are counted across field-name variants, once per event', () 
   assert.deepEqual(authOf(s, 'ssh'), { attempts: 8, ok: 4 });
 });
 
+test('same protocol on two ports keeps per-port counters separate', () => {
+  const s = makeNetStats({ since: 1000 });
+  // Public decoy port and internal real-leg port, same protocol name.
+  s.observe({ proto: 'mysql', port: 3306, method: 'CONNECT', sid: 'aa01', ts: 1001 });
+  s.observe({ proto: 'mysql', port: 3306, method: 'AUTH', authOk: false, sid: 'aa01', ts: 1002 });
+  s.observe({ proto: 'mysql', port: 3307, method: 'CONNECT', sid: 'bb02', ts: 1003 });
+  s.observe({ proto: 'mysql', port: 3307, method: 'AUTH', authOk: true, sid: 'bb02', ts: 1004 });
+  s.observe({ proto: 'mysql', method: 'AUTH', authOk: false, ts: 1005 }); // no port: aggregate only
+  const p = s.snapshot().protocols.mysql;
+  assert.equal(p.connections, 2);
+  assert.equal(p.authAttempts, 3);
+  assert.equal(p.authOk, 1);
+  assert.deepEqual(Object.keys(p.ports), ['3306', '3307']);
+  assert.deepEqual(
+    { c: p.ports['3306'].connections, a: p.ports['3306'].authAttempts, ok: p.ports['3306'].authOk },
+    { c: 1, a: 1, ok: 0 });
+  assert.deepEqual(
+    { c: p.ports['3307'].connections, a: p.ports['3307'].authAttempts, ok: p.ports['3307'].authOk },
+    { c: 1, a: 1, ok: 1 });
+  // Replay keeps the port split (log events carry port through).
+  s.observeReplay({ proto: 'mysql', port: 3306, method: 'AUTH', authOk: true, ts: 1006 });
+  assert.equal(s.snapshot().protocols.mysql.ports['3306'].authOk, 1);
+});
+
 test('non-auth signals do not count as attempts', () => {
   const s = makeNetStats();
   // Shell command after login: credOk says the session is authenticated.
