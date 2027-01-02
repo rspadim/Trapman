@@ -331,6 +331,7 @@ export function createRouter(opts = {}) {
     // advances past consumed commands without copying; compaction is
     // rare and geometric. The walker below operates on a view.
     let scanAlloc = Buffer.alloc(0), scanLen = 0, scanOff = 0, scanCovered = 0;
+    let scanChunkIdx = 0, scanChunkOff = 0; // cursor: first not-fully-copied chunk + offset in it
     function extendScan() {
       if (scanCovered >= parseLen) return;
       const need = scanLen + (parseLen - scanCovered);
@@ -339,12 +340,19 @@ export function createRouter(opts = {}) {
         scanAlloc.copy(grown, 0, 0, scanLen);
         scanAlloc = grown;
       }
-      let skip = scanCovered, w = scanLen;
-      for (const c of parseChunks) {
-        if (skip >= c.length) { skip -= c.length; continue; }
-        c.copy(scanAlloc, w, skip);
-        w += c.length - skip;
-        skip = 0;
+      // Start at the cursor, not at chunk 0: re-walking the whole chunk
+      // array per LF chunk is quadratic under a 1-byte dribble even
+      // though only the tail bytes are new.
+      let w = scanLen;
+      for (let i = scanChunkIdx; i < parseChunks.length; i++) {
+        const c = parseChunks[i];
+        const start = i === scanChunkIdx ? scanChunkOff : 0;
+        if (start < c.length) {
+          c.copy(scanAlloc, w, start);
+          w += c.length - start;
+        }
+        scanChunkIdx = i;
+        scanChunkOff = c.length;
       }
       scanLen = w;
       scanCovered = parseLen;
@@ -403,6 +411,8 @@ export function createRouter(opts = {}) {
         scan = null;
         scanOff += first.bytes;
         scanCovered = rest.length;
+        scanChunkIdx = 0;
+        scanChunkOff = rest.length;
         if (scanOff >= 65536 && scanOff >= scanLen / 2) {
           scanAlloc.copyWithin(0, scanOff, scanLen);
           scanLen -= scanOff;

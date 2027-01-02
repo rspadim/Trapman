@@ -39,7 +39,9 @@
 - Update 2027-01-02 (stock-client audit): the WhoAmI extended
   operation is now answered (success + authzId: `dn:<bound DN>` after
   a successful bind, empty for anonymous), so stock `ldapwhoami`
-  works. The rootDSE `supportedExtension` advertises WhoAmI only;
+  works. The rootDSE `supportedExtension` advertises WhoAmI only,
+  under the wire OID `1.3.6.1.4.1.4203.1.11.3` captured from the stock
+  client (the handler also accepts the `…11.16` alias);
   a real OpenLDAP also advertises StartTLS and Password Modify,
   which this persona does not offer (52, as before).
 - Wrong scope: both return 32; the

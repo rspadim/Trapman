@@ -577,6 +577,7 @@ const mqtt = {
             multiplier *= 128;
             if (i === 4) {
               queueWork(async () => {
+                s.disconnectSeen = true; // terminal: pipelined packets behind this must not run
                 emitPacket({ cmd: null, status: 400, outcome: 'malformed', result: 'malformed', dropReason: 'varint-too-long' });
                 try { socket.destroy(); } catch { /* gone */ }
               });
@@ -588,6 +589,7 @@ const mqtt = {
           if (remaining > maxPacketCfg) {
             s.buf = Buffer.alloc(0);
             queueWork(async () => {
+              s.disconnectSeen = true;
               emitPacket({ cmd: null, status: 400, outcome: 'malformed', result: 'malformed', dropReason: 'packet-too-large' });
               try { socket.destroy(); } catch { /* gone */ }
             });
@@ -611,6 +613,7 @@ const mqtt = {
             try {
               r = handlePacket(s, typeFlags, body);
             } catch (e) {
+              s.disconnectSeen = true; // malformed packet is terminal: queued pipelined packets must not run
               emitPacket({
                 cmd: null, status: 400, outcome: 'malformed', result: 'malformed',
                 dropReason: cleanOneLine(e && e.message ? e.message : 'malformed', 64),

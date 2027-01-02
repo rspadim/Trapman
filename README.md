@@ -711,7 +711,7 @@ words. Everything is invented: no real companies, people or keys. And only ever 
 
 ## Testing
 
-At the time of writing, on this fork: `npm test` is 802 top-level tests (800 passing, 804 including subtests; the
+At the time of writing, on this fork: `npm test` is 803 top-level tests (801 passing, 805 including subtests; the
 Windows-only real-OpenSSH test and the env-gated live front-door smoke skipped); the real-client matrix in `tools/smoke/` drives 21
 protocols with genuine client binaries and passes; and `scripts/suspect-net.mjs` makes 99
 wire-level checks across the listeners (95 pass, 4 warnings worth reading). These numbers are

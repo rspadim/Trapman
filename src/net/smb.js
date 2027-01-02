@@ -91,10 +91,12 @@ const NTLM = {
 };
 // Spec SS3 Type 2 flag mask. ALWAYS_SIGN is deliberately NOT echoed even
 // when the client offers it: this persona never signs (see the signing
-// note in hNegotiate), and echoing it makes stock clients sign their
-// requests and then reject our unsigned responses ("Bad SMB2 signature")
-// despite a correct password. Clearing it keeps NTLM-layer signing
-// unnegotiated, so default clients accept the unsigned session.
+// note in hNegotiate), and advertising ALWAYS_SIGN would claim signing
+// behaviour we do not implement (clients then sign requests at the NTLM
+// layer). Clearing the bit only keeps the flags honest - a default
+// SMB3.1.1 stock client still requires signed responses via its offered
+// SigningCapabilities and refuses the authenticated session client-side
+// (live-verified 2027-01-02; see docs/evidence/smb.md).
 const TYPE2_MASK = NTLM.UNICODE | NTLM.REQUEST_TARGET | NTLM.NTLM |
   NTLM.NTLM_128 | NTLM.KEY_EXCH | NTLM.VERSION | NTLM.TARGET_TYPE_DOMAIN | NTLM.TARGET_INFO;
 
@@ -409,10 +411,12 @@ function parseType1(buf) {
 }
 function buildType2(persona, challenge, clientFlags) {
   // Flag/AV/version shape mirrors a real Samba/Windows Type2 (captured
-  // side-by-side): SIGN + TARGET_TYPE_SERVER + IDENTIFY bits set, target
-  // name is the server NetBIOS name, AV7 (flags) present, no timestamp AV,
-  // version 6.1.7601 rev 15. smbclient's SPNEGO/NTLM parser rejects
-  // deviations from this shape with NT_STATUS_INVALID_PARAMETER.
+  // side-by-side): TARGET_TYPE_SERVER + IDENTIFY bits set (SIGN /
+  // ALWAYS_SIGN deliberately clear - see the TYPE2_MASK note; this
+  // persona never signs), target name is the server NetBIOS name, AV7
+  // (flags) present, no timestamp AV, version 6.1.7601 rev 15.
+  // smbclient's SPNEGO/NTLM parser rejects deviations from this shape
+  // with NT_STATUS_INVALID_PARAMETER.
   const flags = (clientFlags & TYPE2_MASK) | NTLM.NTLM | NTLM.REQUEST_TARGET | NTLM.TARGET_INFO | 0x00000010 | 0x00020000 | 0x00800000;
   const targetName = utf16le(persona.hostShort);
   const avFlags = Buffer.alloc(8);

@@ -109,14 +109,19 @@ for those seeded users — an in-process/derived credential is
 `hhaas0 / Office41` for this example's fixed `TRAP_SECRET` (derivable
 in-process via `makeWorld(makeSeed(secret), cfg)` +
 `__internals.weakPasswordFor(world, login)`, the same helpers the unit
-tests use). **Honest live result:** with the stock `smbclient` 4.25.3
-above, that credential — and the real server's password, and a plainly
-wrong password — all got the same `NT_STATUS_LOGON_FAILURE` shape;
-including with `-m SMB2`, signing off, and SPNEGO disabled. So:
-negotiate + anonymous session setup work with a current client, but a
-stock-client login with a decoy credential did **not** succeed in this
-verification run. Treat decoy-credential login via stock clients as
-not demonstrated here; the failure shape above is the recorded result.
+tests use). **Honest live result of that run (pre-NTLMv2-identity fix;
+superseded by the 2027-01-02 update under "Evidence" below):** with
+the stock `smbclient` 4.25.3 above, that credential — and the real
+server's password, and a plainly wrong password — all got the same
+`NT_STATUS_LOGON_FAILURE` shape; including with `-m SMB2`, signing
+off, and SPNEGO disabled. So in that run: negotiate + anonymous
+session setup worked with a current client, but a stock-client login
+with a decoy credential did **not** succeed. Treat decoy-credential
+login via stock clients as not demonstrated *in that run*; the
+failure shape above is the recorded result of that run, and the
+current mechanism (server accepts the correct decoy credential,
+stock client then refuses our unsigned responses) is documented in
+`docs/evidence/smb.md`.
 
 Differential note (from the audit history): older `smbclient` versions
 negotiated with the honeypot with no help; the then-current 4.23 client

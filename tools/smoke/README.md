@@ -45,7 +45,7 @@ commented in `run.mjs`; if a module's pool changes, update the mirror.
 | smtp | `curl smtp://` unauth (local-domain RCPT); `curl -k --ssl-reqd --user` AUTH | exit 0, message queued |
 | pop3 | `curl pop3://` (AUTH PLAIN / AUTH=LOGIN — info), `nc` USER/PASS/STAT | `+OK Logged in.` + `STAT` |
 | imap | `curl imap://…/INBOX` with decoy | exit 0, LIST/EXISTS |
-| smb | `smbclient -L` anon + decoy user, dialects default/SMB2_02/SMB3_00 | share list exit 0 |
+| smb | `smbclient -L` anon + decoy user, dialects default/SMB2_02/SMB3_00 | anonymous session setup succeeds and IPC$ is reachable (share enumeration itself returns the documented RPC fault — see `docs/evidence/smb.md`) |
 | mysql | `mysql -e 'SELECT @@version'` as root (decoy + variants) | version string |
 | postgresql | `psql -c 'select version()'` (decoy via PGPASSWORD) | `PostgreSQL …` |
 | redis | `redis-cli -a <decoy> PING` (default + app user) | `PONG` |

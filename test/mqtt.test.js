@@ -316,6 +316,20 @@ test('malformed topic filters are SUBACK-failed (0x80), not granted', async (t) 
   c.send(pkt(0xe0, Buffer.alloc(0)));
 });
 
+test('pipelined publish after a malformed packet is never delivered', async (t) => {
+  const sub = await connectedClient(t, { clientId: 'post-malformed-sub' });
+  sub.send(subscribePacket(9, [['leak/topic', 0]]));
+  assert.equal((await sub.takeFrame()).typeFlags, 0x90);
+  const pub = await connectedClient(t, { clientId: 'post-malformed-pub' });
+  const bad = pkt(0x30 | (3 << 1), Buffer.concat([strField('leak/topic'), Buffer.from('zz')]));
+  const good = publishPacket('leak/topic', 'must-not-arrive', { qos: 0 });
+  pub.send(Buffer.concat([bad, good])); // one write: malformed first, valid pipelined behind it
+  await pub.waitClosed();
+  await sleep(200);
+  assert.equal(sub.bufferedLen(), 0, 'nothing pipelined after a terminal malformed packet may fan out');
+  pub.send(pkt(0xe0, Buffer.alloc(0)));
+});
+
 test('DISCONNECT closes gracefully', async (t) => {
   const c = await connectedClient(t, { clientId: 'bye-client' });
   c.send(pkt(0xe0, Buffer.alloc(0)));
