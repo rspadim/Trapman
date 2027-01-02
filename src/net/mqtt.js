@@ -576,11 +576,14 @@ const mqtt = {
             if ((byte & 0x80) === 0) { complete = true; break; }
             multiplier *= 128;
             if (i === 4) {
-              queueWork(async () => {
-                s.disconnectSeen = true; // terminal: pipelined packets behind this must not run
-                emitPacket({ cmd: null, status: 400, outcome: 'malformed', result: 'malformed', dropReason: 'varint-too-long' });
-                try { socket.destroy(); } catch { /* gone */ }
-              });
+              if (!s.varintQueued) { // once only: post-terminal writes under backlog must not re-queue
+                s.varintQueued = true;
+                queueWork(async () => {
+                  s.disconnectSeen = true; // terminal: pipelined packets behind this must not run
+                  emitPacket({ cmd: null, status: 400, outcome: 'malformed', result: 'malformed', dropReason: 'varint-too-long' });
+                  try { socket.destroy(); } catch { /* gone */ }
+                });
+              }
               s.buf = Buffer.alloc(0);
               return;
             }
@@ -588,11 +591,14 @@ const mqtt = {
           if (!complete) return; // need more bytes (or the loop above hit EOF guards)
           if (remaining > maxPacketCfg) {
             s.buf = Buffer.alloc(0);
-            queueWork(async () => {
-              s.disconnectSeen = true;
-              emitPacket({ cmd: null, status: 400, outcome: 'malformed', result: 'malformed', dropReason: 'packet-too-large' });
-              try { socket.destroy(); } catch { /* gone */ }
-            });
+            if (!s.tooLargeQueued) { // once only, same backlog-duplication guard as the 429 path
+              s.tooLargeQueued = true;
+              queueWork(async () => {
+                s.disconnectSeen = true;
+                emitPacket({ cmd: null, status: 400, outcome: 'malformed', result: 'malformed', dropReason: 'packet-too-large' });
+                try { socket.destroy(); } catch { /* gone */ }
+              });
+            }
             return;
           }
           if (buf.length < headerLen + remaining) return;
