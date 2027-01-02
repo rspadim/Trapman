@@ -31,7 +31,7 @@
 //    ignore the file offset (sequential stream, chunked at MaxReadSize)
 //    and an empty pipe returns STATUS_END_OF_FILE rather than blocking.
 import net from 'node:net';
-import { createHmac, createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createCipheriv, createHmac, createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { makeSeed } from '../seed.js';
 import { wireguardKeys } from './wireguard.js';
 import { zipBaitFor, excelBaitFor, buildNestedZipBait } from '../zipbait.js';
@@ -187,6 +187,8 @@ function rc4(key, data) {
 const hmacMd5 = (key, data) => createHmac('md5', key).update(data).digest();
 const sha512 = (data) => createHash('sha512').update(data).digest();
 const ntHashOf = (password) => md4(utf16le(password));
+// SMB2 message signing is intentionally not implemented (see the
+// SecurityMode note in hNegotiate for the captured-vector search record).
 
 // ------------------------------------------------------------ world adapter
 // The listener only uses world through this narrow surface (spec SS3/SS5/SS6),
@@ -337,6 +339,13 @@ function classifySecurityBuffer(buf) {
     if (token && token.length) return { kind: 'unknown', spnego: true, token };
     return { kind: 'spnego-notoken', spnego: true, token: null };
   }
+  // Raw SPNEGO NegTokenResp ([1] EXPLICIT SEQUENCE), as Samba sends for Type3:
+  // still SPNEGO, so responses must be NegTokenResp-wrapped too.
+  if (buf[0] === 0xa1) {
+    const at = buf.indexOf(Buffer.from('NTLMSSP\0'));
+    if (at >= 0) return { kind: 'ntlmssp', spnego: true, token: buf.subarray(at) };
+    return { kind: 'spnego-notoken', spnego: true, token: null };
+  }
   const at = buf.indexOf(Buffer.from('NTLMSSP\0'));
   if (at >= 0) return { kind: 'ntlmssp', spnego: buf[0] === 0x60, token: buf.subarray(at) };
   return { kind: 'unknown', spnego: false, token: buf };
@@ -437,12 +446,14 @@ function parseType3(buf) {
   const domainF = secField(buf, 28);
   const userF = secField(buf, 36);
   const wsF = secField(buf, 44);
+  const sessKeyF = secField(buf, 52);
   const flags = buf.readUInt32LE(60);
   let version = null;
   if ((flags & NTLM.VERSION) && buf.length >= 72) version = buf.subarray(64, 72);
   return {
     lm: lm.data, nt: nt.data,
     domain: secText(domainF), user: secText(userF), workstation: secText(wsF),
+    sessionKey: sessKeyF.data,
     flags, version,
   };
 }
@@ -1096,7 +1107,9 @@ const smb = {
       }
       // Cryptographic verification (spec SS3.1).
       const ntHash = ntHashOf(acct.weakPw);
-      const responseKey = hmacMd5(ntHash, utf16le(`${t3.user.toUpperCase()}:${t3.domain}`));
+      // Identity is UTF16LE(upper(user)) || UTF16LE(domain as sent): no colon
+      // separator, domain case preserved (stock-client ntv2_owf_gen behaviour).
+      const responseKey = hmacMd5(ntHash, Buffer.concat([utf16le(t3.user.toUpperCase()), utf16le(t3.domain)]));
       const expect = hmacMd5(responseKey, Buffer.concat([S.challenge, t3.nt.subarray(16)]));
       const got = t3.nt.subarray(0, 16);
       const ok = expect.length === got.length && W.same(expect, got);
@@ -1116,13 +1129,31 @@ const smb = {
       if (dialectCount === 0 || 36 + dialectCount * 2 > body.length) throw new RangeError('negotiate dialects');
       const dialects = [];
       for (let i = 0; i < dialectCount; i++) dialects.push(body.readUInt16LE(36 + i * 2));
-      // Negotiate contexts (3.1.1): offset u32 + count u16 after the dialects.
+      // Negotiate contexts (3.1.1): MS-SMB2 2.2.3 puts NegotiateContextOffset
+      // (u32 at 28) + NegotiateContextCount (u16 at 32) + Reserved2 (u16 at
+      // 34) in the ClientStartTime slot, BEFORE the Dialects array at 36 —
+      // not after it. Reading them after the dialects made real clients
+      // (Samba/Windows, captured: offset 0x70=112, count 5 at 28/32) look
+      // context-less: the word at dEnd was the after-dialects padding plus
+      // the first context header (offset 65536, count 38), so no context was
+      // parsed and the 3.1.1 reply carried count 0 with no mandatory
+      // preauth context, which smbclient rejects (INVALID_NETWORK_RESPONSE).
       const offered = new Map();
       const dEnd = 36 + dialectCount * 2;
       let ctxOffset = 0, ctxCount = 0;
-      if (dialects.includes(0x0311) && body.length >= dEnd + 6) {
-        ctxOffset = body.readUInt32LE(dEnd);
-        ctxCount = body.readUInt16LE(dEnd + 4);
+      if (dialects.includes(0x0311) && body.length >= 36) {
+        ctxOffset = body.readUInt32LE(28);
+        ctxCount = body.readUInt16LE(32);
+        // Fallback only for legacy clients that used the misplaced
+        // after-dialects layout: when the spec fields carry no usable list
+        // but the after-dialects fields point inside this body.
+        if ((ctxCount === 0 || ctxOffset < 64 || ctxOffset - 64 >= body.length) && body.length >= dEnd + 6) {
+          const legacyOff = body.readUInt32LE(dEnd);
+          const legacyCount = body.readUInt16LE(dEnd + 4);
+          if (legacyCount > 0 && legacyCount <= 16 && legacyOff >= 64 && legacyOff - 64 < body.length) {
+            ctxOffset = legacyOff; ctxCount = legacyCount;
+          }
+        }
       }
       let netname = '';
       if (ctxCount > 0 && ctxOffset >= 64 && ctxOffset - 64 < body.length) {
@@ -1131,7 +1162,8 @@ const smb = {
           const type = body.readUInt16LE(p), len = body.readUInt16LE(p + 2);
           const data = body.subarray(p + 8, Math.min(body.length, p + 8 + len));
           offered.set(type, data);
-          if (type === 0x0004) { try { netname = data.toString('utf16le'); } catch { /* ignore */ } }
+          // SMB2_NETNAME_NEGOTIATE_CONTEXT_ID is 0x0005 (MS-SMB2 2.2.3.1).
+          if (type === 0x0005) { try { netname = data.toString('utf16le'); } catch { /* ignore */ } }
           const advance = 8 + len;
           const aligned = align8(p + advance);
           if (aligned <= p) break;
@@ -1157,33 +1189,65 @@ const smb = {
       // Response contexts: echo only offered, selectable ones (never netname).
       const ctxs = [];
       if (chosen === 0x0311) {
+        // u16-list contexts (MS-SMB2 2.2.3.1/2.2.4.x): a leading count u16
+        // followed by that many u16 ids; DataLength must equal 2+2*count
+        // (plus the salt for preauth: 4+2*count+saltLen). Reply with the
+        // ids this persona supports intersected with what the client
+        // offered, falling back to the legacy answer when there is no
+        // overlap (honeypot stays lenient for odd clients).
+        const offeredIds = (type, idsAt = 2) => {
+          const od = offered.get(type);
+          const out = [];
+          if (od && od.length >= 2) {
+            const n = od.readUInt16LE(0);
+            for (let i = 0; i < n && idsAt + i * 2 + 2 <= od.length; i++) out.push(od.readUInt16LE(idsAt + i * 2));
+          }
+          return out;
+        };
         if (offered.has(0x0001)) {
+          // PreauthIntegrityCapabilities: SHA-512 (id 1, the only hash this
+          // persona computes) when offered, else the client's first offer.
+          const algs = offeredIds(0x0001, 4); // ids follow count+saltLen here
+          const alg = algs.includes(1) ? 1 : (algs[0] ?? 1);
           const d = Buffer.alloc(4 + 2 + S.preSalt.length);
-          d.writeUInt16LE(1, 0); d.writeUInt16LE(S.preSalt.length, 2); d.writeUInt16LE(0x0001, 4);
+          d.writeUInt16LE(1, 0); d.writeUInt16LE(S.preSalt.length, 2); d.writeUInt16LE(alg, 4);
           S.preSalt.copy(d, 6);
           ctxs.push([0x0001, d]);
         }
         if (offered.has(0x0002)) {
-          // EncryptionCapabilities: AES-128-GCM + AES-128-CCM (valid cipher
-          // ids 2 and 1; cipher 0 is invalid and smbclient rejects the whole
-          // negotiate response). The session itself stays plaintext unless
-          // the client decides otherwise per-tree.
-          const d = Buffer.alloc(6);
-          d.writeUInt16LE(2, 0);
-          d.writeUInt16LE(2, 2);
-          d.writeUInt16LE(1, 4);
+          // EncryptionCapabilities response carries the ONE negotiated
+          // cipher (MS-SMB2 2.2.4.2): first server-preferred cipher the
+          // client offered (AES-128-GCM 2, else AES-128-CCM 1), so
+          // CipherCount=1 and DataLength=4. Sending both (count 2, len 6)
+          // is rejected by current smbclient with
+          // NT_STATUS_INVALID_NETWORK_RESPONSE (verified live, Samba
+          // 4.23.15), and cipher 0 is invalid outright. The session itself
+          // stays plaintext unless the client decides otherwise per-tree.
+          const prefs = [2, 1].filter((c) => offeredIds(0x0002).includes(c));
+          const ciphers = prefs.length ? prefs.slice(0, 1) : [2];
+          const d = Buffer.alloc(2 + ciphers.length * 2);
+          d.writeUInt16LE(ciphers.length, 0);
+          ciphers.forEach((c, i) => d.writeUInt16LE(c, 2 + i * 2));
           ctxs.push([0x0002, d]);
         }
-        if (offered.has(0x0008)) {
-          // SigningCapabilities: HMAC-SHA256 only (algorithm 0).
-          const d = Buffer.alloc(4);
-          d.writeUInt16LE(1, 0); d.writeUInt16LE(0, 2);
-          ctxs.push([0x0008, d]);
-        }
+        // SigningCapabilities context deliberately NOT echoed and
+        // SecurityMode signing bit clear: responses are unsigned.
+        // Signing was implemented from the binary-proven derivation
+        // (SP800-108/HMAC-SHA256 KDF, labels SMB2AESCMAC/SmbSign pre-3.1.1
+        // and SMBSigningKey+preauth on 3.1.1, AES-CMAC) and verified in
+        // emulation against libcli-smb-common, but current smbclient
+        // (4.25.3) rejects the signatures live ("Bad SMB2
+        // (sign_algo_id=1) signature") and no candidate in the captured-
+        // frame search validated real Samba frames either. Captured
+        // vectors and search scripts:
+        //   %TEMP%/opencode/hp-smbsign-a1/logs/capture.jsonl
+        //   %TEMP%/opencode/hp-smbsign-a1/search*.mjs, emu.py
+        // Do not re-enable signing until a candidate validates against
+        // those vectors AND live smbclient.
       }
       const fixed = Buffer.alloc(64);
       fixed.writeUInt16LE(65, 0);
-      fixed.writeUInt16LE(0x0001, 2); // signing enabled, never required
+      fixed.writeUInt16LE(0x0000, 2); // signing neither enabled nor required (responses unsigned)
       fixed.writeUInt16LE(chosen, 4);
       fixed.writeUInt16LE(ctxs.length, 6);
       persona.guid.copy(fixed, 8);
@@ -1920,12 +1984,14 @@ const smb = {
             compound.sessionId = BigInt(r.respSessionId);
           }
           if (r.respTreeId !== undefined && r.respTreeId) compound.treeId = r.respTreeId;
-          responses.push(smb2ResponseMessage({
-            command: rawOpcode, status: r.status, body: r.body || errorBody(),
-            messageId: hdr.messageId,
-            sessionId: r.status === ST.SUCCESS && hdr.opcode === CMD.NEGOTIATE ? 0n : respSession,
-            treeId: respTree, related: hdr.related,
-          }));
+          responses.push({
+            msg: smb2ResponseMessage({
+              command: rawOpcode, status: r.status, body: r.body || errorBody(),
+              messageId: hdr.messageId,
+              sessionId: r.status === ST.SUCCESS && hdr.opcode === CMD.NEGOTIATE ? 0n : respSession,
+              treeId: respTree, related: hdr.related,
+            }),
+          });
         }
         if (!next) break;
         off += next;
@@ -1935,7 +2001,8 @@ const smb = {
       const parts = [];
       let total = 0;
       for (let i = 0; i < responses.length; i++) {
-        const m = responses[i];
+        const entry = responses[i];
+        const m = entry.msg;
         const isLast = i + 1 === responses.length;
         if (!isLast) m.writeUInt32LE(m.length + (align8(m.length) - m.length), 20);
         const pad = align8(m.length) - m.length;
