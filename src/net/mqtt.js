@@ -601,6 +601,8 @@ const mqtt = {
           s.buf = buf.subarray(headerLen + remaining);
           if (s.packets >= MAX_PACKETS) {
             queueWork(async () => {
+              s.disconnectSeen = true; // terminal: stop the chain, drop buffered pipelined bytes
+              s.buf = Buffer.alloc(0);
               emitPacket({ cmd: null, status: 429, outcome: 'refused', result: 'refused', dropReason: 'too-many-packets' });
               try { socket.destroy(); } catch { /* gone */ }
             });

@@ -357,33 +357,44 @@ export function createRouter(opts = {}) {
       scanLen = w;
       scanCovered = parseLen;
     }
+    // Resumable header walk: `walk` remembers how many complete args
+    // were already validated for the current first command, so retrying
+    // on each new chunk costs O(1) amortised per arg instead of
+    // re-walking every header per LF (quadratic in argc under dribble).
+    // Reset on consume (view offsets change there). Positions are
+    // relative to the current view (scanOff..scanLen).
+    let walk = null; // { pos, idx, argc }
     function expectedCommandBytes(buf) {
       // Returns total bytes of the first command in buf if fully
       // buffered, else 0. Throws on malformed framing. Inline commands
       // return 0 here; the caller derives their length from the LF.
       if (!buf.length) return 0;
-      if (buf[0] === 0x2a) { // RESP array
+      if (buf[0] !== 0x2a) return 0; // inline: handled by the caller via LF search
+      if (!walk) {
         const head = readRespLine(buf, 1);
         if (!head) return 0;
         const argc = parseRespInt(head.line);
         if (argc < 0 || argc > 1024) throw new Error('malformed_resp');
-        let pos = 1 + head.bytes;
-        for (let i = 0; i < argc; i++) {
-          if (pos >= buf.length) return 0;
-          if (buf[pos] !== 0x24) throw new Error('malformed_resp');
-          const lenLine = readRespLine(buf, pos + 1);
-          if (!lenLine) return 0;
-          const len = parseRespInt(lenLine.line);
-          if (len < -1 || len > MAX_PRE_DECISION_BYTES) throw new Error('malformed_resp');
-          pos += 1 + lenLine.bytes;
-          if (len === -1) continue;
-          if (buf.length - pos < len + 2) return 0;
-          if (buf[pos + len] !== 0x0d || buf[pos + len + 1] !== 0x0a) throw new Error('malformed_resp');
-          pos += len + 2;
-        }
-        return pos;
+        walk = { pos: 1 + head.bytes, idx: 0, argc };
       }
-      return 0; // inline: handled by the caller via LF search
+      let pos = walk.pos;
+      for (let i = walk.idx; i < walk.argc; i++) {
+        // Persist progress before every return path below.
+        const save = (p, idx) => { walk.pos = p; walk.idx = idx; };
+        if (pos >= buf.length) { save(pos, i); return 0; }
+        if (buf[pos] !== 0x24) throw new Error('malformed_resp');
+        const lenLine = readRespLine(buf, pos + 1);
+        if (!lenLine) { save(pos, i); return 0; }
+        const len = parseRespInt(lenLine.line);
+        if (len < -1 || len > MAX_PRE_DECISION_BYTES) throw new Error('malformed_resp');
+        pos += 1 + lenLine.bytes;
+        if (len === -1) { save(pos, i + 1); continue; }
+        if (buf.length - pos < len + 2) { save(pos - (1 + lenLine.bytes), i); return 0; }
+        if (buf[pos + len] !== 0x0d || buf[pos + len + 1] !== 0x0a) throw new Error('malformed_resp');
+        pos += len + 2;
+        save(pos, i + 1);
+      }
+      return pos;
     }
     function pumpParse() {
       while (state === 'deciding') {
@@ -409,6 +420,7 @@ export function createRouter(opts = {}) {
         parseChunks = rest.length ? [rest] : []; // view, not a copy: copying per skipped command is quadratic
         parseLen = rest.length;
         scan = null;
+        walk = null; // view offsets move on consume; the walk restarts at the next command
         scanOff += first.bytes;
         scanCovered = rest.length;
         scanChunkIdx = 0;
